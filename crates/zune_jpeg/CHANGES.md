@@ -408,3 +408,17 @@ The 21 upstream commits to the crate after `7fd6c70b` were read on
   cycles (−4.8 %); `target-cpu=native` (Zen 5) 8.26 → 8.12 G
   instructions, cycles unchanged. Upstream's x86 slowdown (16–22 %) was
   the 63-element fold of `36402d3b1`, which is not taken.
+
+- **The colour space is decided as libjpeg-turbo decides it**
+  (`405ae0a40`, adapted to this fork's rule). For three components a JFIF
+  APP0 segment (with at least the 14 bytes of a JFIF header) makes the
+  image YCbCr whatever APP14 says, and a transform other than 0 is YCbCr;
+  for four components any transform other than 0 is YCCK. Output changes
+  for three layouts: JFIF with APP14 transform 0 (was RGB), four
+  components with transform 1 (was CMYK; the renderer now converts them
+  as YCCK), and three components with transform 2 (was YCCK, which strict
+  mode refused and lenient mode decoded as YCbCr). The YCCK-on-three
+  fallback is gone with the last. Tests:
+  `app14::jfif_overrides_app14_and_app14_overrides_component_ids` (was
+  `app14_overrides_jfif_and_component_id_heuristics`, which expected RGB),
+  `app14::unexpected_transform_is_ycbcr_or_ycck` (upstream's).

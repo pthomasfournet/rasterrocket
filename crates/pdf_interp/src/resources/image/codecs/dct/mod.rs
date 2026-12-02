@@ -195,9 +195,9 @@ pub(in crate::resources::image) fn decode_dct(
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
     decoder.set_max_coefficient_bytes(usize::try_from(coefficient_budget).unwrap_or(usize::MAX));
 
-    // An Adobe APP14 transform of 2 marks a four-component stream as YCCK.
-    // The decoder has no YCCK → CMYK mapping, so request YCCK unchanged and
-    // convert it below.
+    // An Adobe APP14 transform other than 0 marks a four-component stream as
+    // YCCK. The decoder has no YCCK → CMYK mapping, so request YCCK unchanged
+    // and convert it below.
     let ycck = components == 4 && {
         decoder
             .decode_headers()

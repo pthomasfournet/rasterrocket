@@ -181,6 +181,8 @@ pub struct JpegDecoder<T> {
     // exif data, lifted from app2
     pub(crate) icc_data: Vec<ICCChunk>,
     pub(crate) is_mjpeg: bool,
+    /// Whether a JFIF APP0 segment was seen. It makes a three-component image YCbCr.
+    pub(crate) is_jfif: bool,
     pub(crate) coeff: usize, // Solves some weird bug :)
     /// The leading image rows decoded from entropy-coded data that was all
     /// present and well formed; see [`Self::intact_rows`].
@@ -263,6 +265,7 @@ where
             seen_sof: false,
             icc_data: vec![],
             is_mjpeg: false,
+            is_jfif: false,
             coeff: 1,
             intact_rows: 0,
             scan_row_height: 8,
@@ -388,12 +391,19 @@ where
     /// order, whatever the order of the marker segments.
     fn resolve_input_colorspace(&mut self) -> Result<(), DecodeErrors> {
         let components = self.components.len();
+        // The rules of libjpeg-turbo's `default_decompress_parms`, for one,
+        // three and four components.
         self.input_colorspace = match (components, self.adobe_transform) {
             // One component is gray whatever an APP14 segment says.
             (1, _) => ColorSpace::Luma,
+            // A JFIF segment makes three components YCbCr whatever APP14 says.
+            (3, _) if self.is_jfif => ColorSpace::YCbCr,
             (3, Some(0)) => ColorSpace::RGB,
-            (4, Some(2)) => ColorSpace::YCCK,
-            (4, _) => ColorSpace::CMYK,
+            // Any other transform of three components is taken as YCbCr.
+            (3, Some(_)) => ColorSpace::YCbCr,
+            (4, None | Some(0)) => ColorSpace::CMYK,
+            // Any other transform of four components is taken as YCCK.
+            (4, Some(_)) => ColorSpace::YCCK,
             (_, Some(0)) => ColorSpace::CMYK,
             (_, Some(2)) => ColorSpace::YCCK,
             (_, Some(_)) => ColorSpace::YCbCr,
@@ -417,11 +427,7 @@ where
                     self.input_colorspace.num_components(),
                 )));
             }
-            if self.input_colorspace == ColorSpace::YCCK && components == 3 {
-                // A YCCK transform on three components is decoded as YCbCr.
-                warn!("Treating YCCK colorspace as YCbCr because component count is 3");
-                self.input_colorspace = ColorSpace::YCbCr;
-            } else if let Some(count) = u32::try_from(components)
+            if let Some(count) = u32::try_from(components)
                 .ok()
                 .and_then(core::num::NonZeroU32::new)
             {
@@ -744,6 +750,11 @@ where
                     self.stream.read_exact_bytes(&mut buffer)?;
                     if &buffer == b"AVI1\0" {
                         self.is_mjpeg = true;
+                    }
+                    // Like libjpeg-turbo, a JFIF segment counts only with the
+                    // 14 bytes of a JFIF header.
+                    if &buffer == b"JFIF\0" && length - 2 >= 14 {
+                        self.is_jfif = true;
                     }
                     length -= 5;
                 }

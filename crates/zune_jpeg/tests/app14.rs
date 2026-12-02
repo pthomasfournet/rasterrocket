@@ -261,10 +261,27 @@ fn transform_one_is_ycbcr_and_transform_two_is_ycck() {
     }
 }
 
+/// A JFIF segment makes three components YCbCr whatever APP14 says, as in
+/// libjpeg-turbo's `default_decompress_parms`.
 #[test]
-fn app14_overrides_jfif_and_component_id_heuristics() {
-    let jfif_with_rgb_transform =
-        with_adobe_transform(include_bytes!("images/app14/baseline_ycbcr.jpg"), 0);
+fn jfif_overrides_app14_and_app14_overrides_component_ids() {
+    let jfif = include_bytes!("images/app14/baseline_ycbcr.jpg");
+    let expected = JpegDecoder::new(ZCursor::new(jfif)).decode().unwrap();
+    for transform in 0..=2 {
+        let data = with_adobe_transform(jfif, transform);
+        for strict in [false, true] {
+            let options = DecoderOptions::default().set_strict_mode(strict);
+            let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&data), options);
+            decoder.decode_headers().unwrap();
+            assert_eq!(
+                decoder.input_colorspace(),
+                Some(ColorSpace::YCbCr),
+                "transform {transform}"
+            );
+            assert_eq!(decoder.decode().unwrap(), expected, "transform {transform}");
+        }
+    }
+
     let rgb_ids_with_ycbcr_transform = with_component_ids(
         &with_adobe_transform(
             include_bytes!("images/app14/baseline_rgb_interleaved.jpg"),
@@ -272,15 +289,34 @@ fn app14_overrides_jfif_and_component_id_heuristics() {
         ),
         b"RGB",
     );
-
-    assert_rgb_headers(
-        "APP14 transform zero overrides JFIF",
-        &jfif_with_rgb_transform,
-    );
-
     let mut decoder = JpegDecoder::new(ZCursor::new(&rgb_ids_with_ycbcr_transform));
     decoder.decode_headers().unwrap();
     assert_eq!(decoder.input_colorspace(), Some(ColorSpace::YCbCr));
+}
+
+/// A transform that does not fit the component count is taken as YCCK for
+/// four components and YCbCr for three, as libjpeg-turbo assumes.
+#[test]
+fn unexpected_transform_is_ycbcr_or_ycck() {
+    let three = include_bytes!("images/app14/baseline_rgb.jpg");
+    let four = include_bytes!("images/app14/baseline_cmyk.jpg");
+
+    for (data, unexpected, assumed, colorspace) in [
+        (four.as_slice(), 1, 2, ColorSpace::YCCK),
+        (three.as_slice(), 2, 1, ColorSpace::YCbCr),
+    ] {
+        let expected = JpegDecoder::new(ZCursor::new(&with_adobe_transform(data, assumed)))
+            .decode()
+            .unwrap();
+        let data = with_adobe_transform(data, unexpected);
+        for strict in [false, true] {
+            let options = DecoderOptions::default().set_strict_mode(strict);
+            let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&data), options);
+            decoder.decode_headers().unwrap();
+            assert_eq!(decoder.input_colorspace(), Some(colorspace));
+            assert_eq!(decoder.decode().unwrap(), expected, "{colorspace:?}");
+        }
+    }
 }
 
 #[test]
