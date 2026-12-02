@@ -11,7 +11,7 @@ use super::canvas::{CanvasPipe, PageCanvas};
 use super::form_memo::{FormKey, KeptForm};
 use super::pixel_rect::PixelRect;
 use super::{GroupContext, MAX_FORM_DEPTH, PageRenderer};
-use crate::content::Operator;
+use crate::content::{Operator, Operators};
 use crate::resources::FormXObject;
 use crate::resources::image::ImageResolution;
 
@@ -499,31 +499,33 @@ impl PageRenderer<'_> {
 
     /// Execute the operators of `form` from `source`, in the resources and
     /// graphics state already set up for it; a stream form parsed for the
-    /// second time is kept in the page's form memo.
+    /// second time is kept in the page's form memo when its operators fit
+    /// there.  A form that is not kept is executed as it is parsed.
     fn execute_form_content(&mut self, form: &FormXObject, source: FormContent<'_>) {
-        let kept;
-        let parsed;
-        let ops: &[Operator<'_>] = if let FormContent::Kept(ops) = source {
-            ops
-        } else {
-            let components = |name: &[u8]| self.resources.inline_image_components(name);
-            let ops = crate::content::parse_with(&form.content, Some(&components));
-            match source {
-                FormContent::Stream(key) if self.form_memo.borrow_mut().repeated(key) => {
-                    let form = KeptForm {
-                        form: form.without_content(),
-                        ops: ops.into_iter().map(Operator::into_owned).collect(),
-                    };
-                    kept = self.form_memo.borrow_mut().insert(key, form);
-                    &kept.ops
-                }
-                _ => {
-                    parsed = ops;
-                    &parsed
-                }
+        if let FormContent::Kept(ops) = source {
+            self.execute_content_stream(ops);
+            return;
+        }
+        // The resources in effect, apart from the renderer the operators
+        // are executed on.
+        let resources = self.resources.inherited();
+        let components = |name: &[u8]| resources.inline_image_components(name);
+        let operators = || Operators::new(&form.content).with_inline_components(Some(&components));
+        if let FormContent::Stream(key) = source
+            && self.form_memo.borrow_mut().repeated(key)
+        {
+            let ops = self.form_memo.borrow_mut().collect(key, operators());
+            if let Some(ops) = ops {
+                let form = KeptForm {
+                    form: form.without_content(),
+                    ops,
+                };
+                let kept = self.form_memo.borrow_mut().insert(key, form);
+                self.execute_content_stream(&kept.ops);
+                return;
             }
-        };
-        self.execute_content_stream(ops);
+        }
+        self.execute_nested_stream(|r| r.execute_stream(operators()));
     }
 
     /// A transparent canvas of the current canvas's kind and size for a

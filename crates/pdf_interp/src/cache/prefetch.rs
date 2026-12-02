@@ -458,8 +458,9 @@ fn page_draws(doc: &Document, page_id: ObjectId, scale: (f64, f64), rotation: Ro
         return walk.draws;
     };
     let ctm: Ctm = PageView::whole(&geom.rotated(rotation), scale).page_ctm();
-    let ops = crate::parse_page_content(doc, page_id, &content.bytes);
-    walk.content(&PageResources::new(doc, page_id), &ops, ctm, 0);
+    crate::with_page_operators(doc, page_id, &content.bytes, |ops| {
+        walk.content(&PageResources::new(doc, page_id), ops, ctm, 0);
+    });
     walk.draws
 }
 
@@ -477,10 +478,10 @@ struct DrawWalk {
 impl DrawWalk {
     /// Record the draws of `ops`, a content stream whose names resolve in
     /// `resources`, entered under `ctm` at form nesting depth `depth`.
-    fn content(
+    fn content<'o>(
         &mut self,
         resources: &PageResources<'_>,
-        ops: &[Operator<'_>],
+        ops: impl Iterator<Item = Operator<'o>>,
         mut ctm: Ctm,
         depth: u32,
     ) {
@@ -493,8 +494,8 @@ impl DrawWalk {
                         ctm = outer;
                     }
                 }
-                Operator::ConcatMatrix(m) => ctm = ctm_multiply(m, &ctm),
-                Operator::PaintXObject(name) => self.paint(resources, name, ctm, depth),
+                Operator::ConcatMatrix(m) => ctm = ctm_multiply(&m, &ctm),
+                Operator::PaintXObject(name) => self.paint(resources, &name, ctm, depth),
                 _ => {}
             }
         }
@@ -522,9 +523,10 @@ impl DrawWalk {
         };
         let inner = resources.for_form(&form);
         let components = |name: &[u8]| inner.inline_image_components(name);
-        let ops = crate::content::parse_with(&form.content, Some(&components));
+        let ops =
+            crate::content::Operators::new(&form.content).with_inline_components(Some(&components));
         self.forms.push(id);
-        self.content(&inner, &ops, ctm_multiply(&form.matrix, &ctm), depth + 1);
+        self.content(&inner, ops, ctm_multiply(&form.matrix, &ctm), depth + 1);
         let _ = self.forms.pop();
     }
 }

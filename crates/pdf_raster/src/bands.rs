@@ -280,7 +280,6 @@ fn draw_bands<E>(
     let unsupported_features = pdf_interp::page_unsupported_features(&session.doc, page_id);
     warn_unsupported(session, page_num, &unsupported_features);
     let content = page_content(session, page_id)?;
-    let ops = pdf_interp::parse_page_content(&session.doc, page_id, &content.bytes);
 
     let mut buffers = CanvasBuffers::default();
     let mut state: Option<PageState> = None;
@@ -294,7 +293,7 @@ fn draw_bands<E>(
             page_num,
             page_id,
             &band_view,
-            &ops,
+            &content.bytes,
             params,
             plan.policy,
         )?;

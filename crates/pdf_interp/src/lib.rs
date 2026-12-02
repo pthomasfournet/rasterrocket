@@ -763,16 +763,31 @@ fn page_user_unit(
 ///
 /// An inline image that names its colour space from the page's resources
 /// has its data length computed through them.  The operators borrow
-/// `bytes` wherever an operand needs no decoding.
+/// `bytes` wherever an operand needs no decoding.  The list takes many
+/// times the memory of `bytes`: [`with_page_operators`] reads the operators
+/// one at a time, and [`renderer::PageRenderer::execute_page_content`]
+/// executes them as they are read.
 #[must_use]
 pub fn parse_page_content<'a>(
     doc: &Document,
     page_id: pdf::ObjectId,
     bytes: &'a [u8],
 ) -> Vec<content::Operator<'a>> {
+    with_page_operators(doc, page_id, bytes, |ops| ops.collect())
+}
+
+/// Call `f` with the operators of `bytes`, the content of page `page_id`
+/// (from [`pdf::Document::page_content`]), read as `f` asks for them (see
+/// [`parse_page_content`]).
+pub fn with_page_operators<'a, R>(
+    doc: &Document,
+    page_id: pdf::ObjectId,
+    bytes: &'a [u8],
+    f: impl FnOnce(content::Operators<'a, '_>) -> R,
+) -> R {
     let resources = resources::PageResources::new(doc, page_id);
     let components = |name: &[u8]| resources.inline_image_components(name);
-    content::parse_with(bytes, Some(&components))
+    f(content::Operators::new(bytes).with_inline_components(Some(&components)))
 }
 
 // ── §7.7.3.4 inheritance + §14.11.2 clamp tests ──────────────────────────────

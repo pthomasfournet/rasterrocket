@@ -87,8 +87,8 @@ PDF bytes on disk
     ▼ rasterrocket_parser::Document  (in-tree lazy mmap parser)
 rasterrocket_interp::open()
     │
-    ▼ Vec<Operator>
-rasterrocket_interp::parse_page_content()    content tokenizer → operator decode (operands borrow the content)
+    ▼ content::Operators  (an iterator: the content is decoded as it is executed)
+PageRenderer::execute_page_content()         content tokenizer → operator decode (operands borrow the content)
     │
     ▼ PageCanvas  (blank, sized by PageGeometry::size_px or a band's window):
     │             Bitmap<Rgb8> / Bitmap<Rgb16>, or an ink canvas

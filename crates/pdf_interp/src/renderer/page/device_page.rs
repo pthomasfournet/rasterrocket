@@ -126,14 +126,14 @@ const fn ineligible_canvas(ink: bool, group: bool, vector_antialias: bool) -> Op
 /// paint is made under, the way a glyph is drawn or the way an image is
 /// sampled.
 #[must_use]
-pub fn device_page_ineligible(
+pub fn device_page_ineligible<'o>(
     ink: bool,
     group: bool,
     vector_antialias: bool,
-    ops: &[Operator<'_>],
+    ops: impl IntoIterator<Item = Operator<'o>>,
 ) -> Option<&'static str> {
     ineligible_canvas(ink, group, vector_antialias)
-        .or_else(|| ops.iter().find_map(unsupported_operator))
+        .or_else(|| ops.into_iter().find_map(|op| unsupported_operator(&op)))
 }
 
 /// The refusal reason of a command the page cannot take.

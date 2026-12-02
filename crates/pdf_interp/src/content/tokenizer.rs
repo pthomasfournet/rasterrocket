@@ -48,6 +48,16 @@ pub enum Token<'a> {
 /// use) is bounded by this constant regardless of input.
 const MAX_NESTING: usize = 256;
 
+/// The most tokens an outermost array or dictionary holds, its nested
+/// containers' included, short of the containers that enclose the last of
+/// them; those after are read and dropped.
+///
+/// A token takes sixteen times the two bytes a one-digit number takes in
+/// the source, so this bounds an operand at 64 MiB whatever the length of
+/// its stream.  The arrays of the grammar hold a line of text (`TJ`), a
+/// dash pattern or a colour.
+const MAX_CONTAINER_TOKENS: usize = 1 << 20;
+
 /// The component count of a colour space named from the `/ColorSpace`
 /// resources, for an inline image's data length; `None` for a name the
 /// resources do not define.
@@ -62,6 +72,8 @@ pub struct Tokenizer<'a, 'c> {
     pos: usize,
     /// Number of arrays and dictionaries currently open.
     depth: usize,
+    /// Number of tokens kept in the outermost open array or dictionary.
+    held: usize,
     /// Resolves a named colour space of an inline image to its component
     /// count (see [`inline_data_len`]).
     inline_components: Option<InlineComponents<'c>>,
@@ -75,6 +87,7 @@ impl<'a> Tokenizer<'a, 'static> {
             src,
             pos: 0,
             depth: 0,
+            held: 0,
             inline_components: None,
         }
     }
@@ -93,6 +106,7 @@ impl<'a> Tokenizer<'a, '_> {
             src: self.src,
             pos: self.pos,
             depth: self.depth,
+            held: self.held,
             inline_components: components,
         }
     }
@@ -284,6 +298,19 @@ impl<'a> Tokenizer<'a, '_> {
         out
     }
 
+    /// Add `tok` to `items`, the elements of an open container, unless the
+    /// outermost one already holds [`MAX_CONTAINER_TOKENS`].  A container
+    /// that kept elements of its own is added whatever the count: there
+    /// are no more of those than elements kept.
+    fn keep(&mut self, items: &mut Vec<Token<'a>>, tok: Token<'a>) {
+        if self.held < MAX_CONTAINER_TOKENS {
+            self.held += 1;
+            items.push(tok);
+        } else if matches!(&tok, Token::Array(inner) | Token::Dict(inner) if !inner.is_empty()) {
+            items.push(tok);
+        }
+    }
+
     fn read_array(&mut self) -> Vec<Token<'a>> {
         // Caller has verified the current byte is '['; skip it.
         self.advance();
@@ -298,7 +325,7 @@ impl<'a> Tokenizer<'a, '_> {
                 }
                 _ => {
                     if let Some(tok) = self.next_token() {
-                        items.push(tok);
+                        self.keep(&mut items, tok);
                     }
                 }
             }
@@ -326,7 +353,7 @@ impl<'a> Tokenizer<'a, '_> {
                 Some(b'>') => self.advance(),
                 _ => {
                     if let Some(tok) = self.next_token() {
-                        items.push(tok);
+                        self.keep(&mut items, tok);
                     }
                 }
             }
@@ -472,6 +499,9 @@ impl<'a> Tokenizer<'a, '_> {
                         self.pos += 2;
                         return Some(Token::Dict(Vec::new()));
                     }
+                    if self.depth == 0 {
+                        self.held = 0;
+                    }
                     self.depth += 1;
                     let items = self.read_dict();
                     self.depth -= 1;
@@ -482,6 +512,9 @@ impl<'a> Tokenizer<'a, '_> {
                     if self.depth >= MAX_NESTING {
                         self.advance();
                         return Some(Token::Array(Vec::new()));
+                    }
+                    if self.depth == 0 {
+                        self.held = 0;
                     }
                     self.depth += 1;
                     let items = self.read_array();
@@ -940,5 +973,32 @@ mod tests {
         let toks = tokens(&src);
         assert_eq!(nesting_depth(&toks[0]), MAX_NESTING);
         assert_eq!(&toks[1..], &[Token::Number(1.0), Token::Op(b"g")]);
+    }
+
+    /// An outermost array keeps `MAX_CONTAINER_TOKENS` tokens, those of the
+    /// arrays nested in it included; the rest is read and dropped, and the
+    /// next array starts a new count.
+    #[test]
+    fn a_container_holds_a_bounded_number_of_tokens() {
+        fn held(tok: &Token<'_>) -> usize {
+            match tok {
+                Token::Array(items) | Token::Dict(items) => {
+                    items.len() + items.iter().map(held).sum::<usize>()
+                }
+                _ => 0,
+            }
+        }
+        let mut src = b"[[".to_vec();
+        src.extend(b"0 ".repeat(MAX_CONTAINER_TOKENS));
+        src.extend_from_slice(b"] 1 2 3] [4 5] n");
+        let toks = tokens(&src);
+        assert_eq!(toks.len(), 3);
+        // The inner array's elements, and the inner array.
+        assert_eq!(held(&toks[0]), MAX_CONTAINER_TOKENS + 1);
+        assert_eq!(
+            toks[1],
+            Token::Array(vec![Token::Number(4.0), Token::Number(5.0)])
+        );
+        assert_eq!(toks[2], Token::Op(b"n"));
     }
 }

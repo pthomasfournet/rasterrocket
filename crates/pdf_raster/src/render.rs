@@ -575,7 +575,6 @@ pub(crate) fn with_page_job<R>(
     let unsupported_features = pdf_interp::page_unsupported_features(doc, page_id);
     warn_unsupported(session, page_num, &unsupported_features);
     let content = page_content(session, page_id)?;
-    let ops = pdf_interp::parse_page_content(doc, page_id, &content.bytes);
 
     // The view carries the full-precision scales that also sized the page,
     // so the CTM's translation terms are consistent with the bitmap extent.
@@ -584,7 +583,7 @@ pub(crate) fn with_page_job<R>(
         page_num,
         page_id,
         &view,
-        &ops,
+        &content.bytes,
         params,
         effective_policy,
     )?;
@@ -792,7 +791,8 @@ pub(crate) struct PageJob<'a> {
     pub(crate) page_num: u32,
     page_id: pdf::ObjectId,
     view: &'a pdf_interp::renderer::PageView,
-    pub(crate) ops: &'a [pdf_interp::content::Operator<'a>],
+    /// The page's decoded content.
+    content: &'a [u8],
     /// The page group the page is painted as.
     pub(crate) group: Option<pdf_interp::resources::TransparencyGroupParams>,
     /// The canvas the page is painted on.
@@ -809,7 +809,7 @@ pub(crate) struct PageJob<'a> {
 }
 
 impl<'a> PageJob<'a> {
-    /// The job of drawing `ops`, the content of page `page_id`, in `view`
+    /// The job of drawing `content`, the content of page `page_id`, in `view`
     /// as `params` asks.  The page is painted on an ink canvas, which
     /// simulates overprint, when the session simulates it and some
     /// graphics state the page draws with sets it (see [`canvas_request`]).
@@ -822,7 +822,7 @@ impl<'a> PageJob<'a> {
         page_num: u32,
         page_id: pdf::ObjectId,
         view: &'a pdf_interp::renderer::PageView,
-        ops: &'a [pdf_interp::content::Operator<'a>],
+        content: &'a [u8],
         params: &'a RenderParams,
         policy: crate::BackendPolicy,
     ) -> Result<Self, RasterError> {
@@ -838,7 +838,7 @@ impl<'a> PageJob<'a> {
             page_num,
             page_id,
             view,
-            ops,
+            content,
             group: page_group(doc, page_id, params.transparent_background),
             canvas,
             depth,
@@ -846,6 +846,15 @@ impl<'a> PageJob<'a> {
             params,
             policy,
         })
+    }
+
+    /// Call `f` with the page's operators, read as `f` asks for them.
+    #[cfg(device_pages)]
+    pub(crate) fn with_operators<R>(
+        &self,
+        f: impl FnOnce(pdf_interp::content::Operators<'_, '_>) -> R,
+    ) -> R {
+        pdf_interp::with_page_operators(&self.session.doc, self.page_id, self.content, f)
     }
 
     /// The working space the page is composited in.
@@ -941,7 +950,7 @@ impl<'a> PageJob<'a> {
         // non-`Ready` and reclaim's `if let Ready` guard skips it (no clobber).
         let guard = DecoderReclaim(renderer);
         lend_decoders(self.session, guard.0, self.policy)?;
-        guard.0.execute(self.ops);
+        guard.0.execute_page_content(self.content);
         if self.session.annotations {
             guard.0.render_annotations(self.page_id);
         }

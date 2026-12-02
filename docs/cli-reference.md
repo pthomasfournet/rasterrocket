@@ -173,6 +173,9 @@ demand. None of these bounds fails the page; the rest of the page renders:
 |---|---|---|
 | Graphics-state saves (`q`) | 16 384 nested | deeper `q`/`Q` pairs share one state (one warning) |
 | Array and dictionary nesting in a content stream | 256 levels | a deeper container is read as empty and its contents as elements of the enclosing one |
+| Tokens of one array or dictionary operand in a content stream, nested ones included | 2²⁰ | the rest of the operand is read and dropped |
+| Operands before one operator | 1 024 | the earlier ones, which no operator takes, are dropped |
+| Operators between a string and the string shown next to it, whose characters shape its ends (contextual forms, ligatures and kerning of a substituted font) | 4 096 | the two strings are shaped apart |
 | Triangles decoded from one mesh shading | 2²² | the rest of the mesh is not drawn (one warning) |
 | Dashes in one stroke | 2²⁰ | the stroke is drawn solid |
 | `CMap` stream | 16 MiB | the stream is ignored and codes map by identity (warning) |

@@ -88,6 +88,31 @@ impl FormMemo {
         !self.seen.insert(key) && !self.oversized.contains(&key)
     }
 
+    /// The operators `ops` yields, owned, when they fit the budget left;
+    /// `None` once they exceed it, with the form at `key` marked so it is
+    /// not offered again.  Nothing past the budget is collected.
+    pub(super) fn collect<'o>(
+        &mut self,
+        key: FormKey,
+        ops: impl Iterator<Item = Operator<'o>>,
+    ) -> Option<Vec<Operator<'static>>> {
+        let left = self.budget - self.bytes;
+        let mut bytes = 0_usize;
+        let mut owned = Vec::new();
+        for op in ops {
+            let op = op.into_owned();
+            bytes = bytes
+                .saturating_add(size_of::<Operator<'static>>())
+                .saturating_add(op.heap_bytes());
+            if bytes > left {
+                let _ = self.oversized.insert(key);
+                return None;
+            }
+            owned.push(op);
+        }
+        Some(owned)
+    }
+
     /// Keep `form` at `key` when its owned operators fit the budget left,
     /// and return it.  A form that does not fit is marked so it is not
     /// offered again.

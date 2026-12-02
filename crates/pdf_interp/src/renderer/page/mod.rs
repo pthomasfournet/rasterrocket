@@ -119,6 +119,7 @@ use view::initial_gstate;
 pub(crate) use xobject::image_draw_size;
 
 use std::cell::{Cell, RefCell};
+use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -132,7 +133,7 @@ use super::color::InkChannels;
 use super::font_cache::{DocumentFonts, FontCache};
 use super::gstate::{Ctm, GStateStack};
 use crate::PageGeometry;
-use crate::content::Operator;
+use crate::content::{Operator, Operators};
 use crate::resources::{IMAGE_FILTER_COUNT, PageResources};
 use crate::separation::{CanvasRequest, InkSetup};
 #[cfg(any(feature = "gpu-icc", feature = "cache"))]
@@ -231,6 +232,16 @@ const PAGE_RENDER_DEADLINE_SECS: u64 = 60;
 /// Amortises `Instant::now()` cost: one syscall per 4 096 ops is negligible
 /// overhead.  The overrun after a deadline is bounded to ≤ 4 096 extra ops.
 const DEADLINE_CHECK_INTERVAL: u64 = 4_096;
+
+/// The number of operators after an operator that it may read ahead in its
+/// content stream.
+///
+/// A string shown by a shaped face reads ahead for the strings shown next
+/// to it on its baseline (see `text_context`), past operators that set text
+/// state, colour or marked content only; a string further than this from
+/// the one before is no neighbour of it.  The bound lets a content stream
+/// be executed as it is read, whatever its length.
+pub(super) const LOOKAHEAD_OPS: usize = 4096;
 
 /// Upper bound on distinct unsupported-operator keywords tracked per page for
 /// warn-once deduplication.
@@ -1399,49 +1410,90 @@ impl<'doc> PageRenderer<'doc> {
     /// every `DEADLINE_CHECK_INTERVAL` ops to amortise `Instant::now()` cost.
     pub fn execute(&mut self, ops: &[Operator]) {
         for (i, op) in ops.iter().enumerate() {
-            // Bail early if a previous call (e.g. a recursive form XObject)
-            // already tripped the budget.
-            if self.budget_exceeded.is_some() {
-                return;
-            }
-            #[cfg(device_pages)]
-            if self.device_refused() {
-                return;
-            }
-            if self
-                .cancel
-                .as_ref()
-                .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
-            {
-                self.budget_exceeded = Some(RenderAbort::Cancelled {
-                    ops: self.ops_executed,
-                });
-                return;
-            }
-            self.execute_one(op, &ops[i + 1..]);
-            // saturating_add: the op cap fires at MAX_PAGE_OPS long before u64
-            // could wrap, but a test or future caller may set a huge budget
-            // with the deadline disabled — never silently wrap to a low count
-            // (which would mask, not catch, an unbounded stream).
-            self.ops_executed = self.ops_executed.saturating_add(1);
-            if self.ops_executed > self.op_budget {
-                self.budget_exceeded = Some(RenderAbort::OperatorBudget {
-                    ops: self.ops_executed,
-                });
-                return;
-            }
-            // Check the wall-clock deadline periodically to keep the syscall cost low.
-            if self.ops_executed.is_multiple_of(DEADLINE_CHECK_INTERVAL)
-                && self
-                    .deadline
-                    .is_some_and(|dl| std::time::Instant::now() >= dl)
-            {
-                self.budget_exceeded = Some(RenderAbort::Deadline {
-                    ops: self.ops_executed,
-                });
+            let rest = &ops[i + 1..];
+            let rest = &rest[..rest.len().min(LOOKAHEAD_OPS)];
+            if self.step(op, rest).is_break() {
                 return;
             }
         }
+    }
+
+    /// Execute the operators `ops` yields, as [`Self::execute`] executes
+    /// them from a slice, holding at most `2 × LOOKAHEAD_OPS` of them at a
+    /// time: those an operator may read ahead (see `LOOKAHEAD_OPS`).
+    pub fn execute_stream<'o>(&mut self, ops: impl IntoIterator<Item = Operator<'o>>) {
+        const WINDOW: usize = 2 * LOOKAHEAD_OPS;
+        let mut ops = ops.into_iter();
+        let mut window: Vec<Operator<'o>> = Vec::new();
+        let mut next = 0;
+        let mut ended = false;
+        loop {
+            if !ended && window.len() - next <= LOOKAHEAD_OPS {
+                let _ = window.drain(..next);
+                next = 0;
+                window.extend(ops.by_ref().take(WINDOW - window.len()));
+                ended = window.len() < WINDOW;
+            }
+            let Some(op) = window.get(next) else {
+                return;
+            };
+            let rest = &window[next + 1..];
+            let rest = &rest[..rest.len().min(LOOKAHEAD_OPS)];
+            if self.step(op, rest).is_break() {
+                return;
+            }
+            next += 1;
+        }
+    }
+
+    /// Execute `op`, followed in its content stream by `rest`, and charge it
+    /// to the page's budget; `Break` when execution stops: the budget or
+    /// the deadline is exceeded, the render is cancelled or the device
+    /// refused the page.
+    fn step(&mut self, op: &Operator, rest: &[Operator]) -> ControlFlow<()> {
+        // Bail early if a previous call (e.g. a recursive form XObject)
+        // already tripped the budget.
+        if self.budget_exceeded.is_some() {
+            return ControlFlow::Break(());
+        }
+        #[cfg(device_pages)]
+        if self.device_refused() {
+            return ControlFlow::Break(());
+        }
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+        {
+            self.budget_exceeded = Some(RenderAbort::Cancelled {
+                ops: self.ops_executed,
+            });
+            return ControlFlow::Break(());
+        }
+        self.execute_one(op, rest);
+        // saturating_add: the op cap fires at MAX_PAGE_OPS long before u64
+        // could wrap, but a test or future caller may set a huge budget
+        // with the deadline disabled — never silently wrap to a low count
+        // (which would mask, not catch, an unbounded stream).
+        self.ops_executed = self.ops_executed.saturating_add(1);
+        if self.ops_executed > self.op_budget {
+            self.budget_exceeded = Some(RenderAbort::OperatorBudget {
+                ops: self.ops_executed,
+            });
+            return ControlFlow::Break(());
+        }
+        // Check the wall-clock deadline periodically to keep the syscall cost low.
+        if self.ops_executed.is_multiple_of(DEADLINE_CHECK_INTERVAL)
+            && self
+                .deadline
+                .is_some_and(|dl| std::time::Instant::now() >= dl)
+        {
+            self.budget_exceeded = Some(RenderAbort::Deadline {
+                ops: self.ops_executed,
+            });
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
     }
 
     /// Execute `ops` as a content stream nested in the current one: a form
@@ -1458,12 +1510,30 @@ impl<'doc> PageRenderer<'doc> {
     /// unchanged.  Shaping context ends with the stream: the strings shown
     /// in it are no neighbours of those shown after it.
     fn execute_content_stream(&mut self, ops: &[Operator]) {
+        self.execute_nested_stream(|r| r.execute(ops));
+    }
+
+    /// Run `execute`, which executes a content stream nested in the
+    /// current one (see [`Self::execute_content_stream`]).
+    fn execute_nested_stream(&mut self, execute: impl FnOnce(&mut Self)) {
         let scope = self.gstate.enter_stream();
         let enclosing = std::mem::take(&mut self.marked_content);
-        self.execute(ops);
+        execute(self);
         self.text_tail = None;
         self.marked_content = enclosing;
         self.gstate.leave_stream(scope);
+    }
+
+    /// Execute `content`, the page's content (from
+    /// [`pdf::Document::page_content`]), as it is parsed.
+    ///
+    /// An inline image that names its colour space from the page's
+    /// resources has its data length computed through them.  The budget and
+    /// the deadline of [`Self::execute`] apply.
+    pub fn execute_page_content(&mut self, content: &[u8]) {
+        let resources = self.resources.inherited();
+        let components = |name: &[u8]| resources.inline_image_components(name);
+        self.execute_stream(Operators::new(content).with_inline_components(Some(&components)));
     }
 
     /// Render all annotations on the page (PDF §12.5).

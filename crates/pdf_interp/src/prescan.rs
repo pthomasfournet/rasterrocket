@@ -46,7 +46,7 @@ use pdf::{Dictionary, Document, Object, ObjectId};
 use crate::{
     InterpError, PageBox,
     content::Operator,
-    page_size_pts_by_id, parse_page_content,
+    page_size_pts_by_id,
     renderer::{PageDiagnostics, page::source_ppi},
     resources::image::{
         IMAGE_FILTER_COUNT, ImageFilter, dominant_filter, filter_name, inline::parse_inline_params,
@@ -97,21 +97,22 @@ pub fn prescan_page(
     // 2. Walk content stream operators for inline images and text.
     let mut has_vector_text = false;
     let content = doc.page_content(page_id)?;
-    let ops = parse_page_content(doc, page_id, &content.bytes);
-    for op in &ops {
-        match op {
-            Operator::InlineImage { params, .. } => {
-                scan.image(&parse_inline_params(params));
+    crate::with_page_operators(doc, page_id, &content.bytes, |ops| {
+        for op in ops {
+            match op {
+                Operator::InlineImage { params, .. } => {
+                    scan.image(&parse_inline_params(&params));
+                }
+                Operator::ShowText(_)
+                | Operator::ShowTextArray(_)
+                | Operator::MoveNextLineShow(_)
+                | Operator::MoveNextLineShowSpaced { .. } => {
+                    has_vector_text = true;
+                }
+                _ => {}
             }
-            Operator::ShowText(_)
-            | Operator::ShowTextArray(_)
-            | Operator::MoveNextLineShow(_)
-            | Operator::MoveNextLineShowSpaced { .. } => {
-                has_vector_text = true;
-            }
-            _ => {}
         }
-    }
+    });
 
     Ok(PageDiagnostics {
         has_images: scan.has_images,
@@ -225,6 +226,7 @@ fn positive_u32(dict: &Dictionary, key: &[u8]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parse_page_content;
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 

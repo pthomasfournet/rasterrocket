@@ -1428,7 +1428,17 @@ Falls back to US Letter (612 × 792 pt) when neither `CropBox` nor `MediaBox` ca
 pub fn parse_page_content<'a>(doc: &Document, page_id: ObjectId, bytes: &'a [u8]) -> Vec<Operator<'a>>
 ```
 
-Parses `bytes`, the page's content from `Document::page_content(page_id)`, into its operator sequence. An inline image that names its colour space from the page's resources has its data length computed through them. The operators borrow `bytes` wherever an operand needs no decoding (`Operator::into_owned` copies them out), so the caller keeps the content alive while it uses them. Typically called internally by the renderer; exposed for tooling (e.g. the `dump_ops` example).
+Parses `bytes`, the page's content from `Document::page_content(page_id)`, into its operator sequence. An inline image that names its colour space from the page's resources has its data length computed through them. The operators borrow `bytes` wherever an operand needs no decoding (`Operator::into_owned` copies them out), so the caller keeps the content alive while it uses them. Exposed for tooling (e.g. the `dump_ops` example). The list takes many times the memory of the content (56 bytes an operator, whatever its length in the stream), so a renderer of untrusted input does not build it:
+
+```rust
+pub fn with_page_operators<'a, R>(doc: &Document, page_id: ObjectId, bytes: &'a [u8], f: impl FnOnce(content::Operators<'a, '_>) -> R) -> R
+impl PageRenderer<'_> {
+    pub fn execute_page_content(&mut self, content: &[u8])
+    pub fn execute_stream<'o>(&mut self, ops: impl IntoIterator<Item = Operator<'o>>)
+}
+```
+
+`with_page_operators` calls `f` with the same operators as an iterator (`content::Operators`) that reads the content as it is asked. `PageRenderer::execute_page_content` executes the page's content as it is read, holding at most 8 192 operators at a time, under the operator budget and the deadline; `execute_stream` does the same for any iterator of operators, and paints what `execute` paints from a slice of them. The `rasterrocket` crate renders pages this way.
 
 ### `PageGeometry`
 

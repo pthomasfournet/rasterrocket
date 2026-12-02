@@ -507,12 +507,14 @@ fn ruled_out(job: &PageJob<'_>) -> Option<&'static str> {
     if job.space() != pdf_interp::WorkingSpace::Srgb {
         return Some(WIDE);
     }
-    pdf_interp::renderer::device_page_ineligible(
-        job.canvas.is_ink(),
-        job.group.is_some(),
-        job.session.vector_antialias,
-        job.ops,
-    )
+    job.with_operators(|ops| {
+        pdf_interp::renderer::device_page_ineligible(
+            job.canvas.is_ink(),
+            job.group.is_some(),
+            job.session.vector_antialias,
+            ops,
+        )
+    })
 }
 
 /// The paint commands of `job`'s page as the GPU page queue records them,

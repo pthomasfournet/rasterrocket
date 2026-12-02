@@ -2739,3 +2739,52 @@ fn child_renderer_inherits_nesting() {
     assert_eq!(child.active_forms, [(7, 0), (9, 0)]);
     assert_eq!(child.pattern_depth, 3);
 }
+
+/// A content stream executed as it is read paints what the same operators
+/// paint from a slice, over several refills of the lookahead window.
+#[test]
+fn execute_stream_matches_execute() {
+    use super::LOOKAHEAD_OPS;
+    use crate::content::{Operators, parse};
+    use crate::test_helpers::empty_doc;
+
+    let doc = empty_doc();
+    let mut content = Vec::new();
+    for i in 0..3 * LOOKAHEAD_OPS {
+        let (x, y) = (i % 61, (i / 61) % 53);
+        content.extend_from_slice(format!("0.{} g {x} {y} 3 2 re f\n", i % 10).as_bytes());
+    }
+    let ops = parse(&content);
+    assert!(ops.len() > 4 * LOOKAHEAD_OPS);
+
+    let mut from_slice = PageRenderer::new(64, 64, &doc, (1, 0));
+    from_slice.execute(&ops);
+    let mut streamed = PageRenderer::new(64, 64, &doc, (1, 0));
+    streamed.execute_stream(Operators::new(&content));
+    assert_eq!(
+        streamed.ops_executed_for_test(),
+        from_slice.ops_executed_for_test()
+    );
+    assert_eq!(streamed.finish().0.data(), from_slice.finish().0.data());
+}
+
+/// A stream is read no further than the lookahead window past the operator
+/// that exhausts the budget: nothing of its length is held or decoded.
+#[test]
+fn execute_stream_reads_no_further_than_its_window() {
+    use super::LOOKAHEAD_OPS;
+    use crate::content::Operator;
+    use crate::test_helpers::empty_doc;
+
+    let doc = empty_doc();
+    let mut renderer = PageRenderer::new(1, 1, &doc, (1, 0));
+    renderer.set_op_budget_for_test(10);
+    renderer.set_deadline_for_test(None);
+
+    let mut read = 0_usize;
+    renderer.execute_stream(
+        std::iter::repeat_n(Operator::EndPath, 100 * LOOKAHEAD_OPS).inspect(|_| read += 1),
+    );
+    assert!(renderer.budget_status().is_some());
+    assert_eq!(read, 2 * LOOKAHEAD_OPS);
+}
