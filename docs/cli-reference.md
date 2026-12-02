@@ -288,10 +288,10 @@ Spot inks fold into process ink as the union of coverages
 
 ```bash
 # CMYK TIFF of a press PDF at 300 dpi, overprint simulated
-rrocket --cmyk --tiff --overprint -r 300 press.pdf out
+rrocket --cmyk --tiff --overprint -r 300 press.pdf ./out
 
 # CMYK JPEG, separated through the printer's profile
-rrocket --jpegcmyk --jpegopt quality=95 --output-profile coated.icc press.pdf out
+rrocket --jpegcmyk --jpegopt quality=95 --output-profile coated.icc press.pdf ./out
 ```
 
 ---
@@ -360,15 +360,15 @@ file, which describes a display: there is nothing to proof against, and
 
 ```bash
 # How a PDF/X file prints, on this screen's profile, paper white simulated
-rrocket --png --proof=absolute --output-profile display.icc -r 150 book.pdf proof
+rrocket --png --proof=absolute --output-profile display.icc -r 150 book.pdf ./proof
 
 # With overprint simulated and perceptual separation
-rrocket --png --proof --overprint --intent perceptual book.pdf proof
+rrocket --png --proof --overprint --intent perceptual book.pdf ./proof
 ```
 
 ```bash
 # A fine-art print file: 16-bit TIFF for the paper profile, perceptual
-rrocket --depth 16 --tiff --output-profile paper.icc --intent perceptual -r 360 art.pdf out
+rrocket --depth 16 --tiff --output-profile paper.icc --intent perceptual -r 360 art.pdf ./out
 
 # Print through the profile, with black-point compensation
 rrocket --print --output-profile paper.icc --bpc art.pdf
@@ -524,10 +524,10 @@ colour is kept, and a 16-bit page is resampled at 16 bits.
 
 ```bash
 # Phone captures of an open book, held square to the camera: crop and split
-rrocket --crop --split-spreads --gray --png -r 300 book.pdf out
+rrocket --crop --split-spreads --gray --png -r 300 book.pdf ./out
 
 # Captures at an angle: rectify, split and straighten each page
-rrocket --rectify --split-spreads --dewarp --gray --png -r 300 book.pdf out
+rrocket --rectify --split-spreads --dewarp --gray --png -r 300 book.pdf ./out
 ```
 
 ---
@@ -559,7 +559,7 @@ The stages run crop or rectify → split → dewarp → deskew → `--clean-bord
 
 ```bash
 # A batch of unevenly lit flatbed scans, bilevel for OCR
-rrocket --deskew --clean-borders --clean-background --mono --threshold sauvola --tiff -r 300 scans.pdf out
+rrocket --deskew --clean-borders --clean-background --mono --threshold sauvola --tiff -r 300 scans.pdf ./out
 ```
 
 ---
@@ -607,7 +607,7 @@ that says so.
 | `--no-ram` | (heuristic) | Force on-disk output. Disables the default tmpfs redirect for bare stems and writes pages exactly at `OUTPUT_PREFIX`. Mutually exclusive with `--ram`. |
 | `--ram-path PATH` | `/dev/shm/rrocket-<pid>-<nanos>/` | Override the tmpfs directory used by RAM-backed output. Implies `--ram`. The path must not exist: rrocket creates the directory and removes it, with everything in it, on exit like the default one; an existing path is refused. |
 
-By default `rrocket` redirects rendered pages to a freshly-created tmpfs directory under `/dev/shm` whenever the output prefix is a bare stem, because writing to disk is 10–20× slower than RAM and dominates wall time on JPEG-heavy workloads. The directory is printed on stderr at startup and on stdout (so `dir=$(rrocket doc.pdf out)` captures it), and the prefix's file name is the stem inside it (`<dir>/out-1.ppm`, …). On systems without `/dev/shm` (macOS, Windows, the BSDs) there is no default redirect: a bare stem writes to the working directory, `--ram` is refused, and RAM-backed output needs `--ram-path` pointing into a RAM disk you have mounted. On macOS, `diskutil erasevolume APFS rrocket $(diskutil image attach --noMount ram://4194304)` mounts a 2 GiB one at `/Volumes/rrocket` (`hdiutil attach -nomount ram://4194304` on releases without `diskutil image`). On Apple-silicon Macs a RAM disk is no faster than the internal SSD for page output. RAM output is refused where the system's available memory cannot be read (the BSDs), since pages could not be moved to disk before memory runs out. The RAM directory is readable by its owner only.
+By default `rrocket` redirects rendered pages to a freshly-created tmpfs directory under `/dev/shm` whenever the output prefix is a bare stem, because writing to disk is 10–20× slower than RAM and dominates wall time on JPEG-heavy workloads. The directory is printed on stderr at startup and on stdout, for a consumer that reads the pages while rrocket runs (the directory is removed when it exits, see below), and the prefix's file name is the stem inside it (`<dir>/out-1.ppm`, …). The examples in this reference write to `./out`, a path, so their pages stay on disk. On systems without `/dev/shm` (macOS, Windows, the BSDs) there is no default redirect: a bare stem writes to the working directory, `--ram` is refused, and RAM-backed output needs `--ram-path` pointing into a RAM disk you have mounted. On macOS, `diskutil erasevolume APFS rrocket $(diskutil image attach --noMount ram://4194304)` mounts a 2 GiB one at `/Volumes/rrocket` (`hdiutil attach -nomount ram://4194304` on releases without `diskutil image`). On Apple-silicon Macs a RAM disk is no faster than the internal SSD for page output. RAM output is refused where the system's available memory cannot be read (the BSDs), since pages could not be moved to disk before memory runs out. The RAM directory is readable by its owner only.
 
 **The RAM directory is removed when rrocket exits**, whether every page rendered or not, and when it is interrupted. RAM output is for a consumer that reads pages while rrocket is still running; to keep the pages, give a path-like prefix (`./out`, `/data/out`) or pass `--no-ram`. An interrupt (below) stops the run and removes the directory. A process killed outright (`SIGKILL`, a second interrupt) or aborted by a panic leaves the directory behind; `/dev/shm` and a RAM disk are cleared at reboot, a `--ram-path` elsewhere is not. A standard output that is a closed pipe does not fail the run: the directory's name is written to no one.
 
@@ -678,22 +678,22 @@ That error is fatal under `--backend auto` as well, because a selector that matc
 
 ```bash
 # Confirm CUDA is active (fails loudly if no NVIDIA GPU)
-rrocket --backend cuda -r 150 document.pdf out
+rrocket --backend cuda -r 150 document.pdf ./out
 
 # Confirm Vulkan is active (fails loudly if no Vulkan 1.3+ device)
-rrocket --backend vulkan -r 150 document.pdf out
+rrocket --backend vulkan -r 150 document.pdf ./out
 
 # Force CPU-only (useful for benchmarking without GPU)
-rrocket --backend cpu -r 150 document.pdf out
+rrocket --backend cpu -r 150 document.pdf ./out
 
 # Run the Vulkan backend on the integrated GPU instead of the discrete one
-rrocket --backend vulkan --vulkan-device radv document.pdf out
+rrocket --backend vulkan --vulkan-device radv document.pdf ./out
 
 # Render GPU pages on every usable GPU at once
-rrocket --gpu-pages --gpu-devices all document.pdf out
+rrocket --gpu-pages --gpu-devices all document.pdf ./out
 
 # Use VA-API on a specific render node instead of the probed one
-rrocket --backend vaapi --vaapi-device /dev/dri/renderD129 document.pdf out
+rrocket --backend vaapi --vaapi-device /dev/dri/renderD129 document.pdf ./out
 ```
 
 ---
@@ -756,34 +756,34 @@ already contain.
 rrocket document.pdf ./out
 
 # Render pages 3–7 at 300 DPI, grayscale PNG
-rrocket -f 3 -l 7 -r 300 --gray --png document.pdf out
+rrocket -f 3 -l 7 -r 300 --gray --png document.pdf ./out
 
 # Render all pages at 300 DPI, 4 threads, with progress
-rrocket -r 300 --threads 4 -P document.pdf out
+rrocket -r 300 --threads 4 -P document.pdf ./out
 
 # Render only odd pages
-rrocket --odd document.pdf out
+rrocket --odd document.pdf ./out
 
 # Render the first page only, to cover.ppm
 rrocket --singlefile document.pdf ./cover
 
 # Render at 150 DPI, zero-pad page numbers to 3 digits: out-001.ppm
-rrocket -r 150 --forcenum 3 document.pdf out
+rrocket -r 150 --forcenum 3 document.pdf ./out
 
 # Render with underscore separator: out_1.ppm
-rrocket --sep _ document.pdf out
+rrocket --sep _ document.pdf ./out
 
 # Render only the top-left 1000 × 800 pixels of each page at 300 DPI
-rrocket -r 300 -x 0 -y 0 -W 1000 -H 800 --png document.pdf tile
+rrocket -r 300 -x 0 -y 0 -W 1000 -H 800 --png document.pdf ./tile
 
 # Fit each page in a 2000-pixel box
-rrocket --scale-to 2000 --png document.pdf out
+rrocket --scale-to 2000 --png document.pdf ./out
 
 # Encrypted document you own, with its password, no prompt
-rrocket --decrypt-owned --password secret document.pdf out
+rrocket --decrypt-owned --password secret document.pdf ./out
 
 # Print rendering: layers in their Print state, print-flagged annotations only
-rrocket --purpose print document.pdf out
+rrocket --purpose print document.pdf ./out
 
 # Print-production file: simulate overprint and spot inks, PNG on disk
 rrocket --overprint -r 300 --png document.pdf ./proof

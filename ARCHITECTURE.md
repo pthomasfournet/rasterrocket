@@ -69,7 +69,7 @@ rasterrocket-parser  (in-tree lazy mmap PDF parser; used by rasterrocket-interp)
 rasterrocket-camera  (camera-capture page cleanup on 8-bit gray: crop, rectify,
                       spread split, dewarp; std only; used by the CLI)
 
-pdf_bridge  (unused in render path; poppler reference baseline only)
+pdf_bridge  (poppler wrapper; nothing depends on it)
 ```
 
 `rasterrocket-color` and `rasterrocket-render` are the foundation. Nothing above them has knowledge of PDF.
@@ -1791,9 +1791,9 @@ holds the glyph bitmaps of every page through `quick_cache::sync::Cache`
 ## 8. Key design decisions
 
 **Everything in process.**
-Everything runs in-process, decryption included. The Poppler wrapper (`pdf_bridge`) is kept as a
-reference baseline for pixel-diff regression tests; it is never linked in the
-production render path.
+Everything runs in-process, decryption included. The Poppler wrapper (`pdf_bridge`) is kept in
+the workspace but nothing depends on it: the pixel comparisons (`tests/compare/`) run the
+reference renderers' own binaries, and it is never linked in the production render path.
 
 **Generic over pixel type.**
 `Bitmap<P>` and all fill functions are generic over `P: Pixel`. The compiler

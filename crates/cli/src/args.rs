@@ -1968,10 +1968,10 @@ impl OutputFormat {
 /// `--backend` argument value parsed by clap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum BackendArg {
-    /// Auto-select: Vulkan if compiled in, present and one of its kernels is
-    /// enabled, else CUDA, else CPU.
-    /// Silent fallback at every step.  This is the default; when omitted,
-    /// `PDF_RASTER_BACKEND` is also consulted.
+    /// CPU; no Vulkan device or CUDA context is opened at start-up, and
+    /// --gpu-pages opens a Vulkan device once a page may render on it.
+    /// This is the default; when omitted, `PDF_RASTER_BACKEND` is
+    /// consulted.
     Auto,
     /// Skip all GPU init; use CPU paths only.
     Cpu,

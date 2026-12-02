@@ -4,8 +4,9 @@
 //! to decode JPEG bitstreams on the GPU, writing finished pixel bytes directly
 //! into a host `Vec<u8>` via an async CUDA stream.
 //!
-//! On the RTX 5070 (Blackwell, CC 12.0) this runs at ~10 GB/s, roughly 10–20×
-//! faster than the CPU software JPEG path for large images.  We use
+//! Dispatch is disabled by default (the interpreter's JPEG area threshold is
+//! `u32::MAX`): measured on consumer GPUs, per-image device decoding is
+//! slower than the multithreaded CPU decoder.  We use
 //! `NVJPEG_BACKEND_GPU_HYBRID` (GPU Huffman + CUDA SM IDCT/colour-convert), which
 //! scales well with many concurrent Rayon threads each owning their own decoder.
 //! `NVJPEG_BACKEND_HARDWARE` (fixed-function engine) is not used: it serialises
