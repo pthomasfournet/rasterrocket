@@ -403,10 +403,12 @@ impl GlyphInfo {
 
     pub(crate) fn init_unicode_props(&mut self, scratch_flags: &mut ScratchFlags) {
         let u = self.as_codepoint();
-        let gc = u.general_category();
-        let mut props = gc.0 as u16;
-
-        if u >= 0x80 {
+        let mut props;
+        if let Some(gc) = crate::unicode::GeneralCategory::ASCII.get(u as usize) {
+            props = u16::from(gc.0);
+        } else {
+            let gc = u.general_category();
+            props = u16::from(gc.0);
             if u.is_default_ignorable() {
                 props |= UnicodeProps::IGNORABLE.bits();
                 *scratch_flags |= HB_BUFFER_SCRATCH_FLAG_HAS_DEFAULT_IGNORABLES;
@@ -734,25 +736,70 @@ impl Buffer {
         }
     }
 
+    /// Appends Latin-1 bytes with clusters numbered from the given byte offset.
+    pub fn push_latin1(&mut self, bytes: &[u8], cluster_offset: u32) {
+        self.push_code_units(bytes, cluster_offset);
+    }
+
+    /// Appends UTF-16 with clusters numbered from `cluster_offset` in code units.
+    /// Each unpaired surrogate is replaced with U+FFFD.
+    pub fn push_utf16(&mut self, units: &[u16], cluster_offset: u32) {
+        if units.is_empty() {
+            return;
+        }
+        if units.iter().all(|unit| !(0xD800..=0xDFFF).contains(unit)) {
+            self.push_code_units(units, cluster_offset);
+            return;
+        }
+        let end = self.len.saturating_add(units.len());
+        if !self.ensure(end) {
+            return;
+        }
+        self.content_type = Some(ContentType::Unicode);
+        let Some(slots) = self.info.get_mut(self.len..end) else {
+            return;
+        };
+        let mut cluster = cluster_offset;
+        for (slot, decoded) in slots
+            .iter_mut()
+            .zip(char::decode_utf16(units.iter().copied()))
+        {
+            let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+            *slot = GlyphInfo {
+                glyph_id: ch as u32,
+                cluster,
+                ..GlyphInfo::default()
+            };
+            self.len += 1;
+            cluster = cluster.wrapping_add(ch.len_utf16() as u32);
+        }
+    }
+
     /// Appends codepoints with cluster values starting at zero.
     ///
     /// Cluster indices restart at zero on each call.
     pub fn push_codepoints(&mut self, codepoints: &[u32]) {
-        if !self.ensure(self.len + codepoints.len()) {
+        self.push_code_units(codepoints, 0);
+    }
+
+    fn push_code_units<T: Copy + Into<u32>>(&mut self, units: &[T], cluster_offset: u32) {
+        let start = self.len;
+        let end = start.saturating_add(units.len());
+        if !self.ensure(end) {
             return;
         }
         self.content_type = Some(ContentType::Unicode);
-        let Some(slots) = self.info.get_mut(self.len..) else {
+        let Some(slots) = self.info.get_mut(start..end) else {
             return;
         };
-        for (slot, (i, &c)) in slots.iter_mut().zip(codepoints.iter().enumerate()) {
+        for (i, (slot, &unit)) in slots.iter_mut().zip(units).enumerate() {
             *slot = GlyphInfo {
-                glyph_id: c,
-                cluster: i as u32,
+                glyph_id: unit.into(),
+                cluster: cluster_offset.wrapping_add(i as u32),
                 ..GlyphInfo::default()
             };
-            self.len += 1;
         }
+        self.len = end;
     }
 
     /// Appends glyph infos to the buffer.
@@ -2796,6 +2843,23 @@ pub const HB_BUFFER_SCRATCH_FLAG_SHAPER0: u32 = 0x0100_0000;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_props_match_the_unicode_backend() {
+        for glyph_id in 0..128 {
+            let mut info = GlyphInfo {
+                glyph_id,
+                ..GlyphInfo::default()
+            };
+            let mut flags = 0;
+            info.init_unicode_props(&mut flags);
+            assert_eq!(
+                info.unicode_props(),
+                u16::from(glyph_id.general_category().0)
+            );
+            assert_eq!(flags, 0);
+        }
+    }
 
     #[test]
     fn flag_ranges_follow_cluster_monotonicity() {
