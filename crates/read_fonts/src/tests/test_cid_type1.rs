@@ -424,3 +424,41 @@ fn font_dicts_naming_one_subr_map_share_their_subrs() {
     assert_eq!(font.subrs.len(), 1);
     assert_eq!(font.subrs[0].data.len(), 8);
 }
+
+#[test]
+fn empty_subrs_are_bounded_by_the_data_section() {
+    // Every offset of the section is 0, so each subroutine is empty, and
+    // each font dictionary declares a different count, so none shares its
+    // subroutines: 64 dictionaries of about 1000 index entries each over a
+    // section of 4096 bytes.
+    let binary = vec![0u8; 4096];
+    let mut out = String::from(
+        "%!PS-Adobe-3.0 Resource-CIDFont\n/CIDFontName /Test def\n\
+         /CIDMapOffset 0 def\n/FDBytes 0 def\n/GDBytes 4 def\n\
+         /CIDCount 0 def\n/FDArray 64 array\n",
+    );
+    for i in 0..64 {
+        out += &format!(
+            "dup {i}\n%ADOBeginFontDict\n/FontMatrix [{IDENTITY}] def\n/lenIV -1 def\n\
+             /SubrMapOffset 0 def\n/SDBytes 4 def\n\
+             /SubrCount {} def\n%ADOEndFontDict\nput\n",
+            1000 - i
+        );
+    }
+    out += &format!("def\n(Binary) {} StartData ", binary.len());
+    let mut out = out.into_bytes();
+    out.extend_from_slice(&binary);
+    assert!(CidType1Font::new(&out).is_err());
+
+    // One such dictionary fits: its entries are within the section.
+    let font = CidType1Font::new(&raw_font(&binary, 0, 1, 0, 1000)).unwrap();
+    assert_eq!(font.subrs[0].index.len(), 1000);
+}
+
+#[test]
+fn glyphs_are_held_for_sixteen_bit_cids_only() {
+    let cid_count = 70_000;
+    let binary = cidmap(cid_count, |_| 0);
+    let font = CidType1Font::new(&raw_font(&binary, cid_count, 1, 0, 0)).unwrap();
+    assert_eq!(font.num_glyphs(), 65_536);
+}

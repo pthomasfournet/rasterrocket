@@ -76,6 +76,15 @@ release). It is not published and changes are not sent upstream.
   unreadable `FontMatrix` is ignored instead of failing the font. Errors
   are reported with the `model::Error` kinds the Type 1 reader uses. Tests:
   `ps::type1::cid::tests::*` (in `src/tests/test_cid_type1.rs`).
+- `CidType1Font`: the subroutines of a font's dictionaries together
+  number at most the bytes of the data section and at most 2^20, and
+  glyph entries are held for at most 65 536 CIDs. An empty subroutine cost nothing, so font dictionaries
+  that each declared a different count over one map of zero offsets kept
+  an index entry (24 bytes) for every declared subroutine: 64
+  dictionaries over a 1 MiB section took 1.6 GB from a 2.9 KB PDF. A
+  declared `CIDCount` of millions kept 32 bytes for each. Tests:
+  `empty_subrs_are_bounded_by_the_data_section`,
+  `glyphs_are_held_for_sixteen_bit_cids_only`.
 - `CidType1Font`: decoded subroutines and charstrings are bounded by the
   length of the data section. The CIDMap and the subroutine maps are
   offsets into that section, and the ranges of different CIDs (or the
