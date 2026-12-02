@@ -173,8 +173,12 @@ impl IccProfile {
     /// does not parse compiles no conversion of its own.
     fn new(bytes: Option<&[u8]>, n: u8) -> Self {
         let profile = bytes.and_then(|bytes| {
-            ColorProfile::new_from_slice(bytes)
-                .map_err(|e| log::debug!("colorspace: ICC profile parse failed: {e}"))
+            crate::pcs::guard::parse(bytes)
+                .map_err(|e| {
+                    log::warn!(
+                        "colorspace: ICC profile unreadable ({e}); its alternate space is used"
+                    );
+                })
                 .ok()
         });
         let absolute = profile

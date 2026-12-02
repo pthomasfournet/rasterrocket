@@ -140,7 +140,7 @@ impl GroupRgb {
             RgbGroupSpace::Icc(id) => {
                 let bytes =
                     fetch_profile_bytes(doc, id).ok_or("the profile stream does not decode")?;
-                let profile = ColorProfile::new_from_slice(&bytes).map_err(|e| e.to_string())?;
+                let profile = crate::pcs::guard::parse(&bytes)?;
                 if profile.color_space != moxcms::DataColorSpace::Rgb {
                     return Err("the profile is not RGB".to_owned());
                 }

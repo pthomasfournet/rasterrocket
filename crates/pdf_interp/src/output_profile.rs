@@ -216,8 +216,7 @@ impl OutputProfile {
     /// checked in that order.
     pub fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Result<Self, OutputProfileError> {
         let bytes = bytes.into();
-        let profile = ColorProfile::new_from_slice(&bytes)
-            .map_err(|e| OutputProfileError::Unreadable(e.to_string()))?;
+        let profile = crate::pcs::guard::parse(&bytes).map_err(OutputProfileError::Unreadable)?;
         let space = match profile.color_space {
             DataColorSpace::Rgb => OutputSpace::Rgb,
             DataColorSpace::Gray => OutputSpace::Gray,
