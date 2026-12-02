@@ -398,3 +398,13 @@ The 21 upstream commits to the crate after `7fd6c70b` were read on
   samples. Tests: `idct::tests::idct_4x4` and the rounding tests, which
   check whatever the dispatcher picks; the arm64 Linux CI leg now runs
   `cargo test -p zune-jpeg --lib`.
+
+- **AC refinement folds all 64 coefficients to test a block for zeros**
+  (`d8a240822`, supersedes `36402d3b1`). Inside an end-of-band run the
+  test was `&block[1..] != &[0; 63]`, a memcmp call per block; the DC term
+  is now zeroed, the 64 coefficients OR-ed together, and the DC restored.
+  Over 40 progressive frames of corpus-08, one core, identical output:
+  `target-cpu=generic` 9.19 → 8.69 G instructions (−5.5 %), 3.56 → 3.39 G
+  cycles (−4.8 %); `target-cpu=native` (Zen 5) 8.26 → 8.12 G
+  instructions, cycles unchanged. Upstream's x86 slowdown (16–22 %) was
+  the 63-element fold of `36402d3b1`, which is not taken.

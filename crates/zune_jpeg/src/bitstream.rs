@@ -1021,7 +1021,7 @@ impl BitStream for BitStreamHuffman {
         }
         return Ok(true);
     }
-    #[allow(clippy::too_many_lines, clippy::op_ref)]
+    #[allow(clippy::too_many_lines)]
     fn decode_mcu_ac_refine<T>(
         &mut self,
         reader: &mut ZReader<T>,
@@ -1120,7 +1120,15 @@ impl BitStream for BitStreamHuffman {
         }
         if self.eob_run > 0 {
             // only run if block does not consists of purely zeroes
-            if &block[1..] != &[0; 63] {
+            //
+            // The DC term is zeroed and all 64 coefficients OR-ed together: a
+            // whole-block fold vectorizes, unlike `&block[1..] != &[0; 63]` (a
+            // 126-byte memcmp call) or a 63-element fold.
+            let dc_term = block[0];
+            block[0] = 0;
+            let any_nonzero = block.iter().fold(0, |acc, &coefficient| acc | coefficient) != 0;
+            block[0] = dc_term;
+            if any_nonzero {
                 self.refill(reader)?;
 
                 while k <= self.spec_end {
