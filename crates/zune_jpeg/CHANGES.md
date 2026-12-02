@@ -460,3 +460,34 @@ The 21 upstream commits to the crate after `7fd6c70b` were read on
   now requires 4:2:0, 4:2:2 and 4:4:0 frames of 43 × 37 in all ten scan
   layouts, and two of 65 × 65, to match `djpeg -dct int` exactly, with
   and without SIMD.
+
+### Already here, in this fork's own code
+
+- `36402d3b1` (an aarch64-only fold for the same all-zero test):
+  superseded by `d8a240822`, above.
+- `ab25942cf` (NEON YCbCr conversion as a whole part plus a 16-bit
+  fraction): the fork's NEON converter already has that form (the
+  accurate integer decode entry, `8385ce39`).
+- `3a04529cb` (bounds-checked slice loads in the NEON conversion): the
+  fork's loads already take `&[i16; 16]` slices.
+- `9fa5ad724` reverts `2d27aa26`, which the fork never took: every ICC
+  chunk is kept.
+
+### Left out
+
+- **Reduced-size (scaled IDCT) output**: `2cab1cf77`, `bdbef9073`,
+  `4950ae18e`, `8e1139199`, `8ce33f43f`, `1194b07dd`. Built on the
+  incremental decoding and raw-plane output left out above, and
+  `1194b07dd` needs an unreleased zune-core. Its scaled IDCT kernels
+  (`idct_scaled_4x4`, `_2x2`, `_1x1`, and the 3/8–7/8 bases of
+  `scaled_basis.rs`) are the piece to lift if reduced-size decoding is
+  taken up again.
+- **Strict mode only**: `391427486` (scan layouts outside T.81 B.2.3),
+  `7fb841600` (scans out of progression). Lenient decoding, which the
+  renderer and the comic reader use, is unchanged by both.
+- `6bde18d29` (`core::simd` instead of `std::simd` in the nightly-only
+  `portable_simd` up-sampler): the fork builds that file only with `std`.
+- `f5896b09f` (`#[inline(always)]` on the scalar colour conversion, for
+  aarch64 and wasm32): the scalar path runs on aarch64 only for BGR/BGRA
+  output or with NEON off, neither of which the renderer asks for.
+- `c5023602a`: upstream CI.
