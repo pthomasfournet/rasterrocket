@@ -167,7 +167,8 @@ pub struct PageDiagnostics {
     pub device_page: DevicePage,
     /// The rendering intents in force at the page's marking operators:
     /// the graphics state's (`ri`, `ExtGState` `RI`) for paths, text and
-    /// shadings, an image's own `Intent` where it has one.  Empty on a
+    /// shadings, an image's own `Intent` where it has one, including the
+    /// marks inside tiling-pattern cells and Type 3 glyphs.  Empty on a
     /// page that marks nothing.
     pub content_intents: crate::IntentSet,
     /// The rendering intent the page was converted to its output profile

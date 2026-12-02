@@ -233,3 +233,38 @@ fn use_black_pt_comp_switches_compensation() {
         );
     }
 }
+
+/// The marks inside a tiling pattern's cell are the page's marks: the
+/// pattern `/T` (5) paints under the saturation intent its content sets,
+/// whether or not the fill that uses it reaches a pixel of the window.
+#[test]
+fn a_tiling_cell_marks_under_its_own_intents() {
+    use RenderingIntent::{RelativeColorimetric, Saturation};
+    const CELL: &str = "/Saturation ri 0 0 4 4 re f";
+    let d = crate::test_helpers::make_doc_with_objects(&[
+        (
+            4,
+            "<< /Type /Page /Resources << /Pattern << /T 5 0 R >> >> >>".to_owned(),
+        ),
+        (
+            5,
+            format!(
+                "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] \
+                 /XStep 4 /YStep 4 /Resources << >> /Length {} >>\nstream\n{CELL}\nendstream",
+                CELL.len()
+            ),
+        ),
+    ]);
+    let both = set(&[RelativeColorimetric, Saturation]);
+    assert_eq!(intents(&d, "/Pattern cs /T scn 0 0 10 10 re f"), both);
+    assert_eq!(
+        intents(&d, "/Pattern CS /T SCN 2 w 0 5 m 10 5 l S"),
+        both,
+        "stroke"
+    );
+    assert_eq!(
+        intents(&d, "/Pattern cs /T scn 20 20 5 5 re f"),
+        both,
+        "a fill outside the window"
+    );
+}

@@ -488,7 +488,7 @@ impl PageRenderer<'_> {
         // fallback for it.
         let tiled = match pat_name
             .as_deref()
-            .map(|name| region.and_then(|region| self.resolve_pattern(name, region, extent)))
+            .map(|name| self.resolve_pattern_over(name, region, extent))
         {
             Some(Some(PatternPaint::Shading(pattern))) => {
                 self.paint_shading_pattern(&pattern, false, region, |r, pipe, shading| {
@@ -676,7 +676,7 @@ impl PageRenderer<'_> {
         // colour that does not resolve paints nothing.
         let tiled = match pat_name
             .as_deref()
-            .map(|name| region.and_then(|region| self.resolve_pattern(name, region, extent)))
+            .map(|name| self.resolve_pattern_over(name, region, extent))
         {
             Some(Some(PatternPaint::Shading(pattern))) => {
                 self.paint_shading_pattern(&pattern, true, region, |r, pipe, shading| {

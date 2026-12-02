@@ -17,7 +17,7 @@
 //! the canvas's ink setup, which decide the ink they hold.  A raster
 //! rendered while the page's work budget ran out is not kept.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -144,6 +144,9 @@ impl RasterKey {
 pub(super) struct TilingCell {
     pub(super) desc: TilingDescriptor,
     pub(super) ops: Vec<Operator<'static>>,
+    /// The rendering intents the content marks under (see
+    /// [`crate::PageDiagnostics::content_intents`]), once it has run.
+    pub(super) intents: Cell<Option<crate::IntentSet>>,
 }
 
 /// A rasterised tiling cell.
@@ -508,7 +511,11 @@ impl PageRenderer<'_> {
                     .into_iter()
                     .map(Operator::into_owned)
                     .collect();
-                Rc::new(TilingCell { desc, ops })
+                Rc::new(TilingCell {
+                    desc,
+                    ops,
+                    intents: Cell::new(None),
+                })
             })
         })
     }

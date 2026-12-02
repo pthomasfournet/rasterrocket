@@ -1191,7 +1191,7 @@ impl<'doc> PageRenderer<'doc> {
     /// glyph) into its parent: its watchdog consumption, so the shared
     /// per-page budget keeps accounting for work done inside sub-renders,
     /// its skipped images, forms and shadings, so they are reported on the
-    /// page, and its device
+    /// page, the rendering intents its marks were made under, and its device
     /// fill counts (zero while children are built without a device).
     ///
     /// Without this the parent's `ops_executed` would not reflect the child's
@@ -1205,11 +1205,9 @@ impl<'doc> PageRenderer<'doc> {
     /// cell's filter counts and PPI hint do not, being measured in the
     /// cell's pixels rather than the page's.
     pub(super) fn fold_child_into(&self, parent: &mut Self) {
-        parent.ops_executed = parent.ops_executed.saturating_add(self.ops_executed);
-        if parent.budget_exceeded.is_none() && self.budget_exceeded.is_some() {
-            parent.budget_exceeded.clone_from(&self.budget_exceeded);
-        }
+        self.fold_budget_into(parent);
         let diag = &mut parent.diag;
+        diag.content_intents = diag.content_intents.union(self.diag.content_intents);
         diag.approximated_group_spaces = diag
             .approximated_group_spaces
             .union(self.diag.approximated_group_spaces);
@@ -1244,6 +1242,15 @@ impl<'doc> PageRenderer<'doc> {
         diag.device_icc_failures = diag
             .device_icc_failures
             .saturating_add(self.diag.device_icc_failures);
+    }
+
+    /// Fold the operations a finished child renderer executed, and a budget
+    /// breach it met, into its parent (see [`Self::fold_child_into`]).
+    pub(super) fn fold_budget_into(&self, parent: &mut Self) {
+        parent.ops_executed = parent.ops_executed.saturating_add(self.ops_executed);
+        if parent.budget_exceeded.is_none() && self.budget_exceeded.is_some() {
+            parent.budget_exceeded.clone_from(&self.budget_exceeded);
+        }
     }
 
     /// Override the operator-count budget.  Test-only — used to trigger the

@@ -337,6 +337,8 @@ impl CellPixel for DeviceN16 {
 struct CellContent<'a> {
     desc: &'a crate::resources::tiling::TilingDescriptor,
     ops: &'a [crate::content::Operator<'static>],
+    /// Where the intents the content marks under are kept once it has run.
+    intents: &'a std::cell::Cell<Option<crate::IntentSet>>,
     /// The colour of a `PaintType` 2 (uncoloured) pattern; `None` for
     /// `PaintType` 1 (coloured), whose content supplies its own colours.
     tint: Option<&'a RasterColor>,
@@ -438,6 +440,53 @@ impl CellGeometry {
 }
 
 impl PageRenderer<'_> {
+    /// Record the intents the marks of the named tiling pattern's cell are
+    /// made under, for a paint with the pattern that reaches no pixel of
+    /// the window, so that the page's intents do not depend on the window
+    /// drawn (see [`Self::record_intent`]).  A cell not yet run on the
+    /// page runs once on a one-pixel canvas to find them.
+    pub(super) fn record_cell_intents(&mut self, name: &[u8]) {
+        if self.pattern_depth >= MAX_PATTERN_DEPTH {
+            return;
+        }
+        let Some(tiling) = self.memo_tiling_cell(name) else {
+            return;
+        };
+        if tiling.intents.get().is_none() {
+            let Some(mut child) = self.try_child(self.canvas.kind(), 1, 1, tiling.desc.stream_id)
+            else {
+                return;
+            };
+            child.pattern_depth = self.pattern_depth.saturating_add(1);
+            if !tiling.desc.has_own_resources {
+                child.resources = self.resources.inherited();
+            }
+            child.execute_content_stream(&tiling.ops);
+            child.fold_budget_into(self);
+            tiling.intents.set(Some(child.diag.content_intents));
+        }
+        if let Some(intents) = tiling.intents.get() {
+            self.diag.content_intents = self.diag.content_intents.union(intents);
+        }
+    }
+
+    /// [`Self::resolve_pattern`] over `region`, the device pixels the
+    /// painting operator can touch in the window; `None` when it touches
+    /// none, the intents of a tiling cell's marks recorded all the same
+    /// (see [`Self::record_cell_intents`]).
+    pub(super) fn resolve_pattern_over(
+        &mut self,
+        name: &[u8],
+        region: Option<PixelRect>,
+        extent: u64,
+    ) -> Option<PatternPaint> {
+        if let Some(region) = region {
+            return self.resolve_pattern(name, region, extent);
+        }
+        self.record_cell_intents(name);
+        None
+    }
+
     /// Resolve the named `Pattern` resource as a shading or tiling pattern.
     /// A shading pattern's colours are read, and a tiling pattern is
     /// composited, over `region`, the device pixels the painting operator
@@ -526,6 +575,7 @@ impl PageRenderer<'_> {
         let cell = CellContent {
             desc,
             ops: &tiling.ops,
+            intents: &tiling.intents,
             tint: tint.as_ref(),
         };
         let kind = self.canvas.kind();
@@ -782,7 +832,9 @@ impl PageRenderer<'_> {
             }
         }
         // The cells' operations and any budget breach pass to the parent,
-        // whose execution stops on a breach.
+        // whose execution stops on a breach; the intents their marks were
+        // made under are the page's.
+        cell.intents.set(Some(child.diag.content_intents));
         child.fold_child_into(self);
         let channels = child.painted_channels();
         P::bitmap(child.finish_canvas()).map(|bitmap| (bitmap, channels))
