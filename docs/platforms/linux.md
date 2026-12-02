@@ -9,7 +9,8 @@ Raphael iGPU, which now runs Windows. Other hardware is untested; see
 [Tested hardware](../../README.md#tested-hardware).
 
 - **CI:** each push runs the test suite on x86-64 (`ubuntu-latest`),
-  except the GPU tests, which need a device. On arm64 (`ubuntu-24.04-arm`)
+  except the GPU tests that need a device; the GPU crate's device-free
+  unit tests run. On arm64 (`ubuntu-24.04-arm`)
   it runs clippy and the tests of the NEON code paths; that runner is the
   only aarch64 Linux machine tested (no Raspberry Pi, Graviton or other
   arm64 server). A separate workflow

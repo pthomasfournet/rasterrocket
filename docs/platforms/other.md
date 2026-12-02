@@ -35,9 +35,9 @@ tested. Please report what you find.
   comic and command-line crates (the last including end-to-end runs of the
   binary). The runner has no GPU; a separate job (`d3d12-warp`) lints the
   `d3d12` feature, builds the CLI with it, installs the debug layer and
-  runs the Direct3D 12 tests and the GPU-page and ICC parity suites on the
-  pinned WARP software adapter; its build needs slangc 2026.20 and DXC
-  1.9.2609.
+  runs the Direct3D 12 tests, the GPU crate's whole unit-test binary and
+  the GPU-page and ICC parity suites on the pinned WARP software adapter;
+  its build needs slangc 2026.20 and DXC 1.9.2609.
 - **Build:** with the MSVC toolchain from `rustup`, the Visual Studio
   Build Tools and, on x86-64, `nasm` on `PATH` (`choco install nasm`; the
   installer leaves it in `C:\Program Files\NASM`) for the AV1 decoder's
