@@ -1,9 +1,13 @@
 name: Fuzz
 
 # Weekly coverage-guided fuzzing of every target in fuzz/fuzz_targets, from
-# the seed corpus fuzz/seed_corpus.py builds out of committed test data and
-# the qpdf-encrypted variants of the encryption suite.  A crash, leak or
-# timeout fails the target's job and uploads the reproducer.
+# the corpus the target's previous run kept and the seed corpus
+# fuzz/seed_corpus.py builds out of committed test data and the
+# qpdf-encrypted variants of the encryption suite.  A crash, leak or
+# timeout fails the target's job and uploads the reproducer.  Each run's
+# corpus is minimised (`cargo fuzz cmin`) and saved to the Actions cache
+# under the target's name, a failed run's included, for the next run to
+# start from; the cache drops an entry unused for seven days.
 
 on:
   schedule:
@@ -78,10 +82,23 @@ jobs:
       - name: Build seed corpus
         run: python3 -I fuzz/seed_corpus.py "$RUNNER_TEMP/seeds"
 
+      # The newest corpus a run of this target saved; none on a first run.
+      - name: Restore the corpus of the previous run
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/corpus
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+
+      # libFuzzer adds the inputs it finds to the first corpus directory, so
+      # the kept corpus grows and the seeds stay as built.
       - name: Fuzz ${{ matrix.target }}
+        id: fuzz
         working-directory: fuzz
         run: |
           mkdir -p "$RUNNER_TEMP/corpus" "$RUNNER_TEMP/artifacts"
+          echo "corpus of the previous run: $(find "$RUNNER_TEMP/corpus" -type f | wc -l) inputs"
           seeds=()
           [[ -d "$RUNNER_TEMP/seeds/${{ matrix.target }}" ]] && seeds=("$RUNNER_TEMP/seeds/${{ matrix.target }}")
           # cargo-fuzz defaults to the target it was itself built for, and the
@@ -91,6 +108,25 @@ jobs:
             "$RUNNER_TEMP/corpus" "${seeds[@]}" -- \
             -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=4096 -timeout=30 \
             -max_len=1048576 -artifact_prefix="$RUNNER_TEMP/artifacts/"
+
+      # Keeps one input per coverage feature, so the saved corpus does not
+      # grow by every week's near-duplicates.  A failure leaves the corpus
+      # whole, and it is saved as it is.
+      - name: Minimise the corpus
+        if: always() && steps.fuzz.outcome != 'skipped'
+        continue-on-error: true
+        working-directory: fuzz
+        run: |
+          cargo +nightly fuzz cmin --target x86_64-unknown-linux-gnu "${{ matrix.target }}" \
+            "$RUNNER_TEMP/corpus" -- -rss_limit_mb=4096 -timeout=30 -max_len=1048576
+          echo "corpus kept: $(find "$RUNNER_TEMP/corpus" -type f | wc -l) inputs"
+
+      - name: Save the corpus for the next run
+        if: always() && steps.fuzz.outcome != 'skipped'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/corpus
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
 
       - name: Upload reproducers
         if: failure()
