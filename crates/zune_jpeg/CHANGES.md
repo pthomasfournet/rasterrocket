@@ -383,3 +383,18 @@ as before unless an entry says otherwise.
   `7f54114c`, `b7689b86`, `5ea4f97a`, `bcb3a944`, `44d44e34`, `ca69cf57`
   (tidying, tests), the releases `a0793d5b`, `eff6a857`, `4a9c0c50`,
   `c1c7f497`, and the merges `35667b2f`, `c302881e`.
+
+## Upstream review (7fd6c70b..d8a24082)
+
+The 21 upstream commits to the crate after `7fd6c70b` were read on
+2026-12-02.
+
+### Brought over
+
+- **The 4×4 IDCT uses the NEON transform on aarch64** (`4eab3889f`).
+  `choose_idct_4x4_func` had only an AVX2 variant, so aarch64 ran the scalar
+  `idct4x4`. The full NEON IDCT never writes its input, so a block with only
+  its top-left 4×4 filled keeps the 4×4 contract, and it decodes the same
+  samples. Tests: `idct::tests::idct_4x4` and the rounding tests, which
+  check whatever the dispatcher picks; the arm64 Linux CI leg now runs
+  `cargo test -p zune-jpeg --lib`.

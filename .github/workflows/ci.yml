@@ -300,6 +300,10 @@ jobs:
         if: runner.os == 'Linux' && runner.arch == 'ARM64'
         run: cargo test -p rasterrocket --lib
 
+      - name: Test zune-jpeg (NEON IDCT, colour conversion and up-sampling)
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: cargo test -p zune-jpeg --lib
+
       - name: Test rasterrocket-font (system font discovery)
         if: runner.os != 'Linux'
         run: cargo test -p rasterrocket-font --lib
