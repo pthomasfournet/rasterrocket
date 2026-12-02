@@ -161,6 +161,27 @@ impl Tile {
     }
 }
 
+/// `channels`, the channels a cell's paints wrote, narrowed to those
+/// written at a pixel the content covers when `bitmap` records the
+/// channels painted at each pixel: a paint that reaches no pixel (outside
+/// the cell's `BBox`, or clipped away) writes none.  The carried channels
+/// are kept.
+fn reached_channels<P: Pixel>(bitmap: &Bitmap<P>, channels: InkChannels) -> InkChannels {
+    let Some(painted) = bitmap.painted_plane() else {
+        return channels;
+    };
+    let alpha = bitmap.alpha_plane();
+    let reached = painted
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| alpha.is_none_or(|a| a[i] != P::Sample::default()))
+        .fold(0u8, |acc, (_, &bits)| acc | bits);
+    InkChannels {
+        paints: ChannelMask::new(channels.paints.bits() & reached),
+        ..channels
+    }
+}
+
 /// The mean colour, coverage and channels of a cell as the pattern memo
 /// keeps them.
 type KeptMean<'a, S> = (&'a [S], S, InkChannels);
@@ -837,7 +858,10 @@ impl PageRenderer<'_> {
         cell.intents.set(Some(child.diag.content_intents));
         child.fold_child_into(self);
         let channels = child.painted_channels();
-        P::bitmap(child.finish_canvas()).map(|bitmap| (bitmap, channels))
+        P::bitmap(child.finish_canvas()).map(|bitmap| {
+            let channels = reached_channels(&bitmap, channels);
+            (bitmap, channels)
+        })
     }
 
     /// Intersect the clip with `bbox`, a rectangle `[x0, y0, x1, y1]` in

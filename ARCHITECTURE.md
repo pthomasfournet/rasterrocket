@@ -800,7 +800,9 @@ sampled images (their tints resampled beside the sRGB samples) paint
 through the plan, so they write only their colorants' channels and leave
 the others to the overprint mask. A coloured tiling cell is rasterised on
 an ink child canvas, and the tile paints the union of the channels its
-paints wrote. An ICC-based CMYK solid colour paints the process ink that
+paints wrote at the pixels the cell covers (a paint that reaches none,
+outside the cell's `BBox` or clipped away, adds none), narrowed at each
+pixel to those written there when they differ. An ICC-based CMYK solid colour paints the process ink that
 reproduces the profile's sRGB colour (`color::cmyk::ink_reproducing`,
 memoised per page), keeping its zero components zero. Transfer functions
 act on ink as on the additive complement: red, green and blue on C, M and

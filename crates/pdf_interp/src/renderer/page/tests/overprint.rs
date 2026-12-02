@@ -907,3 +907,51 @@ fn finishing_while_the_ink_map_is_shared_keeps_the_spot_tables() {
     let (page, _) = renderer.finish();
     assert_eq!(page.data(), expected.data());
 }
+
+/// A coloured tiling cell whose content overprints keeps the cyan under
+/// the pattern when it also issues a paint that knocks out but reaches no
+/// pixel: one outside the cell's `BBox`, one of no area, one in a clip of
+/// no area.
+#[test]
+fn a_tiling_cell_paint_that_reaches_no_pixel_does_not_knock_out() {
+    let doc = |extra: &str, cells: f64| {
+        let cell = format!("/GS gs /Spot cs 1 scn 0 0 {cells} {cells} re f /N gs {extra}");
+        crate::test_helpers::make_doc_with_objects(&[
+            (
+                4,
+                format!(
+                    "<< /Type /Page /Resources << /ColorSpace << {} >> \
+                     /Pattern << /P 5 0 R >> >> >>",
+                    spot_space()
+                ),
+            ),
+            (
+                5,
+                format!(
+                    "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 {cells} {cells}] \
+                     /XStep {cells} /YStep {cells} /Resources << /ColorSpace << {} >> \
+                     /ExtGState << /GS << /op true >> /N << /op false >> >> >> /Length {} >>\n\
+                     stream\n{cell}\nendstream",
+                    spot_space(),
+                    cell.len()
+                ),
+            ),
+        ])
+    };
+    let mut knocked_out = Vec::new();
+    for extra in [
+        "1 0 0 rg 50 50 2 2 re f",
+        "1 0 0 rg 1 1 0 0 re f",
+        "q 1 1 0 0 re W n 1 0 0 rg 0 0 2 2 re f Q",
+    ] {
+        for cells in [10.0, 2.0] {
+            let paint = format!("{CYAN_PAGE} /Pattern cs /P scn 0 0 5 10 re f");
+            let ink = render_ink(&doc(extra, cells), paint.as_bytes());
+            let px = ink_at(&ink, 2, 5);
+            if px != [255, 0, 0, 0, 255, 0, 0, 0] {
+                knocked_out.push(format!("{extra}, cells {cells}: {px:?}"));
+            }
+        }
+    }
+    assert!(knocked_out.is_empty(), "{knocked_out:#?}");
+}
