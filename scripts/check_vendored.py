@@ -80,6 +80,34 @@ def get_paged(url: str) -> list[Any]:
     raise LookupFailedError(msg)
 
 
+def unreached(repo: str, commit: str) -> set[str]:
+    """Return the commits of `repo`'s default branch that `commit` does not reach.
+
+    A rebased series shares one committer date, so a date filter alone
+    reports the reference's own ancestors as new; this set excludes them.
+    """
+    info = get_json(f"https://api.github.com/repos/{repo}")
+    if info is None:
+        msg = f"no repository {repo}"
+        raise LookupFailedError(msg)
+    branch = info["default_branch"]
+    shas: set[str] = set()
+    for page in range(1, MAX_PAGES + 1):
+        compare = get_json(
+            f"https://api.github.com/repos/{repo}/compare/{commit}...{branch}"
+            f"?per_page={PER_PAGE}&page={page}"
+        )
+        if compare is None:
+            msg = f"cannot compare {commit} with {repo}'s {branch}"
+            raise LookupFailedError(msg)
+        batch = compare["commits"]
+        shas.update(c["sha"] for c in batch)
+        if len(batch) < PER_PAGE:
+            return shas
+    msg = f"more than {MAX_PAGES * PER_PAGE} commits after {commit} in {repo}"
+    raise LookupFailedError(msg)
+
+
 def version_key(v: str) -> tuple[int, ...]:
     """Return a sortable key of the release part of semver `v`.
 
@@ -127,7 +155,8 @@ def check(manifest: pathlib.Path) -> tuple[str, list[str]]:
     commits = get_paged(
         f"https://api.github.com/repos/{repo}/commits?path={path}&since={ref.since}"
     )
-    new = [c for c in commits if c["sha"] not in (ref.commit, base["commit"])]
+    after = unreached(repo, ref.commit) if commits else set()
+    new = [c for c in commits if c["sha"] in after]
     if new:
         findings.append(
             f"{len(new)} upstream commit(s) touch {path}/ since {ref.what} {ref.commit[:9]}:"
