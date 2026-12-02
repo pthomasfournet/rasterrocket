@@ -18,7 +18,7 @@ use super::super::gstate::ctm_multiply;
 use super::super::text::TextState;
 use super::MAX_FORM_DEPTH;
 use super::PageRenderer;
-use super::canvas::{CanvasKind, CanvasPipe, CanvasSource, PageCanvas, with_canvas};
+use super::canvas::{CanvasKind, CanvasSource, PageCanvas, with_canvas};
 use super::text_census::GlyphCensus;
 use super::text_ops::{glyph_advance, text_to_device, translate_text_x};
 use crate::content::Operator;
@@ -220,11 +220,10 @@ impl PageRenderer<'_> {
             h: coverage.height as i32,
             aa: coverage.aa,
         };
-        let pipe = CanvasPipe::of(&paint);
         let separator = self.fill_separator();
         let source = CanvasSource::Solid(&fill, &separator);
         with_canvas!(&mut self.canvas, |b| {
-            let pipe = pipe.at();
+            let pipe = paint.pipe();
             source.paint(b, |b, src| {
                 let _ = fill_glyph(b, &clip, &pipe, src, frame.pen_x, frame.pen_y, &bitmap);
             });

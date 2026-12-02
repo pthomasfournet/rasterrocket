@@ -11,7 +11,7 @@
 use crate::bitmap::Bitmap;
 use crate::clip::Clip;
 use crate::fill::fill;
-use crate::pipe::{GroupBackdrop, PipeSrc, PipeState, TransferSet, blend, render_span};
+use crate::pipe::{GroupBackdrop, PipeSrc, PipeState, blend, render_span};
 use crate::shading::ColorRamp;
 use crate::shading::axial::AxialPattern;
 use crate::testutil::{identity_matrix, rect_path};
@@ -57,7 +57,6 @@ fn pipe<S: Sample>(mode: BlendMode, a_input: S) -> PipeState<'static, S> {
     PipeState {
         blend_mode: mode,
         a_input,
-        transfer: TransferSet::identity_rgb(),
         backdrop: None,
         overprint: None,
         gray: None,

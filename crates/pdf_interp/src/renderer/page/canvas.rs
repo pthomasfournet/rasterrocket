@@ -10,14 +10,19 @@
 //! The raster primitives are generic over the pixel type.  [`with_canvas!`]
 //! dispatches one call to the bitmap of any kind, so a paint is written
 //! once; its pipe and source are taken at the canvas's depth (see
-//! [`CanvasPipe`], [`CanvasPattern::at`]).  The sources the renderer builds
-//! in sRGB — shadings, tiling cells, image samples, mesh triangles — reach
-//! an ink canvas through [`InkPattern`], which converts each span to ink.
+//! [`PaintParams::pipe`], [`CanvasPattern::at`]).  The sources the renderer
+//! builds in sRGB — shadings, tiling cells, image samples, mesh triangles —
+//! reach an RGB canvas through [`TransferredRgb`], which maps each span
+//! through the transfer function, and an ink canvas through
+//! [`InkPattern`], which converts each span to ink.  The pipe applies no
+//! transfer function: every source is mapped before it is composited, so
+//! the function acts on the colours an object paints and never on the
+//! backdrop.
 
 use color::{DeviceN8, DeviceN16, Pixel, PixelMode, Rgb8, Rgb16, Sample, SampleDepth};
 use raster::clip::Clip;
-use raster::pipe::{ChannelMask, Pattern, PipeSrc, PipeState, RowPattern, render_bitmap_span};
-use raster::shading::gouraud::{GouraudVertex, gouraud_triangle_fill, gouraud_triangle_spans};
+use raster::pipe::{ChannelMask, Pattern, PipeSrc, RowPattern, render_bitmap_span};
+use raster::shading::gouraud::{GouraudVertex, gouraud_triangle_spans};
 use raster::transparency::{GroupBitmap, GroupParams, begin_group, paint_group};
 use raster::{Bitmap, BitmapBuffers};
 
@@ -139,14 +144,14 @@ fn gouraud_spans<P: Pixel, const N: usize, V: Sample>(
     b: &mut Bitmap<P>,
     origin: (i32, i32),
     clip: &Clip,
-    pipe: &CanvasPipe<'_>,
+    pipe: &PaintParams,
     tri: [GouraudVertex<N, V>; 3],
     span: impl Fn(&dyn Pattern<V>, &mut dyn FnMut(&dyn Pattern<P::Sample>)),
 ) where
     P::Sample: CanvasSample,
 {
     let (width, height) = (b.width, b.height);
-    let pipe = pipe.at();
+    let pipe = pipe.pipe();
     gouraud_triangle_spans(width, height, origin, clip, tri, |data, x0, x1, y| {
         span(&RowPattern { data }, &mut |source| {
             render_bitmap_span::<P>(b, &pipe, &PipeSrc::Pattern(source), None, x0, x1, y);
@@ -307,22 +312,24 @@ impl PageCanvas {
     }
 
     /// Fill one Gouraud-shaded triangle of 8-bit sRGB vertices through
-    /// `pipe`, clipped to `clip`.  The interpolated sRGB spans reach an ink
-    /// canvas converted to ink by `separator` and mapped through
-    /// `transfer`, and a 16-bit canvas widened; on an RGB canvas `pipe`
-    /// carries the transfer function.
+    /// `pipe`, clipped to `clip`.  The interpolated sRGB spans are mapped
+    /// through `transfer`: on an RGB canvas in sRGB, widened first on a
+    /// 16-bit one; on an ink canvas after their conversion to ink by
+    /// `separator`.
     pub(super) fn gouraud_triangle(
         &mut self,
         origin: (i32, i32),
         clip: &Clip,
-        pipe: &CanvasPipe<'_>,
+        pipe: &PaintParams,
         (transfer, separator): (Option<&Transfer>, &Separator),
         tri: [GouraudVertex; 3],
     ) {
         match self {
-            Self::Rgb(b) => gouraud_triangle_fill(b, origin, clip, &pipe.at(), tri),
+            Self::Rgb(b) => gouraud_spans(b, origin, clip, pipe, tri, |row, paint| {
+                paint(TransferredRgb::new(SourcePattern::of_u8(row), transfer).as_dyn());
+            }),
             Self::Rgb16(b) => gouraud_spans(b, origin, clip, pipe, tri, |row, paint| {
-                paint(SourcePattern::<u16>::of_u8(row).as_dyn());
+                paint(TransferredRgb::new(SourcePattern::of_u8(row), transfer).as_dyn());
             }),
             Self::Ink(b) => gouraud_spans(b, origin, clip, pipe, tri, |row, paint| {
                 paint(&InkPattern::new(row, transfer, separator));
@@ -334,19 +341,22 @@ impl PageCanvas {
     }
 
     /// Fill one Gouraud-shaded triangle of 16-bit sRGB vertices through
-    /// `pipe`, clipped to `clip`; on an ink canvas the spans convert to ink
-    /// at 16 bits by `separator` and map through `transfer`.  Nothing is
-    /// painted on an 8-bit canvas, whose shadings are resolved at 8 bits.
+    /// `pipe`, clipped to `clip`, the spans mapped through `transfer`; on
+    /// an ink canvas the spans convert to ink at 16 bits by `separator`
+    /// first.  Nothing is painted on an 8-bit canvas, whose shadings are
+    /// resolved at 8 bits.
     pub(super) fn gouraud_triangle16(
         &mut self,
         origin: (i32, i32),
         clip: &Clip,
-        pipe: &CanvasPipe<'_>,
+        pipe: &PaintParams,
         (transfer, separator): (Option<&Transfer>, &Separator),
         tri: [GouraudVertex<3, u16>; 3],
     ) {
         match self {
-            Self::Rgb16(b) => gouraud_triangle_fill(b, origin, clip, &pipe.at(), tri),
+            Self::Rgb16(b) => gouraud_spans(b, origin, clip, pipe, tri, |row, paint| {
+                paint(TransferredRgb::new(SourcePattern::Native(row), transfer).as_dyn());
+            }),
             Self::Ink16(b) => gouraud_spans(b, origin, clip, pipe, tri, |row, paint| {
                 paint(&InkPattern::new(row, transfer, separator));
             }),
@@ -364,7 +374,7 @@ impl PageCanvas {
         &mut self,
         origin: (i32, i32),
         clip: &Clip,
-        pipe: &CanvasPipe<'_>,
+        pipe: &PaintParams,
         transfer: Option<&Transfer>,
         channels: ChannelMask,
         tri: [GouraudVertex<8>; 3],
@@ -390,7 +400,7 @@ impl PageCanvas {
         &mut self,
         origin: (i32, i32),
         clip: &Clip,
-        pipe: &CanvasPipe<'_>,
+        pipe: &PaintParams,
         transfer: Option<&Transfer>,
         channels: ChannelMask,
         tri: [GouraudVertex<8, u16>; 3],
@@ -474,12 +484,16 @@ impl PageCanvas {
     /// # Panics
     ///
     /// Panics if `group` is of another kind.
-    pub(super) fn paint_group(&mut self, group: CanvasGroup, pipe: &CanvasPipe<'_>) -> Self {
+    pub(super) fn paint_group(&mut self, group: CanvasGroup, pipe: &PaintParams) -> Self {
         match (self, group) {
-            (Self::Rgb(c), CanvasGroup::Rgb(g)) => Self::Rgb(paint_group(c, g, &pipe.at()).1),
-            (Self::Rgb16(c), CanvasGroup::Rgb16(g)) => Self::Rgb16(paint_group(c, g, &pipe.at()).1),
-            (Self::Ink(c), CanvasGroup::Ink(g)) => Self::Ink(paint_group(c, g, &pipe.at()).1),
-            (Self::Ink16(c), CanvasGroup::Ink16(g)) => Self::Ink16(paint_group(c, g, &pipe.at()).1),
+            (Self::Rgb(c), CanvasGroup::Rgb(g)) => Self::Rgb(paint_group(c, g, &pipe.pipe()).1),
+            (Self::Rgb16(c), CanvasGroup::Rgb16(g)) => {
+                Self::Rgb16(paint_group(c, g, &pipe.pipe()).1)
+            }
+            (Self::Ink(c), CanvasGroup::Ink(g)) => Self::Ink(paint_group(c, g, &pipe.pipe()).1),
+            (Self::Ink16(c), CanvasGroup::Ink16(g)) => {
+                Self::Ink16(paint_group(c, g, &pipe.pipe()).1)
+            }
             _ => panic!("paint_group: the group differs in kind from the canvas"),
         }
     }
@@ -516,32 +530,6 @@ impl CanvasGroup {
             Self::Ink(g) => g.backdrop.take().map(u8::into_backdrop),
             Self::Ink16(g) => g.backdrop.take().map(u16::into_backdrop),
         }
-    }
-}
-
-/// The compositing state of a paint as a canvas of any depth takes it: the
-/// paint's parameters, and the transfer function the pipe applies to a
-/// source that is not mapped beforehand (see [`CanvasPattern::pipe_transfer`]).
-#[derive(Clone, Copy)]
-pub(super) struct CanvasPipe<'a> {
-    /// The alpha, blend mode, channels and backdrop of the paint.
-    pub(super) paint: &'a PaintParams,
-    /// The transfer function the pipe applies, if any.
-    pub(super) transfer: Option<&'a Transfer>,
-}
-
-impl<'a> CanvasPipe<'a> {
-    /// The pipe of `paint`, with the identity transfer.
-    pub(super) const fn of(paint: &'a PaintParams) -> Self {
-        Self {
-            paint,
-            transfer: None,
-        }
-    }
-
-    /// The pipe for samples of type `S`.
-    pub(super) fn at<S: CanvasSample>(&self) -> PipeState<'a, S> {
-        self.paint.pipe_with(self.transfer)
     }
 }
 
@@ -894,17 +882,89 @@ impl<S: CanvasSample> Pattern<S> for TransferredInk<'_, S> {
     }
 }
 
+/// A [`Pattern`] of sRGB samples of type `S` whose pixels map through the
+/// red, green and blue tables of a transfer function, if any.  Coverage,
+/// the static-colour hint and the record of painted channels are the inner
+/// pattern's; without a transfer function [`Self::as_dyn`] is the inner
+/// pattern itself.
+pub(super) struct TransferredRgb<'a, S: Sample> {
+    pattern: SourcePattern<'a, S>,
+    tables: Option<[&'a S::Table; 3]>,
+}
+
+impl<'a, S: CanvasSample> TransferredRgb<'a, S> {
+    /// `pattern`, of sRGB, mapped through `transfer`.
+    pub(super) fn new(pattern: SourcePattern<'a, S>, transfer: Option<&'a Transfer>) -> Self {
+        Self {
+            pattern,
+            tables: transfer.map(S::rgb_tables),
+        }
+    }
+
+    /// The pattern to hand to the pipe.
+    pub(super) fn as_dyn(&self) -> &dyn Pattern<S> {
+        if self.tables.is_some() {
+            self
+        } else {
+            self.pattern.as_dyn()
+        }
+    }
+
+    /// Map the sRGB pixels of `out` through the transfer tables.
+    fn map(&self, out: &mut [S]) {
+        if let Some([r, g, b]) = self.tables {
+            for px in out.as_chunks_mut::<3>().0 {
+                *px = [
+                    S::lookup(r, px[0]),
+                    S::lookup(g, px[1]),
+                    S::lookup(b, px[2]),
+                ];
+            }
+        }
+    }
+}
+
+impl<S: CanvasSample> Pattern<S> for TransferredRgb<'_, S> {
+    fn fill_span(&self, y: i32, x0: i32, x1: i32, out: &mut [S]) {
+        self.pattern.as_dyn().fill_span(y, x0, x1, out);
+        self.map(out);
+    }
+
+    fn is_static_color(&self) -> bool {
+        self.pattern.as_dyn().is_static_color()
+    }
+
+    fn may_leave_unpainted(&self) -> bool {
+        self.pattern.as_dyn().may_leave_unpainted()
+    }
+
+    fn fill_span_coverage(&self, y: i32, x0: i32, x1: i32, out: &mut [S], coverage: &mut [S]) {
+        self.pattern
+            .as_dyn()
+            .fill_span_coverage(y, x0, x1, out, coverage);
+        self.map(out);
+    }
+
+    fn fill_span_channels(&self, y: i32, x0: i32, x1: i32, channels: &mut [u8]) -> bool {
+        self.pattern
+            .as_dyn()
+            .fill_span_channels(y, x0, x1, channels)
+    }
+}
+
 /// A pattern as a canvas of a given kind takes it.  A pattern of sRGB is
-/// taken as it is on an RGB canvas, where the pipe applies the transfer
-/// function, widened on a 16-bit canvas, and through [`InkPattern`], which
-/// applies it to the ink, on an ink canvas; a pattern of ink is taken on an
+/// taken on an RGB canvas through [`TransferredRgb`], widened first on a
+/// 16-bit canvas, and through [`InkPattern`], which applies the transfer
+/// function to the ink, on an ink canvas; a pattern of ink is taken on an
 /// ink canvas through [`TransferredInk`].  An 8-bit pattern reaches a
 /// 16-bit ink canvas as its 8-bit ink widened.
 pub(super) enum CanvasPattern<'a> {
-    /// A pattern of 8-bit sRGB.
-    Rgb(&'a dyn Pattern),
-    /// A pattern of 16-bit sRGB, for a 16-bit RGB canvas.
-    Rgb16(&'a dyn Pattern<u16>),
+    /// A pattern of 8-bit sRGB, and the transfer function its colours map
+    /// through.
+    Rgb(&'a dyn Pattern, Option<&'a Transfer>),
+    /// A pattern of 16-bit sRGB, for a 16-bit RGB canvas, and the transfer
+    /// function its colours map through.
+    Rgb16(&'a dyn Pattern<u16>, Option<&'a Transfer>),
     /// The pattern converted to ink.
     Ink(InkPattern<'a>),
     /// A pattern of 16-bit sRGB converted to 16-bit ink, for a 16-bit ink
@@ -918,15 +978,15 @@ pub(super) enum CanvasPattern<'a> {
 
 impl<'a> CanvasPattern<'a> {
     /// `pattern`, of 8-bit sRGB, for a canvas of `kind`, its colours
-    /// converted to ink by `separator` and mapped through `transfer` on an
-    /// ink canvas.
+    /// mapped through `transfer`, on an ink canvas after their conversion
+    /// to ink by `separator`.
     pub(super) const fn new(
         kind: CanvasKind,
         pattern: &'a dyn Pattern,
         (transfer, separator): (Option<&'a Transfer>, &'a Separator),
     ) -> Self {
         match kind {
-            CanvasKind::Rgb | CanvasKind::Rgb16 => Self::Rgb(pattern),
+            CanvasKind::Rgb | CanvasKind::Rgb16 => Self::Rgb(pattern, transfer),
             CanvasKind::Ink | CanvasKind::Ink16 => {
                 Self::Ink(InkPattern::new(pattern, transfer, separator))
             }
@@ -934,8 +994,8 @@ impl<'a> CanvasPattern<'a> {
     }
 
     /// `pattern`, of 16-bit sRGB, for a 16-bit canvas of `kind`, its
-    /// colours converted to ink at 16 bits by `separator` and mapped
-    /// through `transfer` on an ink canvas.
+    /// colours mapped through `transfer`, on an ink canvas after their
+    /// conversion to ink at 16 bits by `separator`.
     pub(super) const fn wide(
         kind: CanvasKind,
         pattern: &'a dyn Pattern<u16>,
@@ -944,7 +1004,7 @@ impl<'a> CanvasPattern<'a> {
         if kind.is_ink() {
             Self::Ink16(InkPattern::new(pattern, transfer, separator))
         } else {
-            Self::Rgb16(pattern)
+            Self::Rgb16(pattern, transfer)
         }
     }
 
@@ -968,27 +1028,20 @@ impl<'a> CanvasPattern<'a> {
         Self::Native16(TransferredInk::new(pattern, transfer, channels))
     }
 
-    /// The transfer function `pipe` applies for a pattern on a canvas of
-    /// `kind`: `transfer` on an RGB canvas; on an ink canvas the pattern
-    /// itself applies it (see [`InkPattern`]), so none.
-    pub(super) fn pipe_transfer(
-        kind: CanvasKind,
-        transfer: Option<&Transfer>,
-    ) -> Option<&Transfer> {
-        transfer.filter(|_| !kind.is_ink())
-    }
-
     /// The pattern as a canvas of samples of type `S` takes it; `None` for
     /// a pattern of 16-bit samples on an 8-bit canvas, which is never made
     /// for one.
-    pub(super) fn at<S: CanvasSample>(&self) -> Option<SourcePattern<'_, S>> {
+    pub(super) fn at<S: CanvasSample>(&self) -> Option<TransferredRgb<'_, S>> {
+        let plain = |p| TransferredRgb::new(p, None);
         match self {
-            Self::Rgb(p) => Some(SourcePattern::of_u8(*p)),
-            Self::Rgb16(p) => S::pattern_u16(*p).map(SourcePattern::Native),
-            Self::Ink16(p) => S::pattern_u16(p).map(SourcePattern::Native),
-            Self::Ink(p) => Some(SourcePattern::of_u8(p)),
-            Self::Native(p) => Some(SourcePattern::of_u8(p)),
-            Self::Native16(p) => S::pattern_u16(p).map(SourcePattern::Native),
+            Self::Rgb(p, t) => Some(TransferredRgb::new(SourcePattern::of_u8(*p), *t)),
+            Self::Rgb16(p, t) => {
+                S::pattern_u16(*p).map(|p| TransferredRgb::new(SourcePattern::Native(p), *t))
+            }
+            Self::Ink16(p) => S::pattern_u16(p).map(SourcePattern::Native).map(plain),
+            Self::Ink(p) => Some(plain(SourcePattern::of_u8(p))),
+            Self::Native(p) => Some(plain(SourcePattern::of_u8(p))),
+            Self::Native16(p) => S::pattern_u16(p).map(SourcePattern::Native).map(plain),
         }
     }
 }

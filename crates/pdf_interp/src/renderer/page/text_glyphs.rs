@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use super::super::color::RasterColor;
 use super::PageRenderer;
+use super::canvas::CanvasSource;
 use super::canvas::with_canvas;
-use super::canvas::{CanvasPipe, CanvasSource};
 #[cfg(device_pages)]
 use super::device_page::PlacedGlyph;
 use super::paint::PaintParams;
@@ -347,7 +347,6 @@ impl PageRenderer<'_> {
             self.record_device_glyphs(glyphs, stroking, paint.alpha);
             return;
         }
-        let pipe = CanvasPipe::of(paint);
         let separator = if stroking {
             self.stroke_separator()
         } else {
@@ -371,7 +370,7 @@ impl PageRenderer<'_> {
             // Whether the glyph lay inside the clip matters only to a
             // clipping render mode, whose clip is built from the outlines.
             with_canvas!(&mut self.canvas, |b| {
-                let pipe = pipe.at();
+                let pipe = paint.pipe();
                 source.paint(b, |b, src| {
                     let _ = fill_glyph(b, clip, &pipe, src, rec.pen_x, rec.pen_y, &glyph);
                 });

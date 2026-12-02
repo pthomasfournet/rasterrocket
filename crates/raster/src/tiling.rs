@@ -14,7 +14,6 @@ use std::ops::RangeInclusive;
 use std::rc::Rc;
 
 use crate::bitmap::{Bitmap, BitmapAllocError};
-use crate::pipe::TransferSet;
 use crate::pipe::{self, Pattern, PipeSrc, PipeState, RowPattern};
 use crate::types::BlendMode;
 use color::{Pixel, Rgb8, Sample};
@@ -140,7 +139,6 @@ fn source_over<S: Sample>() -> PipeState<'static, S> {
     PipeState {
         blend_mode: BlendMode::Normal,
         a_input: S::MAX,
-        transfer: TransferSet::identity_rgb(),
         backdrop: None,
         overprint: None,
         gray: None,

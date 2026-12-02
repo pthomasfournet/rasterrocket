@@ -9,7 +9,7 @@ use color::{Sample as _, SampleDepth};
 use raster::{
     eo_fill, fill, fill_area,
     path::PathBuilder,
-    pipe::{ChannelMask, GrayBlend, Pattern, PipeSrc, PipeState, TransferSet},
+    pipe::{ChannelMask, GrayBlend, Pattern, PipeSrc, PipeState},
     stroke::{StrokeParams, stroke},
     transparency::Backdrop,
     types::{BlendMode, LineCap, LineJoin},
@@ -18,7 +18,7 @@ use raster::{
 
 use super::super::color::{Inks, RasterColor, Srgb};
 use super::super::gstate::{Ctm, ctm_transform, invert_affine};
-use super::canvas::{CanvasKind, CanvasPattern, CanvasPipe, CanvasSource, with_canvas};
+use super::canvas::{CanvasKind, CanvasPattern, CanvasSource, with_canvas};
 use super::depth::{CanvasBackdrop, CanvasSample};
 use super::group_space::GrayReduction;
 use super::patterns::{PatternPaint, Tile};
@@ -60,23 +60,12 @@ pub(super) struct PaintParams {
 }
 
 impl PaintParams {
-    /// The pipe of the paint for samples of type `S`, with the identity
-    /// transfer.
+    /// The pipe of the paint for samples of type `S`: the constant alpha
+    /// widened exactly, the backdrop of the samples' depth.
     pub(super) fn pipe<S: CanvasSample>(&self) -> PipeState<'_, S> {
-        self.pipe_with(None)
-    }
-
-    /// The pipe of the paint for samples of type `S`, applying the tables
-    /// of `transfer` at that depth, if any: the constant alpha widened
-    /// exactly, the backdrop of the samples' depth.
-    pub(super) fn pipe_with<'a, S: CanvasSample>(
-        &'a self,
-        transfer: Option<&'a Transfer>,
-    ) -> PipeState<'a, S> {
         PipeState {
             blend_mode: self.blend_mode,
             a_input: S::from_u8(self.alpha),
-            transfer: transfer.map_or_else(|| TransferSet::identity_rgb(), transfer_set),
             backdrop: self
                 .backdrop
                 .as_deref()
@@ -86,16 +75,6 @@ impl PaintParams {
             gray: self.gray.as_deref().map(|g| g as &dyn GrayBlend<S>),
         }
     }
-}
-
-/// The tables of `transfer` as the pipe applies them to a source that
-/// is not mapped beforehand: a pattern's colours, a shading and its
-/// background.  A solid fill or stroke colour is mapped before painting
-/// (see `InterpGState::painted_fill_color`) and paints through the
-/// identity.
-pub(super) fn transfer_set<S: CanvasSample>(transfer: &Transfer) -> TransferSet<'_, S> {
-    let id = S::identity_table();
-    TransferSet::new(S::rgb_tables(transfer), id, [id; 4], [id; 8])
 }
 
 /// The area scale `√|det|` of the linear part of `m`: the factor by which
@@ -499,7 +478,7 @@ impl PageRenderer<'_> {
 
         // Resolve the fill source — pattern or solid colour.  The solid
         // colour is already mapped through the transfer function; a
-        // pattern's colours map in the pipe.
+        // pattern's colours map as the pattern yields them.
         let pat_name = gs.fill_pattern.clone();
         let solid_color = gs.painted_fill_color();
         let extent = self.page_extent(path.pts.iter().map(|p| (p.x, p.y)), 1.0);
@@ -542,12 +521,11 @@ impl PageRenderer<'_> {
             &solid_color,
             (transfer.as_deref(), &separator),
         );
-        let pipe = source.pipe(&paint);
         let source = source.source();
 
         let antialias = self.vector_antialias;
         with_canvas!(&mut self.canvas, |b| {
-            let pipe = pipe.at();
+            let pipe = paint.pipe();
             source.paint(b, |b, src| {
                 fill_device_path(b, &clip, path, &pipe, src, flatness, antialias, rule);
             });
@@ -736,11 +714,10 @@ impl PageRenderer<'_> {
             &solid_color,
             (transfer.as_deref(), &separator),
         );
-        let pipe = source.pipe(&paint);
         let source = source.source();
 
         with_canvas!(&mut self.canvas, |b| {
-            let pipe = pipe.at();
+            let pipe = paint.pipe();
             source.paint(b, |b, src| {
                 stroke(b, &clip, path, &pipe, src, matrix, &params);
             });
@@ -832,16 +809,14 @@ struct PaintSource<'a> {
     solid: &'a RasterColor,
     /// The separator of colours not given as ink.
     separator: &'a Separator,
-    /// The transfer function the pipe applies to the pattern's colours.
-    pipe_transfer: Option<&'a Transfer>,
 }
 
 impl<'a> PaintSource<'a> {
     /// The source of a paint of `tiled`, or else of `solid`, on a canvas of
     /// `kind`.  `solid` is already mapped through the transfer function on
     /// every canvas.  `transfer` applies to the pattern's colours only:
-    /// the pipe takes its tables on an RGB canvas, the pattern applies it
-    /// before conversion on an ink canvas; a tile of ink maps its ink.
+    /// in sRGB on an RGB canvas, before conversion on an ink canvas; a tile
+    /// of ink maps its ink.
     /// `separator` converts colours not given as ink on an ink canvas.
     fn new(
         kind: CanvasKind,
@@ -862,18 +837,6 @@ impl<'a> PaintSource<'a> {
             }),
             solid,
             separator,
-            pipe_transfer: tiled.and_then(|_| CanvasPattern::pipe_transfer(kind, transfer)),
-        }
-    }
-
-    /// The pipe of `paint` for the source.
-    const fn pipe<'p>(&self, paint: &'p PaintParams) -> CanvasPipe<'p>
-    where
-        'a: 'p,
-    {
-        CanvasPipe {
-            paint,
-            transfer: self.pipe_transfer,
         }
     }
 

@@ -2583,6 +2583,7 @@ mod indirect;
 mod intent;
 mod overprint;
 mod trace;
+mod transfer;
 mod wide;
 
 /// Page `(4, 0)` invoking `/F`, the first of `MAX_FORM_DEPTH + 1` nested

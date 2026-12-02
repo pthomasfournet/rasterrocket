@@ -28,7 +28,7 @@
 //!            / a_result
 //! ```
 
-use crate::pipe::{self, PipeSrc, PipeState, Scratch, blend};
+use crate::pipe::{PipeSrc, PipeState, Scratch, blend};
 use crate::types::BlendMode;
 use color::{Pixel, Sample, Wide};
 
@@ -240,7 +240,6 @@ fn render_span_general_inner<'src, 'bd, S: Sample>(
                         };
                         dst_px[j] = S::from_wide(c);
                     }
-                    pipe::apply_transfer_in_place(pipe, dst_px);
                 }
 
                 // a_result is clamped to ≤ M in compute_a_result.
@@ -290,7 +289,6 @@ fn render_span_general_inner<'src, 'bd, S: Sample>(
                         S::div_max((max - a_src) * c_dst_j + a_src * c_b_j)
                     };
                 }
-                pipe::apply_transfer_in_place(pipe, dst_px);
             }
         }
     }
@@ -341,7 +339,7 @@ pub(crate) fn union_colour<S: Sample>(
 
 /// Apply the blend function of `pipe` to `src` over `dst` and write into
 /// `c_blend`: in the components of the pixels, or in gray when `pipe`
-/// blends in a gray space ([`pipe::GrayBlend`]), the result written as a
+/// blends in a gray space ([`GrayBlend`](crate::pipe::GrayBlend)), the result written as a
 /// pixel of that gray.
 fn blend_in_space<S: Sample>(
     pipe: &PipeState<'_, S>,
@@ -489,15 +487,13 @@ mod tests {
             u32::from(div255(255 * 128))
         );
     }
-    use crate::pipe::TransferSet;
     use crate::pipe::{PipeSrc, PipeState};
-    use color::{Gray8, Rgb8, TransferLut};
+    use color::Rgb8;
 
     fn normal_pipe(a: u8) -> PipeState<'static> {
         PipeState {
             blend_mode: BlendMode::Normal,
             a_input: a,
-            transfer: TransferSet::identity_rgb(),
             backdrop: None,
             overprint: None,
             gray: None,
@@ -680,32 +676,5 @@ mod tests {
             0,
         );
         assert_eq!((dst, alpha), ([0, 0, 255], [255]));
-    }
-
-    #[test]
-    fn gray_transfer_lut_applied_correctly() {
-        // Regression: the old apply_transfer_channel used rgb[0] for channel 0
-        // regardless of pixel mode, so gray transfer was silently wrong.
-        // Build an inverting gray LUT and a pass-through rgb LUT; the general
-        // pipe over a Gray8 pixel must invert the output via the gray table.
-        let id = TransferLut::IDENTITY.as_array();
-        let inv = TransferLut::INVERTED.as_array();
-        let transfer = TransferSet::new([id; 3], inv, [id; 4], [id; 8]); // inverting gray transfer
-        let pipe = PipeState {
-            blend_mode: BlendMode::Normal,
-            a_input: 255,
-            transfer,
-            backdrop: None,
-            overprint: None,
-            gray: None,
-        };
-
-        // Opaque gray source value 100; after inverting transfer: 155.
-        let src_color = [100u8];
-        let src = PipeSrc::Solid(&src_color);
-        let mut dst = vec![0u8; 1];
-        let mut alpha = vec![0u8; 1];
-        render_span_general::<Gray8>(&pipe, &src, &mut dst, Some(&mut alpha), None, 0, 0, 0);
-        assert_eq!(dst[0], 155, "gray transfer must use gray LUT, not rgb[0]");
     }
 }

@@ -4,7 +4,6 @@
 use crate::clip::Clip;
 use crate::path::{Path, PathBuilder};
 use crate::pipe::PipeState;
-use crate::pipe::TransferSet;
 use crate::types::BlendMode;
 
 /// Identity CTM `[a b c d e f] = [1 0 0 1 0 0]`.
@@ -14,13 +13,12 @@ pub(crate) fn identity_matrix() -> [f64; 6] {
 
 /// Parametric pipe with configurable `a_input` and `blend_mode`.
 ///
-/// All other fields are set to their neutral defaults (identity transfer,
-/// no backdrop).
+/// All other fields are set to their neutral defaults (no backdrop, no
+/// overprint mask, no gray blending space).
 pub(crate) fn make_pipe(a_input: u8, blend_mode: BlendMode) -> PipeState<'static> {
     PipeState {
         blend_mode,
         a_input,
-        transfer: TransferSet::identity_rgb(),
         backdrop: None,
         overprint: None,
         gray: None,

@@ -6,9 +6,8 @@
 //! 3. If `a_src == 0` and `a_dst == 0`: write zeros.
 //! 4. Otherwise: `a_result = a_src + a_dst - div_max(a_src * a_dst)`.
 //!    `c_result = ((a_result - a_src) * c_dst + a_src * c_src) / a_result`.
-//!    Then apply transfer LUT.
 
-use crate::pipe::{self, PipeSrc, PipeState, Scratch};
+use crate::pipe::{PipeSrc, PipeState, Scratch};
 use crate::simd::composite_aa_rgb8_opaque;
 use crate::types::BlendMode;
 use color::{Pixel, Sample, Wide};
@@ -61,8 +60,8 @@ pub(crate) fn render_span_aa<P: Pixel>(
         PipeSrc::Solid(color) => {
             debug_assert_eq!(color.len(), ncomps);
 
-            // Fast path: solid 8-bit RGB source, no alpha plane, identity transfer.
-            if dst_alpha.is_none() && ncomps == 3 && pipe.transfer.is_identity_rgb() {
+            // Fast path: solid 8-bit RGB source, no alpha plane.
+            if dst_alpha.is_none() && ncomps == 3 {
                 let shape8 = P::Sample::as_u8(shape);
                 let color8 = P::Sample::as_u8(color);
                 let a8 = P::Sample::as_u8(std::slice::from_ref(&pipe.a_input));
@@ -76,7 +75,6 @@ pub(crate) fn render_span_aa<P: Pixel>(
 
             // General solid path: read colour directly — no allocation.
             render_span_aa_inner(
-                pipe,
                 |_i| color,
                 dst_pixels,
                 dst_alpha,
@@ -92,7 +90,6 @@ pub(crate) fn render_span_aa<P: Pixel>(
                     pat.fill_span(y, x0, x1, buf);
                     let buf = &*buf;
                     render_span_aa_inner(
-                        pipe,
                         |i| &buf[i * ncomps..(i + 1) * ncomps],
                         dst_pixels,
                         dst_alpha,
@@ -114,12 +111,7 @@ pub(crate) fn render_span_aa<P: Pixel>(
 /// indexes into the pre-filled scratch buffer.  Using a closure rather than a
 /// `bool` flag keeps a single code path and lets the compiler inline both variants.
 #[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "all params necessary; closure eliminates the solid/pattern duplication"
-)]
 fn render_span_aa_inner<'src, S: Sample>(
-    pipe: &PipeState<'_, S>,
     src_px_at: impl Fn(usize) -> &'src [S],
     dst_pixels: &mut [S],
     dst_alpha: Option<&mut [S]>,
@@ -156,10 +148,10 @@ fn render_span_aa_inner<'src, S: Sample>(
                 let dst_px = &mut dst_pixels[base..base + ncomps];
 
                 if fully_opaque_src {
-                    // Full coverage: transfer src directly, no blending needed.
-                    pipe::apply_transfer_pixel(pipe, src_px, dst_px);
+                    // Full coverage: the source replaces the destination.
+                    dst_px.copy_from_slice(src_px);
                 } else {
-                    // Partial coverage: Porter-Duff over, then apply transfer.
+                    // Partial coverage: Porter-Duff over.
                     for j in 0..ncomps {
                         let c_src = src_px[j].wide();
                         let c_dst = dst_px[j].wide();
@@ -168,7 +160,6 @@ fn render_span_aa_inner<'src, S: Sample>(
                         dst_px[j] =
                             S::from_wide(((a_result - a_src) * c_dst + a_src * c_src) / a_result);
                     }
-                    pipe::apply_transfer_in_place(pipe, dst_px);
                 }
                 // a_result = a_src + a_dst - div_max(a_src·a_dst) ≤ M.
                 dst_alpha[i] = S::from_wide(a_result);
@@ -186,8 +177,6 @@ fn render_span_aa_inner<'src, S: Sample>(
                     dst_px[j] =
                         S::div_max((max - a_src) * dst_px[j].wide() + a_src * src_px[j].wide());
                 }
-
-                pipe::apply_transfer_in_place(pipe, dst_px);
             }
         }
     }
@@ -197,14 +186,12 @@ fn render_span_aa_inner<'src, S: Sample>(
 mod tests {
     use super::*;
     use crate::pipe::PipeSrc;
-    use crate::pipe::TransferSet;
-    use color::{Rgb8, TransferLut};
+    use color::Rgb8;
 
     fn aa_pipe() -> PipeState<'static> {
         PipeState {
             blend_mode: BlendMode::Normal,
             a_input: 255,
-            transfer: TransferSet::identity_rgb(),
             backdrop: None,
             overprint: None,
             gray: None,
@@ -283,69 +270,16 @@ mod tests {
         assert!((95..=105).contains(&v), "expected ~100, got {v}");
     }
 
-    /// `TransferSet::is_identity_rgb()` gates a SIMD-friendly fast path
-    /// (`composite_aa_rgb8_opaque`) that intentionally skips transfer-LUT
-    /// application. If the predicate mis-reports `true` for a non-identity
-    /// LUT (cargo-mutants whole-body → `true` survives without this test),
-    /// the fast path runs and silently drops the transfer.
-    ///
-    /// Construct a non-identity LUT (channel-inverting), run `render_span_aa`,
-    /// and require the inversion to be visible — only the general path
-    /// applies it.
-    #[test]
-    fn non_identity_transfer_must_use_general_path() {
-        // Inverting RGB transfer + identity gray/cmyk/device_n; the inverting
-        // table is what makes this test's transfer set non-identity.
-        let id = TransferLut::IDENTITY.as_array();
-        let inv = TransferLut::INVERTED.as_array();
-
-        let pipe = PipeState {
-            blend_mode: BlendMode::Normal,
-            a_input: 255,
-            transfer: TransferSet::new([inv; 3], id, [id; 4], [id; 8]),
-            backdrop: None,
-            overprint: None,
-            gray: None,
-        };
-        assert!(
-            !pipe.transfer.is_identity_rgb(),
-            "test prerequisite: inverting LUT must not register as identity"
-        );
-
-        let color = [200u8, 100, 50];
-        let src = PipeSrc::Solid(&color);
-        let shape = [255u8; 4]; // full coverage → general path writes src, then applies transfer
-        let mut dst = vec![0u8; 12];
-
-        render_span_aa::<Rgb8>(&pipe, &src, &mut dst, None, &shape, 0, 3, 0);
-
-        // General path: full coverage → `apply_transfer_pixel` runs and
-        // emits `255 - src`. Fast path would emit `src` unchanged.
-        for px in 0..4 {
-            assert_eq!(
-                &dst[px * 3..px * 3 + 3],
-                &[55, 155, 205],
-                "pixel {px}: transfer LUT must invert each channel; \
-                 if the fast-path gate mis-fired, dst would be [200, 100, 50]"
-            );
-        }
-    }
-
-    /// `TransferSet::is_identity_rgb()` gates the fast path; when it returns
-    /// `true`, `composite_aa_rgb8_opaque` runs.  The prerequisite assertion
-    /// catches a predicate that reports `false` for the identity LUT.  The
-    /// two paths produce identical bytes (see the cross-path fixture below),
-    /// so the pinned bytes constrain the composite, not the path taken.
+    /// A solid source with no alpha plane takes the fast path,
+    /// `composite_aa_rgb8_opaque`.  The two paths produce identical bytes
+    /// (see the cross-path fixture below), so the pinned bytes constrain
+    /// the composite, not the path taken.
     ///
     /// The bytes of a span crossing the lane boundary are pinned against an
     /// inline copy of the fast path's algebra.
     #[test]
-    fn identity_transfer_takes_fast_path_with_pinned_bytes() {
+    fn solid_rgb_fast_path_with_pinned_bytes() {
         let pipe = aa_pipe();
-        assert!(
-            pipe.transfer.is_identity_rgb(),
-            "test prerequisite: aa_pipe() must register as identity"
-        );
 
         // 17 pixels: crosses the LANE=16 boundary, exercising both the
         // chunked path and the scalar tail.
@@ -376,7 +310,7 @@ mod tests {
         }
         assert_eq!(
             dst_fast, expected,
-            "identity-LUT path must produce the exact-div255 fast-path bytes"
+            "the fast path must produce the exact-div255 bytes"
         );
     }
 
@@ -385,21 +319,19 @@ mod tests {
     // The fast path (`composite_aa_rgb8_opaque`) and the general no-alpha
     // path (`render_span_aa_inner`) both apply `v / 255` rounded to nearest
     // (`color::convert::div255`) twice each, so their output must be
-    // byte-identical on every gate-eligible input. Output bytes must not
-    // depend on which path the transfer-identity gate picks:
-    // an approximate div255 in either tier composes to a 2-LSB divergence
-    // (e.g. coverage 187, a_input 3, c_dst 0, c_src 171), making rendered
-    // pixels depend on an unrelated graphics-state entry.
+    // byte-identical on every gate-eligible input: an approximate div255
+    // in either tier composes to a 2-LSB divergence (e.g. coverage 187,
+    // a_input 3, c_dst 0, c_src 171).
     //
     // Strategy:
     //   1. Build a deterministic corpus of (color, a_input, shape, dst)
     //      tuples that span the gate-firing domain, including small odd
     //      a_input values where an approximate a_src error would compound.
     //   2. Run the fast path via `render_span_aa::<Rgb8>` with
-    //      `dst_alpha = None` and an identity transfer (so the gate fires).
+    //      `dst_alpha = None` (so the gate fires).
     //   3. Compute the general-path reference using the exact
     //      `color::convert::div255` — same algebra as the `None` arm of
-    //      `render_span_aa_inner`, with the identity transfer step elided.
+    //      `render_span_aa_inner`.
     //   4. Assert `fast[i] == reference[i]` for every byte.
 
     /// Span lengths the corpus iterates over.  Covers:
@@ -445,7 +377,7 @@ mod tests {
         if i.is_multiple_of(2) { 0 } else { 200 }
     }
 
-    /// Run the gate-eligible (no alpha plane, identity transfer) fast path
+    /// Run the gate-eligible (no alpha plane) fast path
     /// over `initial`, returning the result. The test's "ground truth" leg
     /// is `run_exact_reference`.
     fn run_fast_path(color: [u8; 3], a_input: u8, shape: &[u8], initial: &[u8]) -> Vec<u8> {
@@ -462,9 +394,7 @@ mod tests {
         dst
     }
 
-    /// Inline algebra of the general no-alpha path (`aa.rs:192-207`) under
-    /// an identity transfer — `apply_transfer_in_place` is a no-op so the
-    /// loop reduces to per-channel
+    /// Inline algebra of the general no-alpha path: per channel
     /// `div255((255 - a_src) * c_dst + a_src * c_src)` using the exact
     /// `color::convert::div255`.
     fn run_exact_reference(color: [u8; 3], a_input: u8, shape: &[u8], initial: &[u8]) -> Vec<u8> {
@@ -508,12 +438,6 @@ mod tests {
 
     #[test]
     fn fast_path_matches_general_div255_exactly() {
-        let pipe = aa_pipe();
-        assert!(
-            pipe.transfer.is_identity_rgb(),
-            "test prerequisite: aa_pipe() must register as identity so the gate fires"
-        );
-
         // Corpus: cross-product of representative source colours, alpha
         // inputs, shape patterns, initial destinations, and span lengths.
         // Small odd a_input values (3, 5) are where an approximate a_src

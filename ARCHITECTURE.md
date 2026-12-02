@@ -265,6 +265,14 @@ Three compositing pipeline variants, selected at paint time by `PipeState::no_tr
 | `aa` | Shape byte present, Normal blend, no soft mask, no group correction |
 | `general` | Everything else — soft mask, blend modes, transparency groups |
 
+The pipe composites the source as given and applies no transfer function. The
+interpreter maps every source through the transfer function in effect before
+it reaches the pipe: a solid colour once, a pattern's spans as the pattern
+yields them (`TransferredRgb` on an RGB canvas, `InkPattern` and
+`TransferredInk` on an ink canvas, `renderer/page/canvas.rs`), so the function
+acts on the object's colour and never on the backdrop or on a pixel the
+object does not cover.
+
 **Transparency groups**
 `begin_group` / `paint_group` composite a group back into its parent with the
 group's blend mode and opacity. The group bitmap is page-addressed but painted

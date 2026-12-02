@@ -3,7 +3,7 @@
 use color::{Pixel, Rgb8, Rgb16, Sample, SampleDepth};
 use raster::pipe::render_span;
 use raster::types::BlendMode;
-use raster::{Bitmap, Clip, GlyphBitmap, PipeSrc, PipeState, TransferSet, fill_glyph};
+use raster::{Bitmap, Clip, GlyphBitmap, PipeSrc, PipeState, fill_glyph};
 
 use super::{MaskBits, MaskId};
 use crate::page::reference::render_page;
@@ -82,7 +82,6 @@ fn cpu_page<P: Pixel>(width: u32, height: u32, paper: [u16; 3], glyphs: &[Glyph]
         let pipe = PipeState {
             blend_mode: BlendMode::Normal,
             a_input: s(g.alpha),
-            transfer: TransferSet::identity_rgb(),
             backdrop: None,
             overprint: None,
             gray: None,
@@ -206,7 +205,6 @@ fn full_runs_match_full_coverage<P: Pixel>(rng: &mut Rng, alphas: impl Iterator<
         let pipe = PipeState {
             blend_mode: BlendMode::Normal,
             a_input: s(i64::from(alpha)),
-            transfer: TransferSet::identity_rgb(),
             backdrop: None,
             overprint: None,
             gray: None,

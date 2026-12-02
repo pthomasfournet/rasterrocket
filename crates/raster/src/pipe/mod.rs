@@ -16,7 +16,6 @@ pub(crate) mod blend;
 pub(crate) mod general;
 mod scratch;
 pub(crate) mod simple;
-pub(crate) mod transfer;
 
 use std::ops::RangeInclusive;
 
@@ -25,7 +24,6 @@ use crate::types::BlendMode;
 use color::{Pixel, Sample};
 
 pub(crate) use scratch::Scratch;
-pub use transfer::TransferSet;
 
 /// Source colour for a single paint operation, of samples of type `S`.
 ///
@@ -183,9 +181,10 @@ thread_local! {
 
 /// Immutable parameters for one paint operation, built once per fill/stroke/glyph call.
 ///
-/// `'bmp` borrows slices out of the destination bitmap's alpha plane and the
-/// current graphics state's transfer tables.  `S` is the sample type of the
-/// destination's pixels.
+/// `'bmp` borrows slices out of the group backdrop and the gray blending
+/// space.  `S` is the sample type of the destination's pixels.  The pipe
+/// composites the source as given: a transfer function maps the source
+/// before it reaches the pipe, never the composited result.
 #[derive(Copy, Clone, Debug)]
 pub struct PipeState<'bmp, S: Sample = u8> {
     /// Compositing blend mode.
@@ -194,10 +193,6 @@ pub struct PipeState<'bmp, S: Sample = u8> {
     /// Source opacity, pre-scaled: `state.fill_alpha · S::MAX` rounded.
     /// For stroke operations the caller passes the stroke alpha.
     pub a_input: S,
-
-    /// Transfer function tables for the current pixel mode.  Applied to the
-    /// composited result before writing.
-    pub transfer: TransferSet<'bmp, S>,
 
     /// The backdrop of the non-isolated group being painted into, consulted
     /// by the blend function; `None` outside such a group, and for
@@ -654,10 +649,6 @@ fn render_masked<P: Pixel>(
 /// destination, or inside a non-isolated group the group's content over its
 /// backdrop.  A white-preserving mode leaves an unpainted channel of tint 0
 /// at tint 0.
-///
-/// The pipe's transfer applies to the substituted channels too; the ink
-/// canvas, the only one painted through a mask, composites under the
-/// identity transfer.
 fn render_blended_unpainted<P: Pixel>(
     pipe: &PipeState<'_, P::Sample>,
     mask: ChannelMask,
@@ -1121,64 +1112,6 @@ fn dispatch_span<P: Pixel>(
     } else {
         general::render_span_general::<P>(pipe, src, dst_pixels, dst_alpha, shape, x0, x1, y);
     }
-}
-
-// ── Shared transfer helpers ───────────────────────────────────────────────────
-
-/// Apply the per-channel transfer tables to `src` and write the result into `dst`.
-///
-/// Both slices must have the same length and match the pixel mode:
-/// 1 sample → gray, 3 → RGB, 4 → CMYK/XBGR, 8 → `DeviceN`.
-#[expect(
-    clippy::inline_always,
-    reason = "called per-pixel in the innermost compositing loop; 10-15 instructions, must inline across crate boundary"
-)]
-#[inline(always)]
-pub(crate) fn apply_transfer_pixel<S: Sample>(pipe: &PipeState<'_, S>, src: &[S], dst: &mut [S]) {
-    debug_assert_eq!(
-        src.len(),
-        dst.len(),
-        "apply_transfer_pixel: length mismatch"
-    );
-    let t = &pipe.transfer;
-    match src.len() {
-        1 => dst[0] = S::lookup(t.gray, src[0]),
-        3 => {
-            dst[0] = S::lookup(t.rgb[0], src[0]);
-            dst[1] = S::lookup(t.rgb[1], src[1]);
-            dst[2] = S::lookup(t.rgb[2], src[2]);
-        }
-        4 => {
-            dst[0] = S::lookup(t.cmyk[0], src[0]);
-            dst[1] = S::lookup(t.cmyk[1], src[1]);
-            dst[2] = S::lookup(t.cmyk[2], src[2]);
-            dst[3] = S::lookup(t.cmyk[3], src[3]);
-        }
-        8 => {
-            for ((&s, d), table) in src.iter().zip(dst.iter_mut()).zip(t.device_n) {
-                *d = S::lookup(table, s);
-            }
-        }
-        n => {
-            debug_assert!(false, "apply_transfer_pixel: unexpected ncomps={n}");
-            dst.copy_from_slice(src);
-        }
-    }
-}
-
-/// Apply transfer tables in-place to a single pixel slice.
-#[expect(
-    clippy::inline_always,
-    reason = "called per-pixel in the innermost compositing loop; delegates to apply_transfer_pixel, must inline"
-)]
-#[inline(always)]
-pub(crate) fn apply_transfer_in_place<S: Sample>(pipe: &PipeState<'_, S>, px: &mut [S]) {
-    // Avoid allocating: for ncomps ≤ 8 copy into a stack buffer, apply, copy back.
-    let n = px.len();
-    debug_assert!(n <= 8, "apply_transfer_in_place: ncomps={n} > 8");
-    let mut tmp = [S::default(); 8];
-    tmp[..n].copy_from_slice(px);
-    apply_transfer_pixel(pipe, &tmp[..n], px);
 }
 
 #[cfg(test)]

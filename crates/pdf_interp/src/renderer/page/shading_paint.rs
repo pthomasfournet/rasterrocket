@@ -17,7 +17,7 @@ use raster::shading::shaded_fill;
 use raster::stroke::{StrokeParams, stroke, stroke_outline};
 use raster::xpath::XPath;
 
-use super::canvas::{CanvasKind, CanvasPattern, CanvasPipe, CanvasSource, with_canvas};
+use super::canvas::{CanvasKind, CanvasPattern, CanvasSource, with_canvas};
 use super::paint::{FillRule, PaintParams, fill_device_path};
 use super::pixel_rect::PixelRect;
 use super::{DEVICE_MATRIX, PageRenderer};
@@ -53,24 +53,21 @@ pub(super) fn polygon(corners: &[(f64, f64)]) -> Path {
 }
 
 /// The `Background` of `shading` as painted on a canvas of `kind`, if it
-/// has one: on an ink canvas its ink, given for a shading of ink, mapped
-/// through `transfer`, which the pipe applies on an RGB canvas (see
-/// `ShadingPaint::pipe`).
+/// has one, mapped through `transfer`: on an ink canvas its ink, given for
+/// a shading of ink.
 fn background(
     kind: CanvasKind,
     shading: &ResolvedShading,
     transfer: Option<&Arc<Transfer>>,
 ) -> Option<RasterColor> {
     let bg = shading.background?;
-    Some(match (kind, shading.background_ink) {
-        (CanvasKind::Rgb | CanvasKind::Rgb16, _) => RasterColor::from_srgb(bg),
-        (CanvasKind::Ink | CanvasKind::Ink16, None) => {
-            RasterColor::from_srgb(bg).transferred(transfer)
-        }
+    let colour = match (kind, shading.background_ink) {
         (CanvasKind::Ink | CanvasKind::Ink16, Some(ink)) => {
-            RasterColor::with_ink(bg, ink, shading.paints).transferred(transfer)
+            RasterColor::with_ink(bg, ink, shading.paints)
         }
-    })
+        _ => RasterColor::from_srgb(bg),
+    };
+    Some(colour.transferred(transfer))
 }
 
 /// The pattern of a smooth shading's colours, of the depth it was resolved
@@ -103,8 +100,8 @@ fn window_pattern(shading: &ResolvedShading, origin: (i32, i32)) -> Option<Windo
 }
 
 /// `window`, the [`window_pattern`] of `shading`, for a canvas of `kind`,
-/// its colours converted to ink by `separator` and mapped through
-/// `transfer` on an ink canvas; `None` for
+/// its colours mapped through `transfer`, on an ink canvas after their
+/// conversion to ink by `separator`; `None` for
 /// colours of ink on an RGB canvas, which takes none, and for 16-bit
 /// colours on an 8-bit canvas, which is never given them.
 fn smooth_pattern<'a>(
@@ -139,19 +136,6 @@ struct ShadingPaint {
     paint: PaintParams,
     /// The transfer function in effect.
     transfer: Option<Arc<Transfer>>,
-}
-
-impl ShadingPaint {
-    /// The pipe for a canvas of `kind`: the paint's pipe, applying the transfer
-    /// function to the shading's colours on an RGB canvas.  On an ink
-    /// canvas the shading's sources apply it before their conversion to
-    /// ink.
-    fn pipe(&self, kind: CanvasKind) -> CanvasPipe<'_> {
-        CanvasPipe {
-            paint: &self.paint,
-            transfer: CanvasPattern::pipe_transfer(kind, self.transfer.as_deref()),
-        }
-    }
 }
 
 impl PageRenderer<'_> {
@@ -192,7 +176,7 @@ impl PageRenderer<'_> {
         pattern: &ShadingPattern,
         stroke: bool,
         region: Option<PixelRect>,
-        paint: impl FnOnce(&mut Self, &CanvasPipe<'_>, &ResolvedShading),
+        paint: impl FnOnce(&mut Self, &PaintParams, &ResolvedShading),
     ) {
         let ShadingPattern {
             shading,
@@ -201,8 +185,7 @@ impl PageRenderer<'_> {
         } = pattern;
         let Some(ext) = ext_gstate else {
             let state = self.shading_paint(stroke, shading);
-            let pipe = state.pipe(self.canvas.kind());
-            paint(self, &pipe, shading);
+            paint(self, &state.paint, shading);
             return;
         };
         self.gstate.save();
@@ -210,10 +193,11 @@ impl PageRenderer<'_> {
         self.apply_ext_gstate(ext);
         self.gstate.current_mut().ctm = ctm;
         let state = self.shading_paint(stroke, shading);
-        let pipe = state.pipe(self.canvas.kind());
         match self.gstate.current_mut().soft_mask.take() {
-            Some(mask) => self.paint_through_soft_mask(&mask, region, |r| paint(r, &pipe, shading)),
-            None => paint(self, &pipe, shading),
+            Some(mask) => {
+                self.paint_through_soft_mask(&mask, region, |r| paint(r, &state.paint, shading));
+            }
+            None => paint(self, &state.paint, shading),
         }
         self.gstate.restore();
     }
@@ -242,7 +226,7 @@ impl PageRenderer<'_> {
             }
         };
         let state = self.shading_paint(false, &shading);
-        let pipe = state.pipe(self.canvas.kind());
+        let pipe = &state.paint;
         let transfer = state.transfer.as_deref();
 
         let clip = clip_to_bbox(
@@ -275,7 +259,7 @@ impl PageRenderer<'_> {
                     return;
                 };
                 with_canvas!(&mut r.canvas, |b| {
-                    let pipe = pipe.at();
+                    let pipe = pipe.pipe();
                     let Some(pattern) = pattern.at() else {
                         return;
                     };
@@ -296,7 +280,7 @@ impl PageRenderer<'_> {
             | ShadingResult::Mesh16(_)
             | ShadingResult::InkMesh(_)
             | ShadingResult::InkMesh16(_) => {
-                r.paint_mesh(&shading, &clip, &pipe, transfer);
+                r.paint_mesh(&shading, &clip, pipe, transfer);
             }
         });
     }
@@ -308,7 +292,7 @@ impl PageRenderer<'_> {
         path: &Path,
         rule: FillRule,
         clip: Clip,
-        pipe: &CanvasPipe<'_>,
+        pipe: &PaintParams,
         flatness: f64,
         shading: &ResolvedShading,
     ) {
@@ -318,7 +302,7 @@ impl PageRenderer<'_> {
         let separator = self.separator(shading.gray);
         let paint = |r: &mut Self, clip: &Clip, source: CanvasSource<'_>| {
             with_canvas!(&mut r.canvas, |b| {
-                let pipe = pipe.at();
+                let pipe = pipe.pipe();
                 source.paint(b, |b, src| {
                     fill_device_path(b, clip, path, &pipe, src, flatness, antialias, rule);
                 });
@@ -345,13 +329,13 @@ impl PageRenderer<'_> {
     }
 
     /// Paint the triangles of the mesh of `shading` that meet `clip`
-    /// through `pipe`, mapped through `transfer` on an ink canvas; a smooth
-    /// shading paints nothing here.
+    /// through `pipe`, mapped through `transfer`; a smooth shading paints
+    /// nothing here.
     fn paint_mesh(
         &mut self,
         shading: &ResolvedShading,
         clip: &Clip,
-        pipe: &CanvasPipe<'_>,
+        pipe: &PaintParams,
         transfer: Option<&Transfer>,
     ) {
         let origin = self.page_origin();
@@ -415,7 +399,7 @@ impl PageRenderer<'_> {
         matrix: &[f64; 6],
         params: &StrokeParams<'_>,
         clip: Clip,
-        pipe: &CanvasPipe<'_>,
+        pipe: &PaintParams,
         flatness: f64,
         shading: &ResolvedShading,
     ) {
@@ -424,7 +408,7 @@ impl PageRenderer<'_> {
         let separator = self.separator(shading.gray);
         let paint = |r: &mut Self, clip: &Clip, source: CanvasSource<'_>| {
             with_canvas!(&mut r.canvas, |b| {
-                let pipe = pipe.at();
+                let pipe = pipe.pipe();
                 source.paint(b, |b, src| {
                     stroke(b, clip, path, &pipe, src, matrix, params);
                 });

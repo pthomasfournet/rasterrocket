@@ -304,7 +304,7 @@ fn open_group<P: Pixel, Q: Pixel<Sample = P::Sample>>(
 /// Composite a finished group back into the parent bitmap and return the
 /// saved clip and the group bitmap, its region cleared.
 ///
-/// `pipe` controls blend mode, opacity, and transfer for the compositing step.
+/// `pipe` controls blend mode and opacity for the compositing step.
 /// The group's own alpha plane is folded into the effective source alpha as
 /// `div_max(group_alpha × pipe.a_input)`; pixels with `group_alpha == 0` leave
 /// the parent unchanged.

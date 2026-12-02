@@ -16,9 +16,7 @@ use vello_cpu::{
 };
 
 use color::Rgb8;
-use raster::{
-    Bitmap, Clip, Path, PathBuilder, PipeSrc, PipeState, TransferSet, fill, types::BlendMode,
-};
+use raster::{Bitmap, Clip, Path, PathBuilder, PipeSrc, PipeState, fill, types::BlendMode};
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -231,11 +229,9 @@ fn bench_vello(cfg: &Config, params: &[(f64, f64, f64, f64, usize)]) -> f64 {
 
 fn bench_ours(cfg: &Config, params: &[(f64, f64, f64, f64, usize)]) -> f64 {
     let identity = [1.0f64, 0.0, 0.0, 1.0, 0.0, 0.0];
-    let transfer = TransferSet::identity_rgb();
     let pipe = PipeState {
         blend_mode: BlendMode::Normal,
         a_input: 255,
-        transfer,
         backdrop: None,
         overprint: None,
         gray: None,

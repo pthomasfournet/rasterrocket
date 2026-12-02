@@ -8,12 +8,10 @@
 //! changes a digest.
 
 use crate::fnv::Fnv1a;
-use crate::pipe::{
-    ChannelMask, GroupBackdrop, PipeSrc, PipeState, RowPattern, TransferSet, blend, render_span,
-};
+use crate::pipe::{ChannelMask, GroupBackdrop, PipeSrc, PipeState, RowPattern, blend, render_span};
 use crate::shading::ColorRamp;
 use crate::types::BlendMode;
-use color::{DeviceN8, Gray8, Pixel, Rgb8, TransferLut};
+use color::{DeviceN8, Gray8, Pixel, Rgb8};
 
 /// A 64-bit linear congruential sequence (Knuth's MMIX constants).
 struct Lcg(u64);
@@ -133,10 +131,8 @@ const ALL_MODES: [BlendMode; 16] = [
 /// Composite `spans` random spans of pixels of type `P` through
 /// [`render_span`] and hash every result: every blend mode, constant
 /// alpha, with and without an alpha plane, shape, backdrop, overprint
-/// mask, a pattern source and a non-identity transfer.
+/// mask and a pattern source.
 fn span_digest<P: Pixel<Sample = u8>>(spans: usize, seed: u64) -> u64 {
-    let id = TransferLut::IDENTITY.as_array();
-    let inv = TransferLut::INVERTED.as_array();
     let n = P::BYTES;
     let mut h = Fnv1a::new();
     let mut rng = Lcg(seed);
@@ -152,11 +148,6 @@ fn span_digest<P: Pixel<Sample = u8>>(spans: usize, seed: u64) -> u64 {
         let row: Vec<u8> = (0..count * n).map(|_| rng.level()).collect();
         let bd_colour: Vec<u8> = (0..48 * n).map(|_| rng.level()).collect();
         let bd_alpha: Vec<u8> = (0..48).map(|_| rng.level()).collect();
-        let transfer = if rng.one_in(4) {
-            TransferSet::new([inv, id, inv], inv, [id, inv, id, inv], [inv; 8])
-        } else {
-            TransferSet::identity_rgb()
-        };
         let backdrop = (with_alpha && rng.one_in(3)).then(|| GroupBackdrop {
             colour: &bd_colour,
             alpha: (rng.one_in(2)).then_some(bd_alpha.as_slice()),
@@ -169,7 +160,6 @@ fn span_digest<P: Pixel<Sample = u8>>(spans: usize, seed: u64) -> u64 {
         let pipe = PipeState {
             blend_mode: ALL_MODES[rng.below(16)],
             a_input: rng.level(),
-            transfer,
             backdrop,
             overprint,
             gray: None,
@@ -239,7 +229,7 @@ fn colour_ramp_positions() {
 
 const SEPARABLE_DIGEST: u64 = 0x997b_adbe_23b5_0fa5;
 const NONSEPARABLE_DIGEST: u64 = 0x54ca_930d_3671_d848;
-const RGB_SPAN_DIGEST: u64 = 0x1179_df9b_fe5a_d66b;
-const GRAY_SPAN_DIGEST: u64 = 0x9fac_50b5_2f82_c905;
-const INK_SPAN_DIGEST: u64 = 0x00b9_4314_508b_1d24;
+const RGB_SPAN_DIGEST: u64 = 0x3529_4658_3e35_bfd4;
+const GRAY_SPAN_DIGEST: u64 = 0x348d_7817_d9f7_247d;
+const INK_SPAN_DIGEST: u64 = 0x835b_28fb_bf22_b870;
 const RAMP_DIGEST: u64 = 0xd4b4_e6e3_cc00_d16a;

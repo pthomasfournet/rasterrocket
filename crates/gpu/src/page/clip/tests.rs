@@ -2,7 +2,7 @@
 
 use color::{Pixel, Rgb8, Rgb16, Sample, SampleDepth};
 use raster::types::BlendMode;
-use raster::{Bitmap, Clip, ClipRows, GlyphBitmap, PipeSrc, PipeState, RowClip, TransferSet};
+use raster::{Bitmap, Clip, ClipRows, GlyphBitmap, PipeSrc, PipeState, RowClip};
 
 use crate::page::reference::render_page;
 use crate::page::test_support::{
@@ -50,7 +50,6 @@ fn pipe<S: Sample>(alpha: u16) -> PipeState<'static, S> {
     PipeState {
         blend_mode: BlendMode::Normal,
         a_input: S::from_signed(i64::from(alpha)),
-        transfer: TransferSet::identity_rgb(),
         backdrop: None,
         overprint: None,
         gray: None,
