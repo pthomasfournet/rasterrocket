@@ -61,12 +61,12 @@ Upstream history through `67349f02e` (2026-11-14) was reviewed on
   newer crates.io releases and RustSec advisories after that base. Bring
   wanted upstream changes over by hand and update `UPSTREAM.toml`.
 
-- `Cargo.toml`: `rust-version` is inherited from the workspace (1.100), so
-  every crate of the repository builds with the same minimum toolchain;
-  the other workspace-inherited fields are resolved to values; `publish =
-  false`; upstream's workspace lint set is not inherited (an empty `[lints]`
-  table states it), so the crate is
-  linted with clippy's defaults.
+- `Cargo.toml`: `rust-version` is upstream's, 1.92, so clippy's MSRV-gated
+  lints judge upstream's code by the toolchain it was written for (the
+  repository's own crates declare 1.100); the other workspace-inherited
+  fields are resolved to values; `publish = false`; upstream's workspace
+  lint set is not inherited (an empty `[lints]` table states it), so the
+  crate is linted with clippy's defaults.
 
 - `LICENSE-APACHE`, `LICENSE-MIT`: upstream's symlinks to its repository
   root replaced by the files themselves.

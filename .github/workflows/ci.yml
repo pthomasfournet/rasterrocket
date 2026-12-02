@@ -417,8 +417,9 @@ jobs:
         run: cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
 
   # ── Minimum supported toolchain ───────────────────────────────────────────
-  # Every crate declares rust-version 1.100; the other jobs build with the
-  # latest stable, so this one holds the declared floor.
+  # The repository's own crates declare rust-version 1.100, and each vendored
+  # fork its upstream's floor or the higher one its changes need; the other
+  # jobs build with the latest stable, so this one holds the declared floors.
   msrv:
     name: Minimum toolchain (Rust 1.100)
     runs-on: ubuntu-latest
@@ -436,6 +437,17 @@ jobs:
           key: ${{ runner.os }}-cargo-msrv-${{ hashFiles('**/Cargo.lock') }}
       - name: Check the CLI, the library and the camera crate
         run: cargo check --locked -p rasterrocket-cli -p rasterrocket -p rasterrocket-camera
+      # Each fork on the toolchain its Cargo.toml declares.
+      - name: Check the vendored forks at their declared toolchains
+        run: |
+          for fork in rav1d read-fonts skrifa harfrust zune-jpeg hayro-jpeg2000 hayro-jbig2 hayro-ccitt; do
+            version=$(cargo metadata --locked --format-version 1 --no-deps |
+              jq -r --arg name "$fork" '.packages[] | select(.name == $name) | .rust_version')
+            [[ -n $version && $version != null ]] || { echo "$fork declares no rust-version" >&2; exit 1; }
+            echo "== $fork: Rust $version"
+            rustup toolchain install "$version" --profile minimal --no-self-update
+            cargo "+$version" check --locked -p "$fork"
+          done
 
   # ── Direct3D 12 backend on the pinned WARP ──────────────────────────────
   #

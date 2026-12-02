@@ -12,19 +12,21 @@ release). It is not published and changes are not sent upstream.
   newer crates.io releases and RustSec advisories after that base. Bring
   wanted upstream changes over by hand and update `UPSTREAM.toml`.
 
-- `Cargo.toml`: `rust-version` is inherited from the workspace (1.100), so
-  every crate of the repository builds with the same minimum toolchain;
-  the other workspace-inherited fields and dependencies are resolved to
-  values; `publish = false`; `font-test-data` is the registry release `=0.10.1`
-  (the test data of the upstream base). The benchmarks and their
-  `criterion` / `rand` dev-dependencies are removed.
-  `[package.metadata.release] release = false` keeps the crate out of
-  `cargo release`, so its version stays that of the upstream base. A
-  `[lints.clippy]` table allows `collapsible_match`, `derivable_impls` and
-  `while_let_loop`, whose findings are in upstream code this fork does not
-  change. A `[lints.cargo]` table allows `unused_dependencies` (Cargo
-  1.100), which flags `once_cell`: the crate uses it only without the
-  `std` feature, which every build of the workspace enables.
+- `Cargo.toml`: `rust-version` is 1.88: upstream's 1.85, raised by this
+  fork's `slice::as_chunks` reads (below), so clippy's MSRV-gated lints
+  judge upstream's code by about the toolchain it was written for (the
+  repository's own crates declare 1.100); the other workspace-inherited
+  fields and dependencies are resolved to values; `publish = false`;
+  `font-test-data` is the registry release `=0.10.1` (the test data of the
+  upstream base). The benchmarks and their `criterion` / `rand`
+  dev-dependencies are removed. `[package.metadata.release] release = false`
+  keeps the crate out of `cargo release`, so its version stays that of the
+  upstream base. A `[lints.clippy]` table allows `collapsible_match`,
+  `derivable_impls` and `while_let_loop`, whose findings are in upstream
+  code this fork does not change. A `[lints.cargo]` table allows
+  `unused_dependencies` (Cargo 1.100), which flags `once_cell`: the crate
+  uses it only without the `std` feature, which every build of the workspace
+  enables.
 
 - Fixed-width byte groups are read with `slice::as_chunks` (stable since
   Rust 1.88) instead of `chunks_exact` with a constant size, as clippy

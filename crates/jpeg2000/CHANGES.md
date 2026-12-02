@@ -15,11 +15,12 @@ unless the entry says otherwise.
   newer crates.io releases and RustSec advisories after that base. Bring
   wanted upstream changes over by hand and update `UPSTREAM.toml`.
 
-- `Cargo.toml`: `rust-version` is inherited from the workspace (1.100), so
-  every crate of the repository builds with the same minimum toolchain;
-  the other workspace-inherited fields are resolved to values; `publish =
-  false`; the `image` integration is no longer a default feature (the test
-  suite enables it with `--features image`).
+- `Cargo.toml`: `rust-version` is upstream's, 1.92, so clippy's MSRV-gated
+  lints judge upstream's code by the toolchain it was written for (the
+  repository's own crates declare 1.100); the other workspace-inherited
+  fields are resolved to values; `publish = false`; the `image` integration
+  is no longer a default feature (the test suite enables it with `--features
+  image`).
 
 - `LICENSE-APACHE`, `LICENSE-MIT`: upstream's symlinks to its repository
   root replaced by the files themselves.

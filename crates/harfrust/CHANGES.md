@@ -15,18 +15,19 @@ read-fonts 0.46), and the two are rebased together.
   newer crates.io releases and RustSec advisories after that base. Bring
   wanted upstream changes over by hand and update `UPSTREAM.toml`.
 
-- `Cargo.toml`: `rust-version` is inherited from the workspace (1.100), so
-  every crate of the repository builds with the same minimum toolchain;
-  the other workspace-inherited fields are resolved to values; `publish =
-  false`; `read-fonts` is the fork in `crates/read_fonts`. The benchmarks
-  and the dev-dependencies of upstream's test suite and comparison tools
-  are dropped. `[lints] workspace = true` is emptied to `[lints]`, so the repository's
-  own lint levels do not apply to upstream's code; `exclude` is removed,
-  nothing outside the crate being vendored; `readme` points at the crate's
-  own `README.md`, upstream's repository README with a provenance note and
-  without its logo and badges. `[package.metadata.release] release =
-  false` keeps the crate out of `cargo release`, so its version stays that
-  of the upstream base.
+- `Cargo.toml`: `rust-version` is 1.88: upstream's 1.85, raised to the floor
+  of the read-fonts fork it builds on, so clippy's MSRV-gated lints judge
+  upstream's code by about the toolchain it was written for (the
+  repository's own crates declare 1.100); the other workspace-inherited
+  fields are resolved to values; `publish = false`; `read-fonts` is the fork
+  in `crates/read_fonts`. The benchmarks and the dev-dependencies of
+  upstream's test suite and comparison tools are dropped. `[lints] workspace
+  = true` is emptied to `[lints]`, so the repository's own lint levels do
+  not apply to upstream's code; `exclude` is removed, nothing outside the
+  crate being vendored; `readme` points at the crate's own `README.md`,
+  upstream's repository README with a provenance note and without its logo
+  and badges. `[package.metadata.release] release = false` keeps the crate
+  out of `cargo release`, so its version stays that of the upstream base.
 
 - Upstream's test suite (`harfrust/tests`, about 6 000 shaping cases with
   their fonts) is not vendored. The unit tests are, and some embed fonts

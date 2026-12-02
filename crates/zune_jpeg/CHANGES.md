@@ -33,12 +33,15 @@ unless the entry says otherwise.
   by the files themselves). Left out: `fuzz/` (upstream's fuzz targets) and
   `.gitignore`.
 
-- `Cargo.toml`: `rust-version` is inherited from the workspace, so every
-  crate of the repository builds with the same minimum toolchain;
-  `publish = false`; `zune-core` is the crates.io release instead of
-  upstream's sibling directory (the crate builds against 0.5.3 unchanged);
-  the unused `zune-ppm` dev-dependency is dropped; the lint table is
-  empty, so the crate is linted with clippy's defaults.
+- `Cargo.toml`: `rust-version` is 1.89: upstream's 1.77.1, raised by this
+  fork's AVX-512 tier, whose intrinsics are stable since 1.89, and its
+  `as_chunks` and `is_multiple_of` calls, so clippy's MSRV-gated lints judge
+  upstream's code by about the toolchain it was written for (the
+  repository's own crates declare 1.100); `publish = false`; `zune-core` is
+  the crates.io release instead of upstream's sibling directory (the crate
+  builds against 0.5.3 unchanged); the unused `zune-ppm` dev-dependency is
+  dropped; the lint table is empty, so the crate is linted with clippy's
+  defaults.
 
 - `tests/`: the images the suites read from upstream's repository-level
   `test-images/jpeg/` directory are copied into `tests/images/` and the
