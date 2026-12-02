@@ -10,6 +10,7 @@ macro_rules! note {
 mod args;
 mod bands;
 mod cleanup;
+#[cfg(feature = "comic")]
 mod comic;
 mod decrypt_gate;
 mod deliver;
@@ -148,6 +149,11 @@ fn main() -> ExitCode {
     // with the same session settings otherwise.  The output of either begins
     // after any prompt, so an interrupt before it ends the process at once,
     // with nothing to remove.
+    #[cfg(not(feature = "comic"))]
+    if args.is_comic_input() {
+        return fail("comic-archive input needs a build with the `comic` feature");
+    }
+    #[cfg(feature = "comic")]
     if args.is_comic_input() {
         let (_ram_guard, spill_policy) = match begin_output(&mut args) {
             Ok(output) => output,

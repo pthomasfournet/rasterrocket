@@ -107,12 +107,14 @@ jobs:
 
       # The fork's own tests (its default build has the assembly); its use
       # by the comic crate is tested there.  The CLI's opt-in assembly
-      # build is checked, and the comic tests run with it.
+      # build and its PDF-only build are checked, and the comic tests run
+      # with the assembly.
       - name: Test vendored AV1 decoder; check the CLI with its assembly
         run: |
           cargo test -p rav1d --release --lib
           cargo check -p rav1d --no-default-features --features bitdepth_8,bitdepth_16
           cargo check -p rasterrocket-cli --features av1-asm
+          cargo check -p rasterrocket-cli --no-default-features --features bundled-fonts
           cargo test -p rasterrocket-comic --features av1-asm
 
       - name: Test rasterrocket-cli (argument handling, end-to-end runs of the binary)

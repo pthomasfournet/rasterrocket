@@ -1595,7 +1595,8 @@ bundled-fonts *     → bundled-fonts *    → bundled-fonts       →
 
 * on by default
 
-av1-asm    (CLI only) → rasterrocket-comic/av1-asm  (rav1d assembly; x86 needs nasm)
+comic *    (CLI only) → rasterrocket-comic  (comic-archive input; refused without it)
+av1-asm    (CLI only) → comic + rasterrocket-comic/av1-asm  (rav1d assembly; x86 needs nasm)
 
 rasterrocket-render features (orthogonal, no cross-crate effect):
   simd-avx2        default on; enables blend/fill AVX2 paths
