@@ -1,7 +1,9 @@
 # Local fork of harfrust (https://github.com/harfbuzz/harfrust, directory
 # `harfrust/`), vendored from upstream commit
 # bdd55a548fb3baaaed0e0633402909858858170a (2026-11-01, crate version 0.15.0).
-# Licence: MIT (see LICENSE).  Changes made here are ours; see CHANGES.md.
+# Licence: MIT (see LICENSE); the generated Unicode data tables are under the
+# Unicode License v3 (see LICENSE-UNICODE).  Changes made here are ours; see
+# CHANGES.md.
 [package]
 name = "harfrust"
 version = "0.15.0"
