@@ -7,6 +7,7 @@
 //! * All byte scanning uses hand-rolled primitives in the private `lexer`
 //!   submodule.
 
+mod budget;
 mod crypt;
 mod derived;
 mod dictionary;
@@ -26,7 +27,9 @@ mod repair;
 mod stream;
 mod xref;
 
+pub use budget::BudgetCache;
 pub use crypt::{OpenOptions, Password, msg_gate_declined};
+pub use derived::{ContentKey, DERIVED_BUDGET, Derived};
 pub use dictionary::Dictionary;
 pub use document::{
     ContentFailure, Document, PageContent, Resolved, is_encrypted, is_encrypted_bytes,

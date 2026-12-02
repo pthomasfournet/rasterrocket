@@ -60,6 +60,11 @@ impl PartialEq for PressSeparation {
 impl Eq for PressSeparation {}
 
 impl PressSeparation {
+    /// Bytes the separation holds on the heap, its profile's included.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        size_of::<OutputProfile>() + self.profile.heap_bytes() + self.first.heap_bytes()
+    }
+
     /// The separation through `profile` of colours of `space`, under
     /// `fixed` for every paint when given, else under each paint's intent,
     /// with black-point compensation when `bpc`, preserving the black of

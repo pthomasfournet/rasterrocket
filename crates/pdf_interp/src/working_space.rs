@@ -215,6 +215,19 @@ pub(crate) struct LinearRgb {
     encoding: Encoding,
 }
 
+impl LinearRgb {
+    /// Bytes the conversion holds on the heap in its tables, counting a
+    /// table shared by two components twice.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let tables = |t: &[Arc<[f32]>; 3]| t.iter().map(|t| size_of_val(&**t)).sum::<usize>();
+        tables(&self.linear)
+            + match &self.encoding {
+                Encoding::Srgb => 0,
+                Encoding::Inverse(t) => tables(t),
+            }
+    }
+}
+
 /// The encoding of the linear components of a [`LinearRgb`]'s destination.
 #[derive(Debug, PartialEq)]
 enum Encoding {

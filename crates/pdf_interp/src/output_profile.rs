@@ -206,6 +206,37 @@ fn slot(intent: RenderingIntent, bpc: bool, space: WorkingSpace) -> usize {
 }
 
 impl OutputProfile {
+    /// Bytes the profile holds on the heap: its bytes, parsed tables,
+    /// the separations and links tabulated so far, and an estimate per
+    /// compiled conversion (see [`crate::pcs::TRANSFORM_BYTES`]).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let conversions = self
+            .conversions
+            .iter()
+            .filter(|c| c.get().is_some_and(Result::is_ok))
+            .count()
+            * crate::pcs::TRANSFORM_BYTES;
+        let separations = self
+            .separations
+            .iter()
+            .filter_map(|s| s.get()?.as_ref().ok())
+            .map(|s| s.heap_bytes())
+            .sum::<usize>();
+        let links = self
+            .links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter_map(|l| l.get().cloned().flatten())
+            .map(|g| g.heap_bytes())
+            .sum::<usize>();
+        self.bytes.len()
+            + crate::pcs::profile_heap_bytes(&self.profile)
+            + conversions
+            + separations
+            + links
+    }
+
     /// The output profile of `bytes`.
     ///
     /// # Errors

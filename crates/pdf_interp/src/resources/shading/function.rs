@@ -17,7 +17,7 @@
 //! PDF §7.10.5 (see [`postscript`]); a malformed program or stack underflow
 //! evaluates to `None` so the caller falls back loudly.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use pdf::{Document, Object, ObjectId};
@@ -105,6 +105,51 @@ impl Body {
             | Self::Constant(_)
             | Self::Invalid => 1,
         }
+    }
+}
+
+impl pdf::Derived for Function {
+    /// Bytes of the function and of each distinct sub-function: one shared
+    /// by several parents counts once, so the walk is linear in the
+    /// functions compiled, not in the paths through them.
+    fn heap_bytes(&self) -> usize {
+        self.tree_bytes(&mut HashSet::new())
+    }
+}
+
+impl Function {
+    /// Bytes of the function and of the sub-functions not in `seen`, which
+    /// are added to it.
+    fn tree_bytes(&self, seen: &mut HashSet<*const Self>) -> usize {
+        let f64s = |v: &[f64]| size_of_val(v);
+        let functions = |fns: &[Arc<Self>], seen: &mut HashSet<*const Self>| {
+            let mut bytes = size_of_val(fns);
+            for f in fns {
+                if seen.insert(Arc::as_ptr(f)) {
+                    bytes += size_of::<Self>() + f.tree_bytes(seen);
+                }
+            }
+            bytes
+        };
+        f64s(&self.range)
+            + match &self.body {
+                Body::Array(fns) => functions(fns, seen),
+                Body::Exponential { c0, c1, .. } => {
+                    c0.as_deref().map_or(0, f64s) + c1.as_deref().map_or(0, f64s)
+                }
+                Body::Stitching {
+                    functions: fns,
+                    bounds,
+                    encode,
+                    ..
+                } => functions(fns, seen) + f64s(bounds) + f64s(encode),
+                Body::Sampled(s) => s.heap_bytes(),
+                Body::PostScript { domain, program } => {
+                    f64s(domain) + program.as_ref().map_or(0, Program::heap_bytes)
+                }
+                Body::Constant(c) => c.as_deref().map_or(0, f64s),
+                Body::Invalid => 0,
+            }
     }
 }
 

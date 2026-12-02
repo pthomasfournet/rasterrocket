@@ -368,6 +368,26 @@ pub(crate) enum ProfileConversion {
 }
 
 impl ProfileConversion {
+    /// Bytes the conversion holds on the heap: its 8-bit tables and its
+    /// tone curves.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let curve = crate::pcs::curve_heap_bytes;
+        match self {
+            Self::Unsupported | Self::Gray(None) | Self::Rgb(None) => 0,
+            Self::Gray(Some(g)) => size_of::<GrayShaper>() + curve(&g.trc),
+            Self::Rgb(Some(p)) => {
+                let tables = match &*p.shaper {
+                    RgbShaper::PerChannel(t) => size_of_val(&**t),
+                    RgbShaper::Matrix { linear, .. } => size_of_val(&**linear),
+                };
+                size_of::<RgbProfile>()
+                    + size_of::<RgbShaper>()
+                    + tables
+                    + p.trcs.iter().map(curve).sum::<usize>()
+            }
+        }
+    }
+
     /// Evaluate `bytes` without consulting the cache.
     #[cfg(test)]
     pub(super) fn from_profile_bytes(bytes: &[u8]) -> Self {

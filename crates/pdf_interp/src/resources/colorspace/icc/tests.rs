@@ -333,3 +333,65 @@ fn cal_alternate_converts_through_its_parameters() {
     let gray = icc(1).convert_to_rgb(&doc, crate::ColourTarget::SRGB, &[0.5]);
     assert!(gray.iter().all(|&c| c.abs_diff(188) <= 1), "got {gray:?}");
 }
+
+/// A document whose objects 4 and 5 are profile streams of `bytes`, of the
+/// dictionary entries `entries[0]` and `entries[1]`.
+fn twin_streams(bytes: &[u8], entries: [&str; 2]) -> Document {
+    let stream = |entries: &str| {
+        let mut body = format!("<< {entries} /Length {} >>\nstream\n", bytes.len()).into_bytes();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\nendstream");
+        body
+    };
+    crate::test_helpers::make_doc_with_objects(&[(4, stream(entries[0])), (5, stream(entries[1]))])
+}
+
+/// Two profile streams of one content share one compiled conversion: the
+/// second adds no conversion to what the document holds.
+#[test]
+fn equal_profile_streams_share_one_conversion() {
+    let doc = twin_streams(&fixture("printer-cmyk-v4"), ["/N 4", "/N 4"]);
+    let first = IccConversion::load(&doc, (4, 0), 4, ColourTarget::SRGB).expect("compiles");
+    let held = doc.derived_bytes();
+    assert!(held > 1 << 20, "the grid is counted: {held} bytes");
+    let second = IccConversion::load(&doc, (5, 0), 4, ColourTarget::SRGB).expect("compiles");
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(
+        doc.derived_bytes() - held < 1024,
+        "the second stream adds {} bytes",
+        doc.derived_bytes() - held
+    );
+}
+
+/// Streams of one content read for different component counts are not
+/// shared.
+#[test]
+fn a_profile_read_for_another_component_count_is_another_entry() {
+    let doc = twin_streams(&fixture("printer-cmyk-v4"), ["/N 4", "/N 3"]);
+    assert!(IccConversion::load(&doc, (4, 0), 4, ColourTarget::SRGB).is_some());
+    // A CMYK profile read for three components converts through nothing.
+    assert!(IccConversion::load(&doc, (5, 0), 3, ColourTarget::SRGB).is_none());
+}
+
+/// Unusable profile streams of one content each convert through their own
+/// `/Alternate` space.
+#[test]
+fn equal_unusable_streams_keep_their_own_alternates() {
+    let doc = twin_streams(
+        b"not a profile",
+        [
+            "/N 3 /Alternate /DeviceRGB",
+            "/N 3 /Alternate [/Lab << /WhitePoint [0.9505 1 1.089] >>]",
+        ],
+    );
+    let rgb = IccConversion::load(&doc, (4, 0), 3, ColourTarget::SRGB).expect("alternate");
+    let lab = IccConversion::load(&doc, (5, 0), 3, ColourTarget::SRGB).expect("alternate");
+    assert!(matches!(
+        *rgb,
+        IccConversion::Alternate(ColorSpace::DeviceRgb, _)
+    ));
+    assert!(matches!(
+        *lab,
+        IccConversion::Alternate(ColorSpace::Lab(_), _)
+    ));
+}

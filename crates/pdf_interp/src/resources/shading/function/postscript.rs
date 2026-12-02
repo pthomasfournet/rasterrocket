@@ -31,6 +31,14 @@ pub(super) struct Program {
 }
 
 impl Program {
+    /// Bytes the program holds on the heap: its procedures.
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.procs
+            .iter()
+            .map(|p| size_of::<Vec<PsTok>>() + size_of_val(p.as_slice()))
+            .sum()
+    }
+
     /// Parse the program text `src`, a single `{ }` block.
     ///
     /// # Errors

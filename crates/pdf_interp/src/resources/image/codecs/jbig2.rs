@@ -10,6 +10,16 @@ use crate::resources::image::colorspace::{Layout, Samples};
 
 // ── JBIG2Decode ──────────────────────────────────────────────────────────────
 
+/// The decoded `JBIG2Globals` stream of a document; `None` inside for one
+/// that is unreadable, which an image is decoded without.
+struct Jbig2Globals(Option<hayro_jbig2::Globals>);
+
+impl pdf::Derived for Jbig2Globals {
+    fn heap_bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, hayro_jbig2::Globals::heap_bytes)
+    }
+}
+
 /// Decode a `JBIG2Decode` stream via `hayro-jbig2`.
 ///
 /// PDF JBIG2 uses the "embedded organisation" (Annex D.3 of T.88): the stream
@@ -32,7 +42,7 @@ pub(in crate::resources::image) fn decode_jbig2(
     // segments are decoded once per document and shared by every image
     // that refers to the stream.
     let settings = hayro_jbig2::DecodeSettings::default();
-    let globals: Option<Arc<Option<hayro_jbig2::Globals>>> = match parms
+    let globals: Option<Arc<Jbig2Globals>> = match parms
         .and_then(|o| o.as_dict())
         .and_then(|d| d.get(b"JBIG2Globals"))
     {
@@ -46,12 +56,12 @@ pub(in crate::resources::image) fn decode_jbig2(
                 .ok()
                 .and_then(|g| g.as_stream()?.decompressed_content().ok())
             else {
-                return Some(None);
+                return Some(Jbig2Globals(None));
             };
             hayro_jbig2::Globals::new(&g_bytes, &settings)
                 .map_err(|e| log::warn!("image: JBIG2Decode globals parse error: {e}"))
                 .ok()
-                .map(Some)
+                .map(|g| Jbig2Globals(Some(g)))
         })?),
         Some(_) => {
             // PDF spec requires JBIG2Globals to be an indirect reference to
@@ -65,7 +75,7 @@ pub(in crate::resources::image) fn decode_jbig2(
     };
     let img = hayro_jbig2::Page::new_embedded(
         data,
-        globals.as_deref().and_then(Option::as_ref),
+        globals.as_deref().and_then(|g| g.0.as_ref()),
         &settings,
     )
     .map_err(|e| log::warn!("image: JBIG2Decode parse error: {e}"))

@@ -18,7 +18,7 @@ use memmap2::Mmap;
 
 use crate::{
     crypt::{OpenOptions, Password, SecurityHandler},
-    derived::DerivedCache,
+    derived::{ContentKey, Derived, DerivedCache, Source},
     dictionary::Dictionary,
     direct_nodes::{DirectNodes, PAGES_ROOT_SLOT},
     error::PdfError,
@@ -558,17 +558,51 @@ impl Document {
     }
 
     /// The value of type `T` derived from object `id`, computed by `make` on
-    /// the first request and shared by every later one for the lifetime of
-    /// the document.  A `None` from `make` is memoised as well.
+    /// the first request and shared by every later one while the document
+    /// holds it.  A `None` from `make` is memoised as well.
     ///
     /// For values that are expensive to compute and depend only on the
     /// object, such as a decoded dictionary that many streams refer to.
-    pub fn derived<T: std::any::Any + Send + Sync>(
+    /// The document holds derived values up to
+    /// [`DERIVED_BUDGET`](crate::DERIVED_BUDGET) bytes, dropping those least
+    /// recently requested past it; a value dropped is computed again by
+    /// the `make` of its next request.
+    pub fn derived<T: Derived>(
         &self,
         id: ObjectId,
         make: impl FnOnce() -> Option<T>,
     ) -> Option<Arc<T>> {
-        self.derived.get_or_derive(id, make)
+        self.derived.get_or_derive(Source::Object(id), make)
+    }
+
+    /// The value of type `T` derived from the content of digest `key`,
+    /// computed by `make` on the first request and shared, as
+    /// [`Self::derived`] shares a value, by every request of the same key,
+    /// whichever objects hold the content.
+    pub fn derived_from_content<T: Derived>(
+        &self,
+        key: ContentKey,
+        make: impl FnOnce() -> Option<T>,
+    ) -> Option<Arc<T>> {
+        self.derived.get_or_derive(Source::Content(key), make)
+    }
+
+    /// Weigh again `value`, derived from object `id`, after a part of it
+    /// made after its request grew it, so the budget counts it at once;
+    /// nothing when the document no longer holds it.
+    pub fn reweigh_derived<T: Derived>(&self, id: ObjectId, value: &Arc<T>) {
+        self.derived.reweigh(Source::Object(id), value);
+    }
+
+    /// [`Self::reweigh_derived`] for a value derived from content `key`.
+    pub fn reweigh_from_content<T: Derived>(&self, key: ContentKey, value: &Arc<T>) {
+        self.derived.reweigh(Source::Content(key), value);
+    }
+
+    /// Bytes of derived values the document holds, as last weighed.
+    #[must_use]
+    pub fn derived_bytes(&self) -> usize {
+        self.derived.bytes()
     }
 
     /// Replace indirect references in a stream's `/Filter` and `/DecodeParms`

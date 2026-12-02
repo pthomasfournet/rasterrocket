@@ -26,6 +26,15 @@ pub(crate) struct GridTable<const N: usize> {
 }
 
 impl<const N: usize> GridTable<N> {
+    /// Bytes the table holds on the heap: its nodes and its shaper.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        size_of_val(&*self.nodes)
+            + self
+                .shaper
+                .as_ref()
+                .map_or(0, |s| size_of_val(&*s.cells) + size_of_val(&*s.bytes))
+    }
+
     /// The conversion `convert` tabulated on a grid of `span` cells along
     /// each device axis into `channels` values of `[0, 1]`
     /// ([`Self::tabulate_shaped`] with no shaper, [`NodeRange::Unit`]).

@@ -52,6 +52,65 @@ pub(crate) fn absolute_scale(source: Xyzd, dest: Xyzd) -> Option<[f64; 3]> {
         .then_some(scale)
 }
 
+/// Bytes the tone curve `curve` holds on the heap.
+pub(crate) const fn curve_heap_bytes(curve: &moxcms::ToneReprCurve) -> usize {
+    match curve {
+        moxcms::ToneReprCurve::Lut(v) => size_of_val(v.as_slice()),
+        moxcms::ToneReprCurve::Parametric(v) => size_of_val(v.as_slice()),
+    }
+}
+
+/// An estimate of the bytes a converter transform holds on the heap, whose
+/// tables are not visible: a grid of 17⁴ nodes of three `f32` values, the
+/// largest an 8-bit four-channel transform interpolates.
+pub(crate) const TRANSFORM_BYTES: usize = 17 * 17 * 17 * 17 * 3 * 4;
+
+/// Bytes the parsed `profile` holds on the heap in its tone curves and
+/// device ↔ PCS tables, which dominate it; its text tags are not counted.
+pub(crate) fn profile_heap_bytes(profile: &ColorProfile) -> usize {
+    use moxcms::{LutStore, LutWarehouse, ToneReprCurve};
+    let curve = curve_heap_bytes;
+    let curves = |v: &[ToneReprCurve]| v.iter().map(curve).sum::<usize>();
+    let store = |s: &LutStore| match s {
+        LutStore::Store8(v) => v.len(),
+        LutStore::Store16(v) => size_of_val(v.as_slice()),
+    };
+    let table = |t: &LutWarehouse| match t {
+        LutWarehouse::Lut(l) => {
+            store(&l.input_table) + store(&l.clut_table) + store(&l.output_table)
+        }
+        LutWarehouse::Multidimensional(m) => {
+            m.clut.as_ref().map_or(0, store)
+                + curves(&m.a_curves)
+                + curves(&m.b_curves)
+                + curves(&m.m_curves)
+        }
+    };
+    [
+        &profile.red_trc,
+        &profile.green_trc,
+        &profile.blue_trc,
+        &profile.gray_trc,
+    ]
+    .into_iter()
+    .flatten()
+    .map(curve)
+    .sum::<usize>()
+        + [
+            &profile.lut_a_to_b_perceptual,
+            &profile.lut_a_to_b_colorimetric,
+            &profile.lut_a_to_b_saturation,
+            &profile.lut_b_to_a_perceptual,
+            &profile.lut_b_to_a_colorimetric,
+            &profile.lut_b_to_a_saturation,
+            &profile.gamut,
+        ]
+        .into_iter()
+        .flatten()
+        .map(table)
+        .sum::<usize>()
+}
+
 /// A fingerprint of the tags of the ICC profile `bytes`: the hash of the
 /// bytes after its 128-byte header, which tells two profiles apart by
 /// their data whatever header fields, a creation date or flags, their

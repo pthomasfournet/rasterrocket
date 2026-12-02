@@ -253,6 +253,11 @@ impl std::fmt::Debug for ProfileSeparation {
 }
 
 impl ProfileSeparation {
+    /// Bytes the table holds on the heap.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        size_of_val(&*self.nodes)
+    }
+
     /// The sRGB channel value of node index `i` along an axis.
     pub(crate) fn node_value(i: usize) -> u16 {
         let span = PROFILE_GRID as u64 - 1;

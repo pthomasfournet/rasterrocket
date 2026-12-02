@@ -36,6 +36,15 @@ pub(super) struct Sampled {
 }
 
 impl Sampled {
+    /// Bytes the function holds on the heap: its sample stream and entries.
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.samples.as_ref().map_or(0, Vec::len)
+            + self.size.as_ref().map_or(0, |s| size_of_val(s.as_slice()))
+            + size_of_val(self.domain.as_slice())
+            + size_of_val(self.encode.as_slice())
+            + size_of_val(self.decode.as_slice())
+    }
+
     /// Read the entries of `dict`; `samples` is its decoded stream.
     pub(super) fn compile(dict: DictView<'_>, samples: Option<Vec<u8>>) -> Self {
         let decode = pairs(&dict.numbers(b"Decode"));

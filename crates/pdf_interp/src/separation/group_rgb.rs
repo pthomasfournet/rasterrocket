@@ -46,6 +46,14 @@ enum RgbMap {
 }
 
 impl RgbMap {
+    /// Bytes the map holds on the heap.
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Linear(linear) => linear.heap_bytes(),
+            Self::Grid(grid) => grid.heap_bytes(),
+        }
+    }
+
     /// The converted value of `rgb`, at its depth.
     fn convert<S: Sample>(&self, rgb: [S; 3]) -> [S; 3] {
         match self {
@@ -98,6 +106,16 @@ impl Eq for GroupRgb {}
 #[derive(Default)]
 struct IccGroupSpaces([OnceLock<Option<Arc<GroupRgb>>>; WorkingSpace::ALL.len()]);
 
+impl pdf::Derived for IccGroupSpaces {
+    fn heap_bytes(&self) -> usize {
+        self.0
+            .iter()
+            .filter_map(|s| s.get().cloned().flatten())
+            .map(|s| size_of::<GroupRgb>() + s.into.heap_bytes() + s.out.heap_bytes())
+            .sum()
+    }
+}
+
 impl GroupRgb {
     /// The conversions of `space`, a `CalRGB` or ICC group space of `doc`,
     /// to and from `working`; those of an ICC space are built once per
@@ -122,7 +140,17 @@ impl GroupRgb {
         match space {
             RgbGroupSpace::Icc(id) => {
                 let spaces = doc.derived(id, || Some(IccGroupSpaces::default()))?;
-                spaces.0[working.index()].get_or_init(build).clone()
+                let mut made = false;
+                let space = spaces.0[working.index()]
+                    .get_or_init(|| {
+                        made = true;
+                        build()
+                    })
+                    .clone();
+                if made {
+                    doc.reweigh_derived(id, &spaces);
+                }
+                space
             }
             RgbGroupSpace::Cal(_) => build(),
             _ => None,

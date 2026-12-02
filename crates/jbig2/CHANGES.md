@@ -99,6 +99,10 @@ is opened with `Page::new_embedded`.
   wrong context. Output changes only for patterns 128 or more pixels
   wide. Tests: `decode::pattern::tests`,
   `halftone::patterns_at_least_128_pixels_wide`.
+- `Globals::heap_bytes` (new public method) reports the bytes the decoded
+  global segments hold in their symbol and pattern bitmaps, so a caller
+  keeping decoded globals can hold them under a byte budget. Decoding is
+  unchanged.
 
 ## Upstream fixes brought over
 

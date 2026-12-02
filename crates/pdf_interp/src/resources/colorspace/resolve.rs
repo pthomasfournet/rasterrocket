@@ -204,6 +204,11 @@ fn resolve_indexed(doc: &Document, arr: &[Object], depth: u8) -> ColorSpace {
 fn indexed_lookup(doc: &Document, obj: &Object) -> Option<Arc<[u8]>> {
     /// Document-cache entry for an indirect lookup.
     struct Lookup(Arc<[u8]>);
+    impl pdf::Derived for Lookup {
+        fn heap_bytes(&self) -> usize {
+            self.0.len()
+        }
+    }
 
     let bytes = |o: &Object| match o {
         Object::String(b, _) => Some(Arc::<[u8]>::from(b.as_slice())),

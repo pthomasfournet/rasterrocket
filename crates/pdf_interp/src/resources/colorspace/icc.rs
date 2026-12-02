@@ -1,7 +1,8 @@
 //! Colour-value conversion through an ICC profile stream (PDF §8.6.5.5).
 //!
-//! A profile stream is parsed once per document into an [`IccProfile`],
-//! which compiles an [`IccConversion`] per device-to-PCS model its
+//! A profile stream's content is parsed once per document into an
+//! [`IccProfile`], shared by every stream of equal content and component
+//! count, which compiles an [`IccConversion`] per device-to-PCS model its
 //! rendering intents select (ISO 32000-1 §8.6.5.8): the `AToB0`, `AToB1`
 //! or `AToB2` table of the intent (ICC.1:2022 §8.10.2, `AToB0` standing in
 //! for a table the profile lacks), or, in a profile without such tables,
@@ -25,7 +26,9 @@
 //! scales the PCS by the source's media white (see [`crate::pcs`]), folded
 //! into the working-space destination's colorants.  A profile that admits neither
 //! compiles to its `/Alternate` space when that space takes the same
-//! number of components (§8.6.5.5, Table 66).  Converting a colour value
+//! number of components (§8.6.5.5, Table 66), a conversion held per stream
+//! ([`IccStream`]), since streams of one content may name different
+//! alternates.  Converting a colour value
 //! is then a table lookup, one transform call, or a conversion in the
 //! alternate space.
 
@@ -37,7 +40,7 @@ use color::grid::CmykGrid;
 use moxcms::{
     ColorProfile, Layout, Transform8BitExecutor, Transform16BitExecutor, TransformOptions,
 };
-use pdf::{Document, ObjectId};
+use pdf::{ContentKey, Derived, Document, ObjectId};
 
 use super::ColorSpace;
 use crate::resources::icc_shaper::{ProfileConversion, eval_trc, fetch_profile_bytes};
@@ -163,9 +166,62 @@ pub(crate) struct IccProfile {
     /// The black-point luminance of each model as a conversion source (see
     /// [`crate::pcs::black::source_black`]), detected on first use.
     blacks: [OnceLock<f64>; MODELS],
-    /// The conversion of each slot, compiled on first use; `None` when
-    /// neither the profile nor the `/Alternate` space converts.
+    /// The conversion of each slot, compiled from the profile on first
+    /// use; `None` when the profile does not convert.
     conversions: [OnceLock<Option<Arc<IccConversion>>>; SLOTS],
+}
+
+impl Derived for IccProfile {
+    fn heap_bytes(&self) -> usize {
+        self.profile.as_deref().map_or(0, |p| {
+            size_of::<ColorProfile>() + crate::pcs::profile_heap_bytes(p)
+        }) + self
+            .conversions
+            .iter()
+            .filter_map(|c| c.get().cloned().flatten())
+            .map(|c| size_of::<IccConversion>() + c.heap_bytes())
+            .sum::<usize>()
+    }
+}
+
+/// One profile stream: the key of its content and of the component count
+/// it is read for, by which its [`IccProfile`] is shared, and the
+/// conversion through its `/Alternate` space to each working space, made
+/// on first use.
+struct IccStream {
+    key: ContentKey,
+    /// The component count the stream is read for: the first asked.
+    n: u8,
+    /// By [`WorkingSpace::index`]; `None` when the alternate is unusable.
+    alternates: [OnceLock<Option<Arc<IccConversion>>>; WorkingSpace::ALL.len()],
+}
+
+impl Derived for IccStream {
+    fn heap_bytes(&self) -> usize {
+        self.alternates
+            .iter()
+            .filter(|a| a.get().is_some_and(Option::is_some))
+            .count()
+            * size_of::<IccConversion>()
+    }
+}
+
+impl IccStream {
+    /// The conversion of stream `id` of `doc` through its `/Alternate`
+    /// space to `space`, made on first use.
+    fn alternate(
+        &self,
+        doc: &Document,
+        id: ObjectId,
+        space: WorkingSpace,
+    ) -> Option<Arc<IccConversion>> {
+        self.alternates[space.index()]
+            .get_or_init(|| {
+                IccConversion::alternate(doc, id, self.n)
+                    .map(|alt| Arc::new(IccConversion::Alternate(alt, space)))
+            })
+            .clone()
+    }
 }
 
 impl IccProfile {
@@ -237,23 +293,26 @@ impl IccProfile {
     }
 
     /// The conversion of the profile's colour values to `target`,
-    /// compiled on first use; `alternate` supplies the `/Alternate` space
-    /// a profile without a conversion of its own converts through.
+    /// compiled on first use, after which `grew` runs; `alternate`
+    /// supplies the conversion of a profile without one of its own.
     fn conversion(
         &self,
         target: ColourTarget,
-        alternate: impl FnOnce() -> Option<ColorSpace>,
+        alternate: impl FnOnce() -> Option<Arc<IccConversion>>,
+        grew: impl FnOnce(),
     ) -> Option<Arc<IccConversion>> {
         let slot = self.slot(target);
-        self.conversions[slot]
+        let mut compiled = false;
+        let conversion = self.conversions[slot]
             .get_or_init(|| {
-                self.compile(slot)
-                    .or_else(|| {
-                        alternate().map(|space| IccConversion::Alternate(space, target.space))
-                    })
-                    .map(Arc::new)
+                compiled = true;
+                self.compile(slot).map(Arc::new)
             })
-            .clone()
+            .clone();
+        if compiled {
+            grew();
+        }
+        conversion.or_else(alternate)
     }
 
     /// Compile the conversion of `slot` from the profile.  `None` when
@@ -328,6 +387,9 @@ impl IccProfile {
         Some(IccConversion::Transform {
             n: self.n,
             xform,
+            bytes: crate::pcs::TRANSFORM_BYTES
+                + size_of::<ColorProfile>()
+                + crate::pcs::profile_heap_bytes(&dest),
             recipe: Some(Box::new(Recipe {
                 profile: Arc::clone(profile),
                 dest,
@@ -343,7 +405,11 @@ impl IccProfile {
     /// space of the same component count under every intent: one
     /// conversion serves every intent, with compensation on or off, and it
     /// is device-equivalent (see [`IccConversion::is_device_equivalent`]).
-    fn is_device_equivalent(&self, alternate: impl FnOnce() -> Option<ColorSpace>) -> bool {
+    fn is_device_equivalent(
+        &self,
+        alternate: impl FnOnce() -> Option<Arc<IccConversion>>,
+        grew: impl FnOnce(),
+    ) -> bool {
         let first = ColourIntent::INITIAL;
         let first = ColourTarget::new(first, WorkingSpace::Srgb);
         let one = RenderingIntent::ALL.iter().all(|&intent| {
@@ -355,7 +421,7 @@ impl IccProfile {
             })
         });
         one && self
-            .conversion(first, alternate)
+            .conversion(first, alternate, grew)
             .is_some_and(|conv| conv.is_device_equivalent())
     }
 }
@@ -370,6 +436,7 @@ fn tabulated<const N: usize>(
     space: WorkingSpace,
 ) -> Option<IccConversion> {
     let grid = Arc::new(table::tabulate::<N>(profile, intent, adjustment, space)?);
+    let bytes = grid.heap_bytes();
     let xform16: Arc<Transform16BitExecutor> = grid.clone();
     #[cfg(feature = "gpu-icc")]
     let device = DeviceGrid {
@@ -381,6 +448,7 @@ fn tabulated<const N: usize>(
     Some(IccConversion::Transform {
         n: u8::try_from(N).ok()?,
         xform: grid,
+        bytes,
         recipe: None,
         xform16: OnceLock::from(Some(xform16)),
         #[cfg(feature = "gpu-icc")]
@@ -505,6 +573,11 @@ pub(crate) enum IccConversion {
     Transform {
         n: u8,
         xform: Arc<Transform8BitExecutor>,
+        /// Bytes the 8-bit executor holds on the heap, with the destination
+        /// of its recipe: an estimate for a converter transform (see
+        /// [`crate::pcs::TRANSFORM_BYTES`]); a tabulated conversion's
+        /// 16-bit executor is the same grid.
+        bytes: usize,
         /// The converter transform both executors are, from which the
         /// 16-bit one is created; `None` for a tabulated conversion, whose
         /// 16-bit executor is given at compilation.
@@ -534,14 +607,23 @@ impl IccConversion {
         n: u8,
         target: ColourTarget,
     ) -> Option<Arc<Self>> {
-        Self::profile(doc, id, n)?.conversion(target, || Self::alternate(doc, id, n))
+        let (stream, profile) = Self::profile(doc, id, n)?;
+        profile.conversion(
+            target,
+            || stream.alternate(doc, id, target.space),
+            || doc.reweigh_from_content(stream.key, &profile),
+        )
     }
 
     /// Whether profile stream `id` converts `n`-component values as the
     /// device space of `n` components does under every intent.
     pub(super) fn is_device_equivalent_stream(doc: &Document, id: ObjectId, n: u8) -> bool {
-        Self::profile(doc, id, n)
-            .is_some_and(|p| p.is_device_equivalent(|| Self::alternate(doc, id, n)))
+        Self::profile(doc, id, n).is_some_and(|(stream, profile)| {
+            profile.is_device_equivalent(
+                || stream.alternate(doc, id, WorkingSpace::Srgb),
+                || doc.reweigh_from_content(stream.key, &profile),
+            )
+        })
     }
 
     /// Whether profile stream `id` converts `n`-component values through
@@ -555,7 +637,7 @@ impl IccConversion {
         b: ColourIntent,
     ) -> bool {
         let srgb = |intent| ColourTarget::new(intent, WorkingSpace::Srgb);
-        Self::profile(doc, id, n).is_none_or(|p| p.slot(srgb(a)) == p.slot(srgb(b)))
+        Self::profile(doc, id, n).is_none_or(|(_, p)| p.slot(srgb(a)) == p.slot(srgb(b)))
     }
 
     /// The profile of stream `id` for `n`-component values, parsed, and its
@@ -566,15 +648,35 @@ impl IccConversion {
         id: ObjectId,
         n: u8,
     ) -> Option<(Arc<ColorProfile>, u64)> {
-        let profile = Self::profile(doc, id, n)?;
+        let (_, profile) = Self::profile(doc, id, n)?;
         Some((Arc::clone(profile.profile.as_ref()?), profile.fingerprint))
     }
 
-    /// The parsed profile stream `id`, shared for the lifetime of `doc`.
-    fn profile(doc: &Document, id: ObjectId, n: u8) -> Option<Arc<IccProfile>> {
-        doc.derived(id, || {
-            Some(IccProfile::new(fetch_profile_bytes(doc, id).as_deref(), n))
-        })
+    /// Profile stream `id` of `doc` and its parsed content, shared by every
+    /// stream of equal content read for the same component count: `n`,
+    /// or the count the stream was first read for.
+    fn profile(doc: &Document, id: ObjectId, n: u8) -> Option<(Arc<IccStream>, Arc<IccProfile>)> {
+        let mut fetched = None;
+        let stream = doc.derived(id, || {
+            let bytes = fetch_profile_bytes(doc, id);
+            let key = bytes.as_deref().map_or_else(
+                || ContentKey::of(&[&[n]]),
+                |bytes| ContentKey::of(&[&[n], bytes]),
+            );
+            fetched = Some(bytes);
+            Some(IccStream {
+                key,
+                n,
+                alternates: Default::default(),
+            })
+        })?;
+        let profile = doc.derived_from_content(stream.key, || {
+            let bytes = fetched
+                .take()
+                .unwrap_or_else(|| fetch_profile_bytes(doc, id));
+            Some(IccProfile::new(bytes.as_deref(), stream.n))
+        })?;
+        Some((stream, profile))
     }
 
     /// The `/Alternate` space of profile stream `id` when it is a device,
@@ -604,7 +706,7 @@ impl IccConversion {
     /// Compile profile `bytes` for `n`-component values to `target`
     /// without consulting a cache.
     pub(crate) fn compile(bytes: &[u8], n: u8, target: ColourTarget) -> Option<Arc<Self>> {
-        IccProfile::new(Some(bytes), n).conversion(target, || None)
+        IccProfile::new(Some(bytes), n).conversion(target, || None, || ())
     }
 
     /// The [`CmykGrid`] of a tabulated four-channel conversion, made on
@@ -626,6 +728,39 @@ impl IccConversion {
             return None;
         };
         grid.get_or_init(|| table.cmyk_grid().map(Arc::new)).clone()
+    }
+
+    /// Bytes the conversion holds on the heap, beside the parsed profile
+    /// of a converter transform's recipe, which the profile counts.
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Shaper(c) | Self::GrayAbsolute(c) => c.heap_bytes(),
+            Self::Wide(l) | Self::WideGray(l) => size_of::<LinearRgb>() + l.heap_bytes(),
+            Self::Transform {
+                bytes,
+                recipe,
+                xform16,
+                #[cfg(feature = "gpu-icc")]
+                device,
+                ..
+            } => {
+                let xform16 = if recipe.is_some() && xform16.get().is_some_and(Option::is_some) {
+                    crate::pcs::TRANSFORM_BYTES
+                } else {
+                    0
+                };
+                #[cfg(feature = "gpu-icc")]
+                let device = device
+                    .grid
+                    .get()
+                    .and_then(Option::as_deref)
+                    .map_or(0, CmykGrid::heap_bytes);
+                #[cfg(not(feature = "gpu-icc"))]
+                let device = 0;
+                bytes + xform16 + device
+            }
+            Self::Alternate(..) => 0,
+        }
     }
 
     /// Whether this conversion yields the device conversion of the same

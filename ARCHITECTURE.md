@@ -467,8 +467,15 @@ cached as `Arc<Object>`.
   is interior exactly when it has `/Kids`.
 - **Derived values** (`derived.rs`). `Document::derived(id, make)` memoises
   a value that a higher layer computes from an object, keyed by object and
-  type, for the lifetime of the document. The interpreter uses it to parse
-  each `JBIG2Globals` stream once per document rather than once per image.
+  type; `Document::derived_from_content(key, make)` keys it by a SHA-256
+  digest of the content it derives from (`ContentKey`), so objects of equal
+  content share one value. Every value is weighed (`Derived::heap_bytes`)
+  at each request, and past `DERIVED_BUDGET` (64 MiB) the values least
+  recently requested are dropped, to be derived again on their next
+  request (`BudgetCache`).
+  The interpreter uses it to parse each `JBIG2Globals` stream once per
+  document rather than once per image, and to compile each ICC profile
+  content once per document, however many streams carry it.
 - **Encryption** (`crypt/`). The Standard security handler (ISO 32000-2
   §7.6): revisions 2–4 derive the file key from the password with MD5 and
   check it against `/U` and `/O` (RC4); revisions 5 and 6 hash the password
