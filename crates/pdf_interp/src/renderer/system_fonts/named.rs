@@ -126,7 +126,7 @@ mod tests {
     fn name(n: &str) -> FaceName {
         let mut dict = pdf::Dictionary::new();
         dict.set(b"BaseFont", pdf::Object::Name(n.as_bytes().to_vec()));
-        FaceName::of(&dict, None).expect("a family")
+        FaceName::of(&crate::test_helpers::empty_doc(), &dict, None).expect("a family")
     }
 
     fn faces() -> Vec<Face> {

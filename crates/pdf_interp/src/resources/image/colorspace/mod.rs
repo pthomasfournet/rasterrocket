@@ -40,7 +40,7 @@ mod test_support;
 mod wide;
 
 use color::Sample;
-use pdf::{Dictionary, Document, Object};
+use pdf::{Dictionary, Document};
 
 pub(crate) use budget::TintBudget;
 use decode_array::{decode_luts, decode_wide, pairs_equal, parse_decode};
@@ -55,9 +55,9 @@ use super::{
     ImageColorSpace, ImageData, ImageDescriptor, ImageFilter, ImageTints, KeptTints, SoftMask,
     TintData,
 };
+use crate::resources::DictView;
 use crate::resources::colorspace::icc::IccConversion;
 use crate::resources::colorspace::{ColorSpace, default_space, resolve};
-use crate::resources::dict_ext::DictExt as _;
 use crate::{ColourTarget, WorkingSpace};
 
 /// Whether the components of a colour of `space` are kept under `kept`
@@ -117,19 +117,16 @@ impl ImageColour {
     /// Resolve the colour of the image `dict` describes; `color_spaces` is
     /// the `/ColorSpace` resource dictionary whose `/Default*` entries
     /// replace a device space.
-    pub(super) fn resolve(
-        doc: &Document,
-        dict: &Dictionary,
-        color_spaces: Option<&Dictionary>,
-    ) -> Self {
-        let space = dict.get(b"ColorSpace").map(|cs| {
+    pub(super) fn resolve(dict: DictView<'_>, color_spaces: Option<&Dictionary>) -> Self {
+        let doc = dict.doc();
+        let space = dict.dict().get(b"ColorSpace").map(|cs| {
             let space = resolve(doc, cs);
             color_spaces
                 .and_then(|res| default_space(doc, res, &space))
                 .unwrap_or(space)
         });
         let bpc = dict
-            .get_i64(b"BitsPerComponent")
+            .i64(b"BitsPerComponent")
             .and_then(|b| u32::try_from(b).ok())
             .unwrap_or(8);
         let (default, max_sample) = match &space {
@@ -511,11 +508,8 @@ fn default_decode(doc: &Document, space: &ColorSpace) -> Vec<(f64, f64)> {
         return space.default_decode(8);
     };
     let range = doc.get_object(*id).ok().and_then(|obj| {
-        let dict = &obj.as_ref().as_stream()?.dict;
-        let Object::Array(arr) = dict.get(b"Range")? else {
-            return None;
-        };
-        let vals: Vec<f64> = arr.iter().filter_map(Object::as_f64).collect();
+        let dict = DictView::new(doc, &obj.as_ref().as_stream()?.dict);
+        let vals: Vec<f64> = dict.array(b"Range")?.numbers().collect();
         (vals.len() == usize::from(*n) * 2 && vals.iter().all(|v| v.is_finite()))
             .then(|| vals.as_chunks::<2>().0.iter().map(|&p| p.into()).collect())
     });
@@ -553,6 +547,7 @@ mod tests {
         cal, convert, gamma_1_8_doc, icc_cs, name_obj,
     };
     use crate::test_helpers::empty_doc;
+    use pdf::Object;
 
     #[test]
     fn device_gray_is_the_identity() {
@@ -604,7 +599,7 @@ mod tests {
     #[test]
     fn unspecified_space_takes_the_layout() {
         let doc = empty_doc();
-        let colour = ImageColour::resolve(&doc, &Dictionary::new(), None);
+        let colour = ImageColour::resolve(DictView::new(&doc, &Dictionary::new()), None);
         assert!(colour.identity());
         assert_eq!(colour.components(), 1);
         let img = colour
@@ -641,11 +636,11 @@ mod tests {
         resources.set("DefaultGray", cal("CalGray", "1.8"));
         let mut dict = Dictionary::new();
         dict.set("ColorSpace", name_obj(b"DeviceGray"));
-        let colour = ImageColour::resolve(&doc, &dict, Some(&resources));
+        let colour = ImageColour::resolve(DictView::new(&doc, &dict), Some(&resources));
         assert!(!colour.identity());
         assert!(matches!(colour.space(), Some(ColorSpace::Cal(_))));
         // Without the resources the device space stays.
-        assert!(ImageColour::resolve(&doc, &dict, None).identity());
+        assert!(ImageColour::resolve(DictView::new(&doc, &dict), None).identity());
     }
 
     #[test]
@@ -660,7 +655,7 @@ mod tests {
             let mut dict = Dictionary::new();
             dict.set("ColorSpace", cs);
             assert!(
-                ImageColour::resolve(&doc, &dict, None).paints_nothing(),
+                ImageColour::resolve(DictView::new(&doc, &dict), None).paints_nothing(),
                 "{src}"
             );
         }
@@ -671,7 +666,7 @@ mod tests {
         .unwrap();
         let mut dict = Dictionary::new();
         dict.set("ColorSpace", cs);
-        assert!(!ImageColour::resolve(&doc, &dict, None).paints_nothing());
+        assert!(!ImageColour::resolve(DictView::new(&doc, &dict), None).paints_nothing());
     }
 
     #[test]

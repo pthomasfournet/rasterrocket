@@ -1,11 +1,9 @@
 //! Gouraud-shaded triangle meshes: free-form (Type 4, PDF §8.7.4.5.5) and
 //! lattice-form (Type 5, §8.7.4.5.6).
 
-use pdf::Dictionary;
-
 use super::mesh::{CornerSource, MeshVertex, TriangleSink, emit_triangle};
 use super::stream::{BitReader, VertexFormat, parse_bits_per_flag};
-use crate::resources::dict_ext::DictExt;
+use crate::resources::DictView;
 
 /// Decode a Type 4 (free-form Gouraud triangle mesh) stream into `out`.
 ///
@@ -17,7 +15,7 @@ use crate::resources::dict_ext::DictExt;
 /// - 1 → it extends edge (B, C) of the previous triangle: triangle (B, C, D);
 /// - 2 → it extends edge (C, A) of the previous triangle: triangle (C, A, D).
 pub(super) fn decode_free_form<const N: usize, S: CornerSource<N>>(
-    sh: &Dictionary,
+    sh: DictView<'_>,
     data: &[u8],
     source: &S,
     format: &VertexFormat<'_>,
@@ -76,13 +74,13 @@ pub(super) fn decode_free_form<const N: usize, S: CornerSource<N>>(
 /// (top-left, top-right, bottom-left) and (top-right, bottom-right,
 /// bottom-left).
 pub(super) fn decode_lattice<const N: usize, S: CornerSource<N>>(
-    sh: &Dictionary,
+    sh: DictView<'_>,
     data: &[u8],
     source: &S,
     format: &VertexFormat<'_>,
     out: &mut TriangleSink<N, S::Sample>,
 ) {
-    let Some(verts_per_row) = sh.get_i64(b"VerticesPerRow") else {
+    let Some(verts_per_row) = sh.i64(b"VerticesPerRow") else {
         log::warn!("shading/type5: VerticesPerRow is missing — skipping the shading");
         return;
     };
@@ -123,7 +121,7 @@ mod tests {
     use super::super::{ColorSpace, ShadingCs};
     use super::*;
     use crate::test_helpers::empty_doc;
-    use pdf::Object;
+    use pdf::{Dictionary, Object};
 
     const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
@@ -150,6 +148,7 @@ mod tests {
             target: crate::ColourTarget::SRGB,
         });
         let decode = default_decode(1);
+        let sh = DictView::new(&doc, sh);
         let format =
             VertexFormat::parse(sh, shading_type, &decode, &IDENTITY, 1.0).expect("format");
         let mut sink = TriangleSink::new();

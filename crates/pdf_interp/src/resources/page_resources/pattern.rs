@@ -2,9 +2,8 @@
 //! dictionaries in effect.
 
 use super::{Category, PageResources};
-use crate::resources::dict_ext::DictExt;
 use crate::resources::shading::Unresolved;
-use crate::resources::{ExtGStateParams, read_matrix, resolve_stream_dict, shading, tiling};
+use crate::resources::{DictView, ExtGStateParams, resolve_stream_dict, shading, tiling};
 
 /// A shading pattern (`PatternType` 2, PDF §8.7.3.3) resolved for painting.
 #[non_exhaustive]
@@ -77,10 +76,11 @@ impl PageResources<'_> {
             .ok_or(Unresolved::Skipped)?;
         let pattern_obj = patterns.get(name).ok_or(Unresolved::Skipped)?;
         let pattern = resolve_stream_dict(self.doc, pattern_obj).ok_or(Unresolved::Skipped)?;
-        if pattern.get_i64(b"PatternType") != Some(2) {
+        let view = DictView::new(self.doc, &pattern);
+        if view.i64(b"PatternType") != Some(2) {
             return Err(Unresolved::Skipped);
         }
-        let matrix = read_matrix(&pattern).map_or(*pattern_ctm, |m| {
+        let matrix = view.matrix().map_or(*pattern_ctm, |m| {
             crate::renderer::gstate::ctm_multiply(&m, pattern_ctm)
         });
         let sh_obj = pattern.get(b"Shading").ok_or(Unresolved::Skipped)?;

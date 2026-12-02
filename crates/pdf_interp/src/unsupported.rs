@@ -11,7 +11,7 @@ use std::fmt;
 use pdf::{Dictionary, Document, Object, ObjectId};
 
 use crate::form_type::{FormType, form_type};
-use crate::resources::{self, dict_ext::DictExt};
+use crate::resources::{self, DictView};
 
 /// A feature present in a document that the renderer ignores.  Rendering
 /// proceeds without it: the page shows its static content only.
@@ -333,7 +333,10 @@ fn page_features_within(
         let Some(annot) = resolved.as_deref().and_then(Object::as_dict) else {
             continue;
         };
-        if let Some(kind) = annot.get_name(b"Subtype").and_then(MediaKind::of) {
+        if let Some(kind) = DictView::new(doc, annot)
+            .name(b"Subtype")
+            .and_then(|n| MediaKind::of(&n))
+        {
             let has_appearance = annot
                 .get(b"AP")
                 .and_then(|ap| with_dict(doc, ap, |ap| ap.get(b"N").is_some()))
@@ -671,7 +674,7 @@ impl<'d> ActionScan<'d> {
             let Some(action) = action.as_dict() else {
                 return Verdict::NoScript;
             };
-            match action.get_name(b"S") {
+            match DictView::new(scan.doc, action).name(b"S").as_deref() {
                 Some(b"JavaScript") => return Verdict::Script,
                 Some(b"Rendition") if action.get(b"JS").is_some() => return Verdict::Script,
                 _ => {}

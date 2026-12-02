@@ -20,7 +20,7 @@ use super::content::{
 };
 use super::line_ending::LineEnding;
 use super::{IDENTITY, Synthesized};
-use crate::resources::dict_ext::DictExt;
+use crate::resources::DictView;
 
 /// Side of the square `Text` annotation icon, in points.
 const NOTE_SIZE: f64 = 20.0;
@@ -41,7 +41,8 @@ const MAX_SQUIGGLE_STEPS: f64 = 14_400.0 / SQUIGGLE_STEP;
 /// rectangle `rect`, or `None` when its subtype has no geometric appearance
 /// or the geometry it needs is absent.
 pub(super) fn markup(doc: &Document, annot: &Dictionary, rect: [f64; 4]) -> Option<Synthesized> {
-    let subtype = annot.get_name(b"Subtype")?;
+    let subtype = DictView::new(doc, annot).name(b"Subtype")?;
+    let subtype: &[u8] = &subtype;
     let (content, bbox, blend) = match subtype {
         b"Square" | b"Circle" => (
             closed_shape(doc, annot, subtype, rect)?,
@@ -380,7 +381,7 @@ mod tests {
     fn content(annot: &str) -> Option<String> {
         let doc = make_doc_with_object(annot);
         let dict = doc.get_dictionary((2, 0)).expect("a dictionary");
-        let rect = super::super::read_rect(&dict).expect("a rect");
+        let rect = super::super::read_rect(&doc, &dict).expect("a rect");
         markup(&doc, &dict, rect).map(|s| String::from_utf8(s.content).expect("ASCII"))
     }
 

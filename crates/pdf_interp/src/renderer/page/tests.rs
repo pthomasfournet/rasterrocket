@@ -2579,6 +2579,7 @@ mod clip;
 mod cmyk;
 mod group_overprint;
 mod group_space;
+mod indirect;
 mod intent;
 mod overprint;
 mod trace;

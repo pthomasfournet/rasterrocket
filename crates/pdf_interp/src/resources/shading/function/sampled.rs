@@ -7,9 +7,8 @@
 //! the sample stream.  `Order 3` (cubic) is evaluated as `Order 1`, which
 //! the specification permits when cubic interpolation is unavailable.
 
-use pdf::{Dictionary, Object};
-
-use super::{domain_pairs, numbers};
+use super::domain_pairs;
+use crate::resources::DictView;
 use crate::resources::lattice::{Axis, for_each_corner};
 
 /// Upper bound on the input dimension.  The interpolation visits `2^m`
@@ -38,17 +37,18 @@ pub(super) struct Sampled {
 
 impl Sampled {
     /// Read the entries of `dict`; `samples` is its decoded stream.
-    pub(super) fn compile(dict: &Dictionary, samples: Option<Vec<u8>>) -> Self {
-        let decode = pairs(&numbers(dict, b"Decode"));
-        let range = pairs(&numbers(dict, b"Range"));
+    pub(super) fn compile(dict: DictView<'_>, samples: Option<Vec<u8>>) -> Self {
+        let decode = pairs(&dict.numbers(b"Decode"));
+        let range = pairs(&dict.numbers(b"Range"));
         Self {
-            size: dict
-                .get(b"Size")
-                .and_then(Object::as_array)
-                .and_then(|a| a.iter().map(|o| o.as_u32().map(|v| v as usize)).collect()),
-            bits_per_sample: dict.get(b"BitsPerSample").and_then(Object::as_u32),
-            domain: numbers(dict, b"Domain"),
-            encode: pairs(&numbers(dict, b"Encode")),
+            size: dict.array(b"Size").and_then(|a| {
+                (0..a.len())
+                    .map(|i| a.get(i)?.as_u32().map(|v| v as usize))
+                    .collect()
+            }),
+            bits_per_sample: dict.u32(b"BitsPerSample"),
+            domain: dict.numbers(b"Domain"),
+            encode: pairs(&dict.numbers(b"Encode")),
             decode: (0..decode.len().max(range.len()))
                 .filter_map(|ch| decode.get(ch).or_else(|| range.get(ch)).copied())
                 .collect(),
@@ -174,6 +174,7 @@ fn read_sample(samples: &[u8], bit_off: usize, bps: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pdf::{Dictionary, Object};
 
     /// `[0 1 0 1 …]` with `pairs` unit intervals.
     fn unit_intervals(pairs: usize) -> Object {
@@ -185,7 +186,8 @@ mod tests {
     }
 
     fn eval(d: &Dictionary, samples: &[u8], inputs: &[f64], n_out: usize) -> Option<Vec<f64>> {
-        Sampled::compile(d, Some(samples.to_vec())).eval_nd(inputs, n_out)
+        let doc = crate::test_helpers::empty_doc();
+        Sampled::compile(DictView::new(&doc, d), Some(samples.to_vec())).eval_nd(inputs, n_out)
     }
 
     fn dict(size: &[i64], bps: i64, range_len: usize) -> Dictionary {
@@ -248,7 +250,8 @@ mod tests {
     /// Each evaluation reads every output's bits at every corner.
     #[test]
     fn cost_counts_the_bits_read() {
-        let s = Sampled::compile(&dict(&[2, 2, 2], 16, 4), None);
+        let doc = crate::test_helpers::empty_doc();
+        let s = Sampled::compile(DictView::new(&doc, &dict(&[2, 2, 2], 16, 4)), None);
         assert_eq!(s.cost(), 8 * 4 * 16);
     }
 

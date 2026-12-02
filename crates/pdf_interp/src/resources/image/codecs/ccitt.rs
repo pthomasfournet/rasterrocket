@@ -2,7 +2,6 @@
 
 use pdf::Object;
 
-use crate::resources::dict_ext::DictExt;
 use crate::resources::image::Bilevel;
 use crate::resources::image::colorspace::{Layout, Samples};
 
@@ -38,16 +37,16 @@ pub(in crate::resources::image) fn decode_ccitt(
     use hayro_ccitt::{DecodeSettings, DecoderContext, EncodingMode};
 
     let parms_dict = parms.and_then(|o| o.as_dict());
-    let flag =
-        |key: &[u8], default: bool| parms_dict.and_then(|d| d.get_bool(key)).unwrap_or(default);
+    let value = |key: &[u8]| parms_dict.and_then(|d| d.get(key));
+    let flag = |key: &[u8], default: bool| value(key).and_then(Object::as_bool).unwrap_or(default);
     let positive = |key: &[u8]| {
-        parms_dict
-            .and_then(|d| d.get_i64(key))
+        value(key)
+            .and_then(Object::as_i64)
             .and_then(|v| u32::try_from(v).ok())
             .filter(|&v| v > 0)
     };
 
-    let k = parms_dict.and_then(|d| d.get_i64(b"K")).unwrap_or(0);
+    let k = value(b"K").and_then(Object::as_i64).unwrap_or(0);
     let encoding = match k.cmp(&0) {
         std::cmp::Ordering::Less => EncodingMode::Group4,
         std::cmp::Ordering::Equal => EncodingMode::Group3_1D,

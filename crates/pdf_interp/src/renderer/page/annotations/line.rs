@@ -33,7 +33,7 @@ use super::content::{Border, colour, n, number, numbers, opacity};
 use super::line_ending::LineEnding;
 use super::text::{DefaultAppearance, markup_text};
 use super::typeset::{LEADING, Typesetter, lines, show_line};
-use crate::resources::dict_ext::DictExt;
+use crate::resources::DictView;
 
 /// The resource name of the caption font, standard Helvetica unless the
 /// form's default resources define the name.
@@ -113,14 +113,14 @@ impl Line {
         let border = Border::of(doc, annot);
         let stroke = (border.width > 0.0)
             .then(|| colour(doc, annot.get(b"C"), true).unwrap_or_else(|| "0 G".to_owned()));
-        let caption = (annot.get_bool(b"Cap") == Some(true))
+        let caption = (DictView::new(doc, annot).bool(b"Cap") == Some(true))
             .then(|| markup_text(doc, annot))
             .filter(|text| !text.trim().is_empty())
             .map(|text| {
                 let shift = numbers(doc, annot.get(b"CO"));
                 Caption {
                     text,
-                    top: annot.get_name(b"CP") == Some(b"Top"),
+                    top: DictView::new(doc, annot).name(b"CP").as_deref() == Some(b"Top"),
                     shift: (
                         shift.first().copied().unwrap_or(0.0),
                         shift.get(1).copied().unwrap_or(0.0),

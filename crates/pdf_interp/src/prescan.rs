@@ -43,6 +43,7 @@ use std::collections::HashSet;
 
 use pdf::{Dictionary, Document, Object, ObjectId};
 
+use crate::resources::DictView;
 use crate::{
     InterpError, PageBox,
     content::Operator,
@@ -175,7 +176,10 @@ impl<'a> ImageScan<'a> {
             let Object::Stream(stream) = xobj.as_ref() else {
                 continue;
             };
-            match stream.dict.get(b"Subtype").and_then(Object::as_name) {
+            match DictView::new(self.doc, &stream.dict)
+                .name(b"Subtype")
+                .as_deref()
+            {
                 Some(b"Image") => self.image(&stream.dict),
                 Some(b"Form") if depth < MAX_PRESCAN_DEPTH && self.forms_seen.insert(xobj_id) => {
                     self.xobjects(xobj_id, depth + 1);

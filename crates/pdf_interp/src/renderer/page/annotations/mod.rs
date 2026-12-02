@@ -23,7 +23,7 @@ use pdf::{Dictionary, Document, Object, ObjectId};
 use super::super::gstate::{Ctm, ctm_multiply};
 use super::PageRenderer;
 use crate::RenderPurpose;
-use crate::resources::dict_ext::DictExt;
+use crate::resources::DictView;
 use raster::types::BlendMode;
 use typeset::Typesetter;
 
@@ -143,7 +143,7 @@ fn render_one_annotation(
     form: Option<&widget::AcroForm>,
 ) {
     let doc = renderer.resources.doc();
-    let flags = annot.get_i64(b"F").unwrap_or(0);
+    let flags = DictView::new(doc, annot).i64(b"F").unwrap_or(0);
     if !shown_for(flags, renderer.optional_content().purpose()) {
         return;
     }
@@ -157,20 +157,20 @@ fn render_one_annotation(
         .get(b"AP")
         .and_then(|o| crate::resources::resolve_dict(doc, o))
         .is_some_and(|ap| ap.get(b"N").is_some());
-    if annot.get_name(b"Subtype") == Some(b"Popup") {
-        if !popup::is_open(annot) {
+    if DictView::new(doc, annot).name(b"Subtype").as_deref() == Some(b"Popup") {
+        if !popup::is_open(doc, annot) {
             return;
         }
         let parent = popup::parent(doc, annot);
         let purpose = renderer.optional_content().purpose();
         if parent
             .as_ref()
-            .is_some_and(|p| !shown_for(p.get_i64(b"F").unwrap_or(0), purpose))
+            .is_some_and(|p| !shown_for(DictView::new(doc, p).i64(b"F").unwrap_or(0), purpose))
         {
             return;
         }
         if !has_normal_appearance {
-            if let Some(rect) = read_rect(annot) {
+            if let Some(rect) = read_rect(doc, annot) {
                 let dr = form.and_then(widget::AcroForm::default_resources);
                 let resources = text::resources(doc, dr, &[popup::FONT]);
                 let no_rotate_rect = (flags & NO_ROTATE != 0).then_some(rect);
@@ -181,21 +181,21 @@ fn render_one_annotation(
             return;
         }
     }
-    if annot.get_name(b"Subtype") == Some(b"Widget")
+    if DictView::new(doc, annot).name(b"Subtype").as_deref() == Some(b"Widget")
         && let Some(form) = form
         && let Some(field) = widget::Field::to_synthesise(doc, annot, form, has_normal_appearance)
     {
-        if let Some(rect) = read_rect(annot) {
+        if let Some(rect) = read_rect(doc, annot) {
             draw_widget(renderer, form, &field, rect, id);
         }
         return;
     }
     if !has_normal_appearance {
-        let Some(rect) = read_rect(annot) else {
+        let Some(rect) = read_rect(doc, annot) else {
             return;
         };
         let no_rotate_rect = (flags & NO_ROTATE != 0).then_some(rect);
-        match annot.get_name(b"Subtype") {
+        match DictView::new(doc, annot).name(b"Subtype").as_deref() {
             Some(b"FreeText") => draw_free_text(renderer, annot, rect, form, id, no_rotate_rect),
             Some(b"Line") => draw_line(renderer, annot, form, id, no_rotate_rect),
             _ => {
@@ -213,7 +213,7 @@ fn render_one_annotation(
 
     // Annotation rect in page user space: [llx, lly, urx, ury].
     // Warn when AP exists but Rect is absent/malformed — visible annotation dropped.
-    let Some(rect) = read_rect(annot) else {
+    let Some(rect) = read_rect(doc, annot) else {
         log::warn!(
             "rasterrocket-interp: annotation {} has AP/N stream but missing or malformed Rect — skipping",
             id.map_or_else(
@@ -464,13 +464,13 @@ fn normal_appearance(doc: &Document, annot: &Dictionary) -> Option<ObjectId> {
         widget::inherited(doc, &widget::field_chain(doc, annot), b"V")
             .and_then(|v| v.as_name().map(<[u8]>::to_vec))
     };
-    let state: Vec<u8> = annot.get_name(b"AS").map_or_else(
+    let state: Vec<u8> = DictView::new(doc, annot).name(b"AS").map_or_else(
         || {
             value()
                 .filter(|v| states.contains_key(v))
                 .unwrap_or_else(|| b"Off".to_vec())
         },
-        <[u8]>::to_vec,
+        |n| n.to_vec(),
     );
     match states.get(&state)? {
         Object::Reference(id) => Some(*id),
@@ -537,8 +537,9 @@ fn upright_about(rect: [f64; 4], rotate_cw: u16) -> Ctm {
 ///
 /// Returns `None` if the `Rect` key is absent or has fewer than 4 finite
 /// numeric entries.
-fn read_rect(dict: &pdf::Dictionary) -> Option<[f64; 4]> {
-    let mut r = crate::resources::read_f64_n::<4>(dict, b"Rect")
+fn read_rect(doc: &Document, dict: &pdf::Dictionary) -> Option<[f64; 4]> {
+    let mut r = DictView::new(doc, dict)
+        .f64_n::<4>(b"Rect")
         .filter(|r| r.iter().all(|v| v.is_finite()))?;
     // Normalise so llx ≤ urx and lly ≤ ury.
     if r[0] > r[2] {

@@ -1,9 +1,9 @@
 //! Transparency group dictionaries (ISO 32000-1 §11.6.6) of form
 //! `XObject`s and pages.
 
-use pdf::{Dictionary, Document, Object};
+use pdf::{Dictionary, Document};
 
-use super::{GroupSpace, resolve_dict};
+use super::{DictView, GroupSpace, resolve_dict};
 
 /// The attributes of a transparency group dictionary (PDF §11.6.6), of a
 /// form `XObject` or of a page.
@@ -33,10 +33,11 @@ pub fn read_transparency_group(
 ) -> Option<TransparencyGroupParams> {
     let grp_obj = dict.get(b"Group")?;
     let grp = resolve_dict(doc, grp_obj)?;
-    if grp.get(b"S")?.as_name()? != b"Transparency" {
+    let view = DictView::new(doc, &grp);
+    if !view.name_is(b"S", b"Transparency") {
         return None;
     }
-    let bool_flag = |key: &[u8]| grp.get(key).and_then(Object::as_bool).unwrap_or(false);
+    let bool_flag = |key: &[u8]| view.bool(key).unwrap_or(false);
     Some(TransparencyGroupParams {
         isolated: bool_flag(b"I"),
         knockout: bool_flag(b"K"),

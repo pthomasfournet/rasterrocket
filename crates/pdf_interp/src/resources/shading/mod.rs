@@ -65,11 +65,10 @@ use raster::shading::gouraud::GouraudVertex;
 use raster::shading::radial::RadialPattern;
 
 use super::colorspace::{self, ColorSpace, EXACT_WORK_BUDGET};
-use super::dict_ext::DictExt;
-use super::{PageResources, resolve_dict};
+use super::{DictView, PageResources, resolve_dict};
 use crate::renderer::color::{ColorantPlan, Inks, PROCESS_CHANNELS, Srgb};
 use crate::renderer::gstate::invert_affine;
-use function::{Function, read_f64_array, read_fn_domain};
+use function::{Function, read_fn_domain};
 use mesh::{CornerSource, DirectColors, ParamColors, TriangleSink};
 use patch::PatchKind;
 use stream::{VertexFormat, read_decode_array};
@@ -277,7 +276,8 @@ pub(crate) fn resolve_shading_object(
         obj => (resolve_dict(doc, obj).ok_or(Unresolved::Skipped)?, None),
     };
 
-    let shading_type = sh_dict.get_i64(b"ShadingType").ok_or(Unresolved::Skipped)?;
+    let sh = DictView::new(doc, &sh_dict);
+    let shading_type = sh.i64(b"ShadingType").ok_or(Unresolved::Skipped)?;
 
     let cs_obj = sh_dict.get(b"ColorSpace").ok_or(Unresolved::Skipped)?;
     let cs_space = resources.device_space(colorspace::resolve(doc, cs_obj));
@@ -309,17 +309,17 @@ pub(crate) fn resolve_shading_object(
         space: &cs_space,
         target: canvas.target,
     };
-    let bbox = read_bbox(&sh_dict, ctm, page_h);
+    let bbox = read_bbox(sh, ctm, page_h);
     let source = Source {
         doc,
-        sh: &sh_dict,
+        sh,
         data: stream_data,
         shading_type,
         ctm,
         canvas,
         bbox: bbox.as_ref(),
     };
-    let background = read_background(&sh_dict, cs.channels());
+    let background = read_background(sh, cs.channels());
     let (result, held_bytes, background_ink) =
         shading_colours(&source, cs, plan.as_ref(), background.as_deref())?;
     Ok(ResolvedShading {
@@ -399,7 +399,7 @@ fn shading_colours(
 /// resolved for.
 struct Source<'a> {
     doc: &'a Document,
-    sh: &'a Dictionary,
+    sh: DictView<'a>,
     /// The decompressed stream of a mesh shading.
     data: Option<Vec<u8>>,
     shading_type: i64,
@@ -419,12 +419,10 @@ impl Source<'_> {
         let page_h = self.canvas.height;
         let n_channels = cs.channels();
         match self.shading_type {
-            1 => resolve_function_based(doc, sh, cs, n_channels, ctm, self.canvas, self.bbox)
+            1 => resolve_function_based(sh, cs, n_channels, ctm, self.canvas, self.bbox)
                 .map(|(pattern, bytes)| (Colours::Pattern(pattern), bytes)),
-            2 => resolve_axial(doc, sh, cs, n_channels, ctm, page_h)
-                .map(|p| (Colours::Pattern(p), 0)),
-            3 => resolve_radial(doc, sh, cs, n_channels, ctm, page_h)
-                .map(|p| (Colours::Pattern(p), 0)),
+            2 => resolve_axial(sh, cs, n_channels, ctm, page_h).map(|p| (Colours::Pattern(p), 0)),
+            3 => resolve_radial(sh, cs, n_channels, ctm, page_h).map(|p| (Colours::Pattern(p), 0)),
             shading_type @ 4..=7 => {
                 let Some(data) = &self.data else {
                     log::warn!("shading: ShadingType {shading_type} must be a stream — skipping");
@@ -434,7 +432,7 @@ impl Source<'_> {
                 // PDF §8.7.4.5.5: with a Function, each vertex carries one
                 // parametric value t, mapped through the function; its Decode
                 // range is the interval the function is evaluated over.
-                let mesh = if let Some(fn_obj) = sh.get(b"Function") {
+                let mesh = if let Some(fn_obj) = sh.dict().get(b"Function") {
                     let decode = read_decode_array(sh, 1);
                     let ramp = sample_ramp(doc, fn_obj, cs, n_channels, decode[4], decode[5])?;
                     decode_mesh(
@@ -473,8 +471,8 @@ impl Source<'_> {
 /// Read `BBox` as the device-space corners of its rectangle, whose
 /// coordinates lie in the space `ctm` maps to the device.  A malformed
 /// `BBox` is ignored.
-fn read_bbox(sh: &Dictionary, ctm: &[f64; 6], page_h: f64) -> Option<[(f64, f64); 4]> {
-    let bb = read_f64_array(sh, b"BBox", 4)?;
+fn read_bbox(sh: DictView<'_>, ctm: &[f64; 6], page_h: f64) -> Option<[(f64, f64); 4]> {
+    let bb = sh.f64_n::<4>(b"BBox")?;
     let corners = [
         (bb[0], bb[1]),
         (bb[2], bb[1]),
@@ -492,8 +490,8 @@ fn read_bbox(sh: &Dictionary, ctm: &[f64; 6], page_h: f64) -> Option<[(f64, f64)
 
 /// Read `Background`, one colour of `n` components in the shading's colour
 /// space.  A `Background` of the wrong length is ignored.
-fn read_background(sh: &Dictionary, n: usize) -> Option<Vec<f64>> {
-    let arr = sh.get(b"Background")?.as_array()?;
+fn read_background(sh: DictView<'_>, n: usize) -> Option<Vec<f64>> {
+    let arr = sh.array(b"Background")?;
     if arr.len() != n {
         log::warn!(
             "shading: Background has {} components, the colour space {n} — ignoring Background",
@@ -501,14 +499,14 @@ fn read_background(sh: &Dictionary, n: usize) -> Option<Vec<f64>> {
         );
         return None;
     }
-    read_f64_array(sh, b"Background", n)
+    sh.f64_vec(b"Background", n)
 }
 
 /// Decode the stream of mesh shading `shading_type` (4–7) with vertex
 /// colours from `source` and the shading's `Decode` array `decode`.
 fn decode_mesh<const N: usize, S: CornerSource<N>>(
     shading_type: u8,
-    sh: &Dictionary,
+    sh: DictView<'_>,
     data: &[u8],
     source: &S,
     decode: &[f64],
@@ -542,15 +540,14 @@ fn stream_content(s: &Stream) -> Option<Vec<u8>> {
 // ── Axial (Type 2) ────────────────────────────────────────────────────────────
 
 fn resolve_axial<const N: usize, S: Sample, C: ShadingColour<N, S>>(
-    doc: &Document,
-    sh: &Dictionary,
+    sh: DictView<'_>,
     cs: C,
     n: usize,
     ctm: &[f64; 6],
     page_h: f64,
 ) -> Result<Box<dyn Pattern<S> + Send + Sync>, Unresolved> {
     // Coords: [x0, y0, x1, y1] in user space.
-    let coords = read_f64_array(sh, b"Coords", 4).ok_or(Unresolved::Skipped)?;
+    let coords = sh.f64_n::<4>(b"Coords").ok_or(Unresolved::Skipped)?;
 
     // Domain: [t0, t1] — defaults to [0, 1].
     let (t0, t1) = read_fn_domain(sh);
@@ -559,8 +556,8 @@ fn resolve_axial<const N: usize, S: Sample, C: ShadingColour<N, S>>(
     let (ext_s, ext_e) = read_extend(sh);
 
     let ramp = sample_ramp(
-        doc,
-        sh.get(b"Function").ok_or(Unresolved::Skipped)?,
+        sh.doc(),
+        sh.dict().get(b"Function").ok_or(Unresolved::Skipped)?,
         cs,
         n,
         t0,
@@ -630,22 +627,21 @@ fn sample_ramp<const N: usize, S: Sample, C: ShadingColour<N, S>>(
 // ── Radial (Type 3) ───────────────────────────────────────────────────────────
 
 fn resolve_radial<const N: usize, S: Sample, C: ShadingColour<N, S>>(
-    doc: &Document,
-    sh: &Dictionary,
+    sh: DictView<'_>,
     cs: C,
     n: usize,
     ctm: &[f64; 6],
     page_h: f64,
 ) -> Result<Box<dyn Pattern<S> + Send + Sync>, Unresolved> {
     // Coords: [x0, y0, r0, x1, y1, r1] in user space.
-    let coords = read_f64_array(sh, b"Coords", 6).ok_or(Unresolved::Skipped)?;
+    let coords = sh.f64_n::<6>(b"Coords").ok_or(Unresolved::Skipped)?;
 
     let (t0, t1) = read_fn_domain(sh);
     let (ext_s, ext_e) = read_extend(sh);
 
     let ramp = sample_ramp(
-        doc,
-        sh.get(b"Function").ok_or(Unresolved::Skipped)?,
+        sh.doc(),
+        sh.dict().get(b"Function").ok_or(Unresolved::Skipped)?,
         cs,
         n,
         t0,
@@ -811,12 +807,11 @@ pub(super) fn device_to_space(ctm: &[f64; 6], page_h: f64) -> Option<[f64; 6]> {
 }
 
 /// Read the `Extend` array `[extend_start, extend_end]`; both default to `false`.
-fn read_extend(sh: &Dictionary) -> (bool, bool) {
-    let arr = sh.get(b"Extend").and_then(|o| o.as_array());
-    let Some(a) = arr.filter(|a| a.len() >= 2) else {
+fn read_extend(sh: DictView<'_>) -> (bool, bool) {
+    let Some(a) = sh.array(b"Extend").filter(|a| a.len() >= 2) else {
         return (false, false);
     };
-    let b = |i: usize| a.get(i).and_then(pdf::Object::as_bool).unwrap_or(false);
+    let b = |i: usize| a.get(i).and_then(|o| o.as_bool()).unwrap_or(false);
     (b(0), b(1))
 }
 

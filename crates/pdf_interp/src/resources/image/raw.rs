@@ -7,14 +7,14 @@
 
 use std::borrow::Cow;
 
-use pdf::{Dictionary, Object};
+use pdf::Object;
 
 use super::bitpack::{
     downsample_16bpp, expand_16bpp, expand_nbpp, expand_nbpp_indexed, unpack_packed_bits,
 };
 use super::colorspace::{ImageColour, Layout, Samples};
 use super::smask::{SoftMask, colour_key_mask_with};
-use crate::resources::dict_ext::DictExt as _;
+use crate::resources::DictView;
 
 // ── Public entry point ────────────────────────────────────────────────────────
 
@@ -41,14 +41,14 @@ pub(super) fn decode_raw(
     width: u32,
     height: u32,
     is_mask: bool,
-    dict: &Dictionary,
+    dict: DictView<'_>,
     colour: &ImageColour,
     wide: bool,
 ) -> Option<Samples> {
     // `BitsPerComponent` is optional for an image mask, which is 1 bit per
     // sample (§8.9.6.2); other images default to 8.
     let bpc = dict
-        .get_i64(b"BitsPerComponent")
+        .i64(b"BitsPerComponent")
         .unwrap_or(if is_mask { 1 } else { 8 });
 
     if is_mask {
@@ -99,12 +99,10 @@ fn colour_key(
     height: u32,
     bpc: i64,
     components: usize,
-    dict: &Dictionary,
+    dict: DictView<'_>,
 ) -> Option<SoftMask> {
-    let Some(Object::Array(ranges)) = dict.get(b"Mask") else {
-        return None;
-    };
-    let mask = raw_colour_key_mask(data, width, height, bpc, components, ranges);
+    let ranges = dict.array(b"Mask")?.resolved();
+    let mask = raw_colour_key_mask(data, width, height, bpc, components, &ranges);
     if mask.is_none() {
         log::warn!("image: colour-key /Mask malformed or mismatched — blitting image without mask");
     }
@@ -269,7 +267,7 @@ fn expand_indices(data: &[u8], width: u32, height: u32, bpc: i64) -> Option<Vec<
 /// samples unmapped: a stencil ([`Layout::Mask`]) flips polarity under
 /// `[1 0]`, as a raw stencil does (see [`is_mask_inverted`]).  Gray
 /// samples are left for the colour conversion, which folds `/Decode` in.
-pub(super) fn apply_stencil_decode(samples: &mut Samples, dict: &Dictionary) {
+pub(super) fn apply_stencil_decode(samples: &mut Samples, dict: DictView<'_>) {
     if samples.layout != Layout::Mask || !is_mask_inverted(dict) {
         return;
     }
@@ -296,11 +294,11 @@ pub(super) fn apply_stencil_decode(samples: &mut Samples, dict: &Dictionary) {
 /// aren't a clean `[0 1]`/`[1 0]`) is treated as the non-inverted default but
 /// logged: silently guessing polarity on a garbled stencil array is precisely
 /// the inverted-output class this codebase guards against.
-fn is_mask_inverted(dict: &Dictionary) -> bool {
-    let Some(Object::Array(arr)) = dict.get(b"Decode") else {
+fn is_mask_inverted(dict: DictView<'_>) -> bool {
+    let Some(arr) = dict.array(b"Decode") else {
         return false;
     };
-    let vals: Vec<f64> = arr.iter().filter_map(pdf::Object::as_f64).collect();
+    let vals: Vec<f64> = arr.numbers().collect();
     match vals.as_slice() {
         // §8.9.6.2: only [0 1] (default) and [1 0] (inverted) are meaningful
         // for a 1-bpc stencil.  Use 0.5 thresholds so [0.0,1.0] reals as well
@@ -309,7 +307,8 @@ fn is_mask_inverted(dict: &Dictionary) -> bool {
         [v0, v1] if *v0 > 0.5 && *v1 < 0.5 => true,  // [1 0] — inverted
         _ => {
             log::debug!(
-                "image: stencil /Decode {arr:?} is not [0 1] or [1 0] — assuming default polarity"
+                "image: stencil /Decode {:?} is not [0 1] or [1 0] — assuming default polarity",
+                arr.items()
             );
             false
         }
@@ -389,6 +388,7 @@ mod tests {
     use super::*;
     use crate::resources::colorspace::ColorSpace;
     use crate::test_helpers::empty_doc;
+    use pdf::Dictionary;
 
     fn decode_dict(values: &[i64]) -> Dictionary {
         let mut dict = Dictionary::new();
@@ -408,21 +408,36 @@ mod tests {
             pdf::parse_object(cs.as_bytes(), &mut 0).unwrap(),
         );
         dict.set("BitsPerComponent", Object::Integer(bpc));
-        let colour = ImageColour::resolve(&doc, &dict, None);
-        decode_raw(data, w, h, false, &dict, &colour, false).expect("decodes")
+        let colour = ImageColour::resolve(DictView::new(&doc, &dict), None);
+        decode_raw(
+            data,
+            w,
+            h,
+            false,
+            DictView::new(&doc, &dict),
+            &colour,
+            false,
+        )
+        .expect("decodes")
     }
 
     #[test]
     fn stencil_decode_inverts_only_a_stencil() {
         let mut mask = Samples::mask(3, 1, vec![0x00, 0xFF, 0x00]);
-        apply_stencil_decode(&mut mask, &decode_dict(&[1, 0]));
+        apply_stencil_decode(
+            &mut mask,
+            DictView::new(&empty_doc(), &decode_dict(&[1, 0])),
+        );
         assert_eq!(mask.data.as_cpu(), Some(&[0xFF, 0x00, 0xFF][..]));
         let mut gray = Samples::gray(3, 1, vec![0x00, 0xFF, 0x00]);
-        apply_stencil_decode(&mut gray, &decode_dict(&[1, 0]));
+        apply_stencil_decode(
+            &mut gray,
+            DictView::new(&empty_doc(), &decode_dict(&[1, 0])),
+        );
         assert_eq!(gray.data.as_cpu(), Some(&[0x00, 0xFF, 0x00][..]));
         for dict in [Dictionary::new(), decode_dict(&[0, 1])] {
             let mut mask = Samples::mask(2, 1, vec![0x00, 0xFF]);
-            apply_stencil_decode(&mut mask, &dict);
+            apply_stencil_decode(&mut mask, DictView::new(&empty_doc(), &dict));
             assert_eq!(mask.data.as_cpu(), Some(&[0x00, 0xFF][..]));
         }
     }
@@ -500,7 +515,7 @@ mod tests {
             "ColorSpace",
             pdf::parse_object(b"[/Indexed /DeviceRGB 1 <ff000000ff00>]", &mut 0).unwrap(),
         );
-        let colour = ImageColour::resolve(&doc, &dict, None);
+        let colour = ImageColour::resolve(DictView::new(&doc, &dict), None);
         assert!(colour.indexed());
         assert_eq!(colour.components(), 1);
         assert_eq!(colour.space().map(ColorSpace::ncomponents), Some(1));
@@ -516,8 +531,17 @@ mod tests {
             "Mask",
             Object::Array(vec![Object::Integer(15), Object::Integer(15)]),
         );
-        let colour = ImageColour::resolve(&doc, &dict, None);
-        let s = decode_raw(&[0xF0], 2, 1, false, &dict, &colour, false).unwrap();
+        let colour = ImageColour::resolve(DictView::new(&doc, &dict), None);
+        let s = decode_raw(
+            &[0xF0],
+            2,
+            1,
+            false,
+            DictView::new(&doc, &dict),
+            &colour,
+            false,
+        )
+        .unwrap();
         assert_eq!(s.data.as_cpu().unwrap(), &[0xFF, 0x00]);
         assert_eq!(s.smask.unwrap().alpha(), &[0x00, 0xFF]);
     }
@@ -539,8 +563,9 @@ mod tests {
                 "Mask",
                 Object::Array(vec![Object::Integer(0), Object::Integer(0)]),
             );
-            let colour = ImageColour::resolve(&doc, &dict, None);
-            let s = decode_raw(&[], 3, 2, false, &dict, &colour, false).expect("decodes");
+            let colour = ImageColour::resolve(DictView::new(&doc, &dict), None);
+            let s = decode_raw(&[], 3, 2, false, DictView::new(&doc, &dict), &colour, false)
+                .expect("decodes");
             assert_eq!(s.smask.expect("mask").alpha(), &[0; 6], "{bpc} bpc");
         }
     }
@@ -562,8 +587,17 @@ mod tests {
         let doc = empty_doc();
         let mut dict = decode_dict(&[1, 0]);
         dict.set("BitsPerComponent", Object::Integer(8));
-        let colour = ImageColour::resolve(&doc, &dict, None);
-        let s = decode_raw(&[0u8, 255], 2, 1, true, &dict, &colour, false).unwrap();
+        let colour = ImageColour::resolve(DictView::new(&doc, &dict), None);
+        let s = decode_raw(
+            &[0u8, 255],
+            2,
+            1,
+            true,
+            DictView::new(&doc, &dict),
+            &colour,
+            false,
+        )
+        .unwrap();
         assert_eq!(s.layout, Layout::Mask);
         assert_eq!(s.data.as_cpu().unwrap(), &[0xFF, 0x00]);
     }
@@ -580,8 +614,8 @@ mod tests {
 
     fn decode_stencil(dict: &Dictionary, data: &[u8], w: u32, h: u32) -> Vec<u8> {
         let doc = empty_doc();
-        let colour = ImageColour::resolve(&doc, dict, None);
-        decode_raw(data, w, h, true, dict, &colour, false)
+        let colour = ImageColour::resolve(DictView::new(&doc, dict), None);
+        decode_raw(data, w, h, true, DictView::new(&doc, dict), &colour, false)
             .expect("stencil decode should succeed")
             .data
             .as_cpu()

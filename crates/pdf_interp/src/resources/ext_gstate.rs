@@ -4,8 +4,7 @@
 use pdf::{Dictionary, Document, Object, ObjectId};
 use raster::types::BlendMode;
 
-use super::dict_ext::DictExt;
-use super::{black_generation, obj_to_f64, read_f64_1, resolve_dict, transfer};
+use super::{DictView, black_generation, resolve_dict, transfer};
 
 /// Selected parameters extracted from a PDF `ExtGState` resource dictionary.
 ///
@@ -95,39 +94,37 @@ impl ExtGStateParams {
     }
 
     fn from_dict(doc: &Document, d: &Dictionary) -> Self {
-        let overprint_stroke = d.get_bool(b"OP");
+        let v = DictView::new(doc, d);
+        let overprint_stroke = v.bool(b"OP");
         let (black_generation, undercolour_removal) = black_generation::ext_gstate_black(doc, d);
         Self {
-            fill_alpha: real_to_u8(d, b"ca"),
-            stroke_alpha: real_to_u8(d, b"CA"),
-            line_width: read_f64_1(d, b"LW"),
-            line_cap: int_val(d, b"LC"),
-            line_join: int_val(d, b"LJ"),
-            miter_limit: read_f64_1(d, b"ML"),
-            flatness: read_f64_1(d, b"FL"),
-            blend_mode: parse_blend_mode(d),
-            soft_mask: parse_soft_mask(doc, d),
+            fill_alpha: real_to_u8(v, b"ca"),
+            stroke_alpha: real_to_u8(v, b"CA"),
+            line_width: v.f64(b"LW"),
+            line_cap: int_val(v, b"LC"),
+            line_join: int_val(v, b"LJ"),
+            miter_limit: v.f64(b"ML"),
+            flatness: v.f64(b"FL"),
+            blend_mode: parse_blend_mode(v),
+            soft_mask: parse_soft_mask(v),
             transfer: transfer::ext_gstate_transfer(doc, d),
             black_generation,
             undercolour_removal,
             overprint_stroke,
-            overprint_fill: d.get_bool(b"op").or(overprint_stroke),
-            overprint_mode: d.get_i64(b"OPM").and_then(|m| match m {
+            overprint_fill: v.bool(b"op").or(overprint_stroke),
+            overprint_mode: v.i64(b"OPM").and_then(|m| match m {
                 0 => Some(OverprintMode::Zero),
                 1 => Some(OverprintMode::NonZero),
                 _ => None,
             }),
-            rendering_intent: d
-                .get(b"RI")
-                .and_then(Object::as_name)
-                .map(crate::RenderingIntent::from_pdf_name),
-            black_point_compensation: d.get(b"UseBlackPtComp").and_then(Object::as_name).and_then(
-                |name| match name {
-                    b"ON" | b"Default" => Some(true),
-                    b"OFF" => Some(false),
-                    _ => None,
-                },
-            ),
+            rendering_intent: v
+                .name(b"RI")
+                .map(|name| crate::RenderingIntent::from_pdf_name(&name)),
+            black_point_compensation: v.name(b"UseBlackPtComp").and_then(|name| match &*name {
+                b"ON" | b"Default" => Some(true),
+                b"OFF" => Some(false),
+                _ => None,
+            }),
         }
     }
 }
@@ -137,13 +134,14 @@ impl ExtGStateParams {
 /// A dictionary without a stream reference in `G`, or with an `S` other
 /// than `Luminosity` / `Alpha`, is malformed and leaves the soft mask
 /// unchanged.
-fn parse_soft_mask(doc: &Document, d: &Dictionary) -> Option<SoftMaskParams> {
-    let obj = d.get(b"SMask")?;
-    if obj.as_name() == Some(b"None".as_slice()) {
+fn parse_soft_mask(d: DictView<'_>) -> Option<SoftMaskParams> {
+    let doc = d.doc();
+    if d.name_is(b"SMask", b"None") {
         return Some(SoftMaskParams::None);
     }
-    let sm = resolve_dict(doc, obj)?;
-    let luminosity = match sm.get(b"S")?.as_name()? {
+    let sm = resolve_dict(doc, d.dict().get(b"SMask")?)?;
+    let sm = DictView::new(doc, &sm);
+    let luminosity = match &*sm.name(b"S")? {
         b"Luminosity" => true,
         b"Alpha" => false,
         other => {
@@ -154,16 +152,14 @@ fn parse_soft_mask(doc: &Document, d: &Dictionary) -> Option<SoftMaskParams> {
             return None;
         }
     };
-    let Object::Reference(group) = sm.get(b"G")? else {
+    let Object::Reference(group) = sm.dict().get(b"G")? else {
         return None;
     };
-    let backdrop = match sm.get(b"BC") {
-        Some(Object::Array(a)) => a.iter().filter_map(obj_to_f64).collect(),
-        _ => Vec::new(),
-    };
+    let backdrop = sm.numbers(b"BC");
     let transfer = sm
+        .dict()
         .get(b"TR")
-        .filter(|o| o.as_name() != Some(b"Identity".as_slice()))
+        .filter(|_| !sm.name_is(b"TR", b"Identity"))
         .cloned();
     Some(SoftMaskParams::Group {
         luminosity,
@@ -178,16 +174,13 @@ fn parse_soft_mask(doc: &Document, d: &Dictionary) -> Option<SoftMaskParams> {
 /// `BM` is either a single `Name` or an array of names (priority list; the
 /// viewer uses the first one it supports).  Unknown names are silently ignored
 /// and `None` is returned, leaving the current blend mode unchanged.
-pub(crate) fn parse_blend_mode(d: &Dictionary) -> Option<BlendMode> {
-    let obj = d.get(b"BM")?;
-    match obj {
-        Object::Name(n) => bm_name_to_mode(n),
-        // Array is a viewer-preference priority list; use the first recognised name.
-        Object::Array(arr) => arr
-            .iter()
-            .find_map(|o| o.as_name().and_then(bm_name_to_mode)),
-        _ => None,
+pub(crate) fn parse_blend_mode(d: DictView<'_>) -> Option<BlendMode> {
+    if let Some(name) = d.name(b"BM") {
+        return bm_name_to_mode(&name);
     }
+    // An array is a priority list; the first recognised name applies.
+    let arr = d.array(b"BM")?;
+    (0..arr.len()).find_map(|i| arr.get(i)?.as_name().and_then(bm_name_to_mode))
 }
 
 /// Map a PDF blend mode name to [`BlendMode`].
@@ -216,8 +209,8 @@ const fn bm_name_to_mode(name: &[u8]) -> Option<BlendMode> {
 }
 
 /// Read a real-valued opacity key and convert to u8 in [0, 255].
-fn real_to_u8(d: &Dictionary, key: &[u8]) -> Option<u8> {
-    let v = read_f64_1(d, key)?.clamp(0.0, 1.0);
+fn real_to_u8(d: DictView<'_>, key: &[u8]) -> Option<u8> {
+    let v = d.f64(key)?.clamp(0.0, 1.0);
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -228,8 +221,8 @@ fn real_to_u8(d: &Dictionary, key: &[u8]) -> Option<u8> {
 
 /// Read an integer key, saturated to the `i32` range so that an
 /// out-of-range value stays out of range rather than wrapping into it.
-fn int_val(d: &Dictionary, key: &[u8]) -> Option<i32> {
-    let n = d.get(key)?.as_i64()?;
+fn int_val(d: DictView<'_>, key: &[u8]) -> Option<i32> {
+    let n = d.i64(key)?;
     Some(i32::try_from(n).unwrap_or(if n < 0 { i32::MIN } else { i32::MAX }))
 }
 
@@ -330,7 +323,10 @@ mod tests {
     fn parse_blend_mode_bare_name() {
         let mut dict = Dictionary::new();
         dict.set("BM", Object::Name(b"Multiply".to_vec()));
-        assert_eq!(parse_blend_mode(&dict), Some(BlendMode::Multiply));
+        assert_eq!(
+            parse_blend_mode(DictView::new(&crate::test_helpers::empty_doc(), &dict)),
+            Some(BlendMode::Multiply)
+        );
     }
 
     #[test]
@@ -344,13 +340,18 @@ mod tests {
                 Object::Name(b"Normal".to_vec()),
             ]),
         );
-        assert_eq!(parse_blend_mode(&dict), Some(BlendMode::Screen));
+        assert_eq!(
+            parse_blend_mode(DictView::new(&crate::test_helpers::empty_doc(), &dict)),
+            Some(BlendMode::Screen)
+        );
     }
 
     #[test]
     fn parse_blend_mode_absent_returns_none() {
         let dict = Dictionary::new();
-        assert!(parse_blend_mode(&dict).is_none());
+        assert!(
+            parse_blend_mode(DictView::new(&crate::test_helpers::empty_doc(), &dict)).is_none()
+        );
     }
 
     #[test]
@@ -363,6 +364,8 @@ mod tests {
                 Object::Name(b"Bar".to_vec()),
             ]),
         );
-        assert!(parse_blend_mode(&dict).is_none());
+        assert!(
+            parse_blend_mode(DictView::new(&crate::test_helpers::empty_doc(), &dict)).is_none()
+        );
     }
 }

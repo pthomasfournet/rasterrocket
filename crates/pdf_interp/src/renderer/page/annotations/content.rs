@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use pdf::{Dictionary, Document, Object};
 
-use crate::resources::dict_ext::DictExt;
+use crate::resources::{DictView, array_of, finite_number};
 
 /// The ratio of a cubic Bézier control-point distance to the radius that
 /// approximates a quarter circle: `4 (√2 − 1) / 3`.
@@ -15,24 +15,16 @@ const KAPPA: f64 = 0.552_284_75;
 
 pub(super) use crate::resources::resolve_array;
 
-/// The numbers of the array `obj` (non-numbers skipped).
+/// The finite numbers of the array `obj`, itself possibly indirect;
+/// elements that are no finite number are skipped.
 pub(super) fn numbers(doc: &Document, obj: Option<&Object>) -> Vec<f64> {
-    resolve_array(doc, obj)
-        .iter()
-        .filter_map(|o| number(doc, Some(o)))
-        .collect()
+    obj.and_then(|o| array_of(doc, o))
+        .map_or_default(|a| a.numbers().filter(|v| v.is_finite()).collect())
 }
 
-/// `obj` as a finite number, following an indirect reference.
+/// `obj` as a finite number, following its indirect references.
 pub(super) fn number(doc: &Document, obj: Option<&Object>) -> Option<f64> {
-    match obj? {
-        Object::Reference(id) => {
-            let referent = doc.get_object(*id).ok()?;
-            crate::resources::obj_to_f64(&referent)
-        }
-        o => crate::resources::obj_to_f64(o),
-    }
-    .filter(|v| v.is_finite())
+    finite_number(doc, obj?)
 }
 
 /// `obj` as a string's bytes, following an indirect reference.
@@ -191,7 +183,7 @@ impl Border {
             .unwrap_or(1.0)
             .max(0.0);
         let dash = match &bs {
-            Some(bs) if bs.get_name(b"S") == Some(b"D") => {
+            Some(bs) if DictView::new(doc, bs).name(b"S").as_deref() == Some(b"D") => {
                 let d = numbers(doc, bs.get(b"D"));
                 if d.is_empty() { vec![3.0] } else { d }
             }
@@ -200,7 +192,7 @@ impl Border {
         };
         let underline = bs
             .as_ref()
-            .is_some_and(|bs| bs.get_name(b"S") == Some(b"U"));
+            .is_some_and(|bs| DictView::new(doc, bs).name(b"S").as_deref() == Some(b"U"));
         Self {
             width,
             dash,

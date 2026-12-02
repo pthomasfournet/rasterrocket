@@ -26,7 +26,7 @@ use super::typeset::{
     AUTO_MULTILINE_SIZE, LEADING, Style, TextBlock, Typesetter, aligned_x, hex, right_to_left,
     show_line, visual_chars, write_block, write_single_line,
 };
-use crate::resources::dict_ext::DictExt;
+use crate::resources::DictView;
 
 /// Field flags (§12.7.4, Tables 226, 227, 229, 231).
 const MULTILINE: i64 = 1 << 12;
@@ -54,9 +54,9 @@ impl AcroForm {
         let catalog = doc.catalog().ok()?;
         let form = crate::resources::resolve_dict(doc, catalog.get(b"AcroForm")?)?;
         Some(Self {
-            need_appearances: form.get_bool(b"NeedAppearances") == Some(true),
+            need_appearances: DictView::new(doc, &form).bool(b"NeedAppearances") == Some(true),
             da: string(doc, form.get(b"DA")),
-            q: form.get_i64(b"Q"),
+            q: DictView::new(doc, &form).i64(b"Q"),
             dr: form
                 .get(b"DR")
                 .and_then(|o| crate::resources::resolve_dict(doc, o)),
@@ -132,9 +132,9 @@ impl Field {
         }
         let flags = inherited(b"Ff").and_then(|o| o.as_i64()).unwrap_or(0);
         let value = inherited(b"V");
-        let state = annot
-            .get_name(b"AS")
-            .map(<[u8]>::to_vec)
+        let state = DictView::new(doc, annot)
+            .name(b"AS")
+            .map(|n| n.to_vec())
             .or_else(|| value.as_ref().and_then(Object::as_name).map(<[u8]>::to_vec));
         let da = string(doc, inherited(b"DA").as_ref())
             .or_else(|| form.da.clone())
@@ -172,8 +172,8 @@ impl Field {
                 .map(|ds| decode_text_string(&ds)),
             value,
             da,
-            quadding: annot
-                .get_i64(b"Q")
+            quadding: DictView::new(doc, annot)
+                .i64(b"Q")
                 .or_else(|| inherited(b"Q").and_then(|o| o.as_i64()))
                 .or(form.q)
                 .unwrap_or(0),
@@ -202,7 +202,7 @@ impl Field {
             border_width,
             rotation: mk
                 .as_ref()
-                .and_then(|mk| mk.get_i64(b"R"))
+                .and_then(|mk| DictView::new(doc, mk).i64(b"R"))
                 .map_or(0, super::quarter_turns),
         })
     }

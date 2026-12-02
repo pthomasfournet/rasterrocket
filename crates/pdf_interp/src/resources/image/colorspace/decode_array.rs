@@ -1,17 +1,16 @@
 //! The `/Decode` array of an image (PDF §8.9.5.2).
 
 use color::Sample;
-use pdf::{Dictionary, Object};
+
+use crate::resources::DictView;
 
 /// The `/Decode` array of `dict` as `(dmin, dmax)` pairs for `components`
 /// components.  `None` when the array is absent, holds fewer than
 /// `2 × components` numbers, or holds a non-finite value (a malformed array
 /// would otherwise map every sample to black through `NaN as u8 == 0`).
-pub(super) fn parse_decode(dict: &Dictionary, components: usize) -> Option<Vec<(f64, f64)>> {
-    let Some(Object::Array(arr)) = dict.get(b"Decode") else {
-        return None;
-    };
-    let vals: Vec<f64> = arr.iter().filter_map(pdf::Object::as_f64).collect();
+pub(super) fn parse_decode(dict: DictView<'_>, components: usize) -> Option<Vec<(f64, f64)>> {
+    let arr = dict.array(b"Decode")?;
+    let vals: Vec<f64> = arr.numbers().collect();
     if vals.len() < components * 2 {
         if !arr.is_empty() {
             log::debug!(
@@ -101,13 +100,20 @@ mod tests {
 
     #[test]
     fn parse_decode_requires_a_full_array() {
-        let mut dict = Dictionary::new();
-        assert_eq!(parse_decode(&dict, 1), None);
+        let doc = crate::test_helpers::empty_doc();
+        let mut dict = pdf::Dictionary::new();
+        assert_eq!(parse_decode(DictView::new(&doc, &dict), 1), None);
         dict.set("Decode", decode_arr(&[1]));
-        assert_eq!(parse_decode(&dict, 1), None);
+        assert_eq!(parse_decode(DictView::new(&doc, &dict), 1), None);
         dict.set("Decode", decode_arr(&[1, 0, 0, 1]));
-        assert_eq!(parse_decode(&dict, 1), Some(vec![(1.0, 0.0)]));
-        assert_eq!(parse_decode(&dict, 2), Some(vec![(1.0, 0.0), (0.0, 1.0)]));
+        assert_eq!(
+            parse_decode(DictView::new(&doc, &dict), 1),
+            Some(vec![(1.0, 0.0)])
+        );
+        assert_eq!(
+            parse_decode(DictView::new(&doc, &dict), 2),
+            Some(vec![(1.0, 0.0), (0.0, 1.0)])
+        );
     }
 
     #[test]

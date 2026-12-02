@@ -17,8 +17,7 @@ use std::sync::Arc;
 use pdf::{Document, Object, ObjectId};
 
 use crate::output_profile::{OutputProfile, OutputProfileError, OutputSpace};
-use crate::resources::dict_ext::DictExt;
-use crate::resources::{resolve_array, resolve_dict};
+use crate::resources::{DictView, resolve_array, resolve_dict};
 
 /// The output intent of a document or page, as chosen from its
 /// `/OutputIntents` array.
@@ -149,18 +148,18 @@ fn choose(
         .collect();
     let first = intents
         .iter()
-        .find(|d| d.get_name(b"S") == Some(b"GTS_PDFX"))
+        .find(|d| DictView::new(doc, d).name(b"S").as_deref() == Some(b"GTS_PDFX"))
         .or_else(|| intents.first())?;
     let embedded = |d: &&pdf::Dictionary| d.get(b"DestOutputProfile").is_some();
     let chosen = intents
         .iter()
-        .filter(|d| d.get_name(b"S") == Some(b"GTS_PDFX"))
+        .filter(|d| DictView::new(doc, d).name(b"S").as_deref() == Some(b"GTS_PDFX"))
         .find(embedded)
         .or_else(|| intents.iter().find(embedded));
     let subtype = |d: &pdf::Dictionary| {
-        d.get_name(b"S").map_or_else(
+        DictView::new(doc, d).name(b"S").map_or_else(
             || "(none)".to_owned(),
-            |s| String::from_utf8_lossy(s).into_owned(),
+            |s| String::from_utf8_lossy(&s).into_owned(),
         )
     };
     let condition = |d: &pdf::Dictionary| {

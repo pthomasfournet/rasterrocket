@@ -45,9 +45,8 @@ use crate::content::Operator;
 use crate::renderer::PageView;
 use crate::renderer::gstate::{Ctm, ctm_multiply};
 use crate::renderer::page::{MAX_FORM_DEPTH, draw_reduces, image_draw_size};
-use crate::resources::dict_ext::DictExt;
 use crate::resources::image::{ImageFilter, ImageRequest, filter_name, validated_dims};
-use crate::resources::{PageResources, resolve_image};
+use crate::resources::{DictView, PageResources, resolve_image};
 use crate::{PageBox, Rotation};
 
 /// Upper bound on prefetcher worker threads.
@@ -405,15 +404,15 @@ fn decode_one(doc: &Document, doc_id: DocId, cache: &ImageCache, job: &PrefetchJ
 /// prefetcher and the renderer agree on what "is JPEG" means.
 fn dct_image_dims(doc: &Document, stream_id: ObjectId) -> Option<(u32, u32)> {
     let obj_arc = doc.get_object(stream_id).ok()?;
-    let dict = &obj_arc.as_stream()?.dict;
-    if !matches!(dict.get(b"Subtype"), Some(Object::Name(n)) if n == b"Image") {
+    let dict = DictView::new(doc, &obj_arc.as_stream()?.dict);
+    if !dict.name_is(b"Subtype", b"Image") {
         return None;
     }
-    let filter = ImageFilter::from_filter_str(filter_name(dict.get(b"Filter")?).as_deref());
+    let filter = ImageFilter::from_filter_str(filter_name(dict.dict().get(b"Filter")?).as_deref());
     if !matches!(filter, ImageFilter::Dct) {
         return None;
     }
-    validated_dims(dict.get_i64(b"Width")?, dict.get_i64(b"Height")?)
+    validated_dims(dict.i64(b"Width")?, dict.i64(b"Height")?)
 }
 
 /// The prefetch of an image on one page.

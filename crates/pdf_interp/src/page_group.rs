@@ -24,9 +24,8 @@ use pdf::{Dictionary, Document, Object, ObjectId};
 use raster::types::BlendMode;
 
 use crate::renderer::page::MAX_FORM_DEPTH;
-use crate::resources::dict_ext::DictExt;
 use crate::resources::{
-    GroupSpace, TransparencyGroupParams, parse_blend_mode, resolve_array, resolve_dict,
+    DictView, GroupSpace, TransparencyGroupParams, parse_blend_mode, resolve_array, resolve_dict,
 };
 
 /// The page group of `page_id` when the page is to be painted as a group.
@@ -103,7 +102,7 @@ fn page_reaches(
     page_id: ObjectId,
     page: &Dictionary,
     annotations: bool,
-    pred: &dyn Fn(&Dictionary) -> bool,
+    pred: &dyn Fn(DictView<'_>) -> bool,
 ) -> bool {
     let mut scan = Scan {
         doc,
@@ -114,13 +113,13 @@ fn page_reaches(
 }
 
 /// Whether an `ExtGState` names a blend mode other than `Normal`.
-fn sets_blend_mode(gs: &Dictionary) -> bool {
+fn sets_blend_mode(gs: DictView<'_>) -> bool {
     parse_blend_mode(gs).is_some_and(|bm| bm != BlendMode::Normal)
 }
 
 /// Whether an `ExtGState` turns stroking or non-stroking overprint on.
-fn sets_overprint(gs: &Dictionary) -> bool {
-    gs.get_bool(b"OP") == Some(true) || gs.get_bool(b"op") == Some(true)
+fn sets_overprint(gs: DictView<'_>) -> bool {
+    gs.bool(b"OP") == Some(true) || gs.bool(b"op") == Some(true)
 }
 
 /// The `/Resources` of `page_id` or of its nearest ancestor that has one
@@ -151,16 +150,16 @@ impl Scan<'_> {
         &mut self,
         resources: &Dictionary,
         depth: u32,
-        pred: &dyn Fn(&Dictionary) -> bool,
+        pred: &dyn Fn(DictView<'_>) -> bool,
     ) -> bool {
         if depth > MAX_FORM_DEPTH {
             return false;
         }
         let sub = |key: &[u8]| resources.get(key).and_then(|o| resolve_dict(self.doc, o));
         if let Some(gstates) = sub(b"ExtGState")
-            && gstates
-                .iter()
-                .any(|(_, o)| resolve_dict(self.doc, o).is_some_and(|gs| pred(&gs)))
+            && gstates.iter().any(|(_, o)| {
+                resolve_dict(self.doc, o).is_some_and(|gs| pred(DictView::new(self.doc, &gs)))
+            })
         {
             return true;
         }
@@ -195,10 +194,10 @@ impl Scan<'_> {
         &mut self,
         obj: &Object,
         depth: u32,
-        pred: &dyn Fn(&Dictionary) -> bool,
+        pred: &dyn Fn(DictView<'_>) -> bool,
     ) -> bool {
         self.visit(obj, depth + 1)
-            .filter(|dict| dict.get_name(b"Subtype") != Some(b"Image"))
+            .filter(|dict| !DictView::new(self.doc, dict).name_is(b"Subtype", b"Image"))
             .and_then(|dict| dict.get(b"Resources").cloned())
             .and_then(|r| resolve_dict(self.doc, &r))
             .is_some_and(|r| self.resources_reach(&r, depth + 1, pred))
@@ -211,7 +210,7 @@ impl Scan<'_> {
         &mut self,
         obj: &Object,
         depth: u32,
-        pred: &dyn Fn(&Dictionary) -> bool,
+        pred: &dyn Fn(DictView<'_>) -> bool,
     ) -> bool {
         let Some(pattern) = self.visit(obj, depth + 1) else {
             return false;
@@ -219,7 +218,7 @@ impl Scan<'_> {
         if let Some(gs) = pattern
             .get(b"ExtGState")
             .and_then(|o| resolve_dict(self.doc, o))
-            && pred(&gs)
+            && pred(DictView::new(self.doc, &gs))
         {
             return true;
         }
@@ -231,7 +230,11 @@ impl Scan<'_> {
 
     /// Whether an appearance stream of an annotation of `page` reaches an
     /// `ExtGState` accepted by `pred`.
-    fn annotations_reach(&mut self, page: &Dictionary, pred: &dyn Fn(&Dictionary) -> bool) -> bool {
+    fn annotations_reach(
+        &mut self,
+        page: &Dictionary,
+        pred: &dyn Fn(DictView<'_>) -> bool,
+    ) -> bool {
         resolve_array(self.doc, page.get(b"Annots"))
             .iter()
             .any(|annot| {

@@ -7,7 +7,7 @@ use super::{
     DecodedImage, ImageDecodeCtx, ImageRequest, ImageResolution, SoftMask, colorspace, dispatch,
     smask, validated_dims,
 };
-use crate::resources::dict_ext::DictExt;
+use crate::resources::DictView;
 
 /// Look up a named `XObject` in `xobjects`, the `/XObject` resource
 /// sub-dictionary in effect, and, if it is an image, decode and return its
@@ -47,27 +47,28 @@ pub fn resolve_image(
         return unresolved("object is not a stream");
     };
 
-    let Some(w_raw) = stream.dict.get_i64(b"Width") else {
+    let dict = DictView::new(doc, &stream.dict);
+    let Some(w_raw) = dict.i64(b"Width") else {
         return unresolved("image has no /Width");
     };
-    let Some(h_raw) = stream.dict.get_i64(b"Height") else {
+    let Some(h_raw) = dict.i64(b"Height") else {
         return unresolved("image has no /Height");
     };
     let Some((w, h)) = validated_dims(w_raw, h_raw) else {
         return unresolved(&format!("invalid dimensions {w_raw}×{h_raw}"));
     };
 
-    let is_mask = stream.dict.get_bool(b"ImageMask").unwrap_or(false);
-    let colour = colorspace::ImageColour::resolve(doc, &stream.dict, ctx.color_spaces);
+    let is_mask = dict.bool(b"ImageMask").unwrap_or(false);
+    let colour = colorspace::ImageColour::resolve(dict, ctx.color_spaces);
     if !is_mask && colour.paints_nothing() {
         return ImageResolution::Absent;
     }
-    let src = match dispatch::ImageStream::new(stream, w, h, is_mask, colour) {
+    let src = match dispatch::ImageStream::new(doc, stream, w, h, is_mask, colour) {
         Ok(src) => src,
         Err(msg) => return unresolved(&msg),
     };
 
-    let masks = ImageMasks::of(doc, &stream.dict, is_mask);
+    let masks = ImageMasks::of(dict, is_mask);
     let draw_size = masks.reduced_draw_size(request.draw_size);
     let ImageMasks {
         smask: smask_entry,
@@ -135,7 +136,7 @@ pub fn resolve_image(
     ImageResolution::Ok(DecodedImage {
         image: img,
         source_width: w,
-        interpolate: stream.dict.get_bool(b"Interpolate").unwrap_or(false),
+        interpolate: dict.bool(b"Interpolate").unwrap_or(false),
         own_soft_mask: matches!(smask_entry, Some(Object::Reference(_))),
         partial,
         tints,
@@ -189,7 +190,7 @@ fn image_xobject(
     let Some(stream) = obj.as_ref().as_stream() else {
         return Err(unresolved("object is not a stream"));
     };
-    match stream.dict.get_name(b"Subtype") {
+    match DictView::new(doc, &stream.dict).name(b"Subtype").as_deref() {
         Some(b"Image") => Ok((stream_id, obj)),
         // A form reaches this path only when its stream could not be loaded.
         Some(b"Form") => Err(unresolved("form stream could not be loaded")),
@@ -203,8 +204,9 @@ fn image_xobject(
 struct ImageMasks<'d> {
     /// The defined `/SMask` entry.
     smask: Option<&'d Object>,
-    /// The defined `/Mask` entry.
-    mask: Option<&'d Object>,
+    /// The defined `/Mask` entry: a colour-key array, direct or indirect,
+    /// or the value as written.
+    mask: Option<Mask<'d>>,
     /// `/Mask` is a colour-key array that no `/SMask` replaces.
     colour_key: bool,
     /// The matte colour of a soft mask the image's samples are pre-blended
@@ -214,9 +216,10 @@ struct ImageMasks<'d> {
 
 impl<'d> ImageMasks<'d> {
     /// The masks of the image dictionary `dict`; none for an image mask.
-    fn of(doc: &Document, dict: &'d Dictionary, is_mask: bool) -> Self {
-        let (smask, mask) = mask_entries(doc, dict, is_mask);
-        let colour_key = smask.is_none() && matches!(mask, Some(Object::Array(_)));
+    fn of(dict: DictView<'d>, is_mask: bool) -> Self {
+        let doc = dict.doc();
+        let (smask, mask) = mask_entries(dict, is_mask);
+        let colour_key = smask.is_none() && matches!(mask, Some(Mask::ColourKey));
         let matte = match smask {
             Some(Object::Reference(id)) => smask::matte(doc, *id),
             _ => None,
@@ -248,26 +251,37 @@ pub(crate) fn reduced_draw_size(
     dict: &Dictionary,
     draw_size: Option<(u32, u32)>,
 ) -> Option<(u32, u32)> {
-    let is_mask = dict.get_bool(b"ImageMask").unwrap_or(false);
-    ImageMasks::of(doc, dict, is_mask).reduced_draw_size(draw_size)
+    let dict = DictView::new(doc, dict);
+    let is_mask = dict.bool(b"ImageMask").unwrap_or(false);
+    ImageMasks::of(dict, is_mask).reduced_draw_size(draw_size)
 }
 
 /// The `/SMask` and `/Mask` entries of an image dictionary `dict`.  A
 /// stencil (`is_mask`) has none (§8.9.6.2), and an entry that is null or
 /// refers to an object the file does not define is absent (§7.3.10).  An
 /// `/SMask` replaces a `/Mask` (§11.6.5.3).
-fn mask_entries<'d>(
-    doc: &Document,
-    dict: &'d Dictionary,
-    is_mask: bool,
-) -> (Option<&'d Object>, Option<&'d Object>) {
+fn mask_entries(dict: DictView<'_>, is_mask: bool) -> (Option<&Object>, Option<Mask<'_>>) {
     if is_mask {
         return (None, None);
     }
-    (
-        defined(doc, dict.get(b"SMask")),
-        defined(doc, dict.get(b"Mask")),
-    )
+    let doc = dict.doc();
+    let mask = defined(doc, dict.dict().get(b"Mask")).map(|entry| {
+        if dict.array(b"Mask").is_some() {
+            Mask::ColourKey
+        } else {
+            Mask::Entry(entry)
+        }
+    });
+    (defined(doc, dict.dict().get(b"SMask")), mask)
+}
+
+/// A defined `/Mask` entry of an image dictionary.
+#[derive(Clone, Copy)]
+enum Mask<'d> {
+    /// A colour-key array, direct or indirect.
+    ColourKey,
+    /// Any other value, as written.
+    Entry(&'d Object),
 }
 
 /// `entry`, unless it is the null object, written as `null` or as a
@@ -291,7 +305,7 @@ fn defined<'o>(doc: &Document, entry: Option<&'o Object>) -> Option<&'o Object> 
 fn own_mask(
     ctx: &mut ImageDecodeCtx<'_>,
     smask: Option<&Object>,
-    mask: Option<&Object>,
+    mask: Option<Mask<'_>>,
 ) -> Result<Option<SoftMask>, String> {
     let named = |kind: &'static str, id: ObjectId| {
         move |e: String| format!("{kind} (object {} {}): {e}", id.0, id.1)
@@ -300,11 +314,11 @@ fn own_mask(
         (Some(Object::Reference(id)), _) => smask::decode_smask(ctx, *id)
             .map(Some)
             .map_err(named("/SMask", *id)),
-        (_, Some(Object::Reference(id))) => smask::decode_explicit_mask(ctx, *id)
+        (_, Some(Mask::Entry(Object::Reference(id)))) => smask::decode_explicit_mask(ctx, *id)
             .map(Some)
             .map_err(named("/Mask", *id)),
-        (_, Some(Object::Array(_)) | None) => Ok(None),
-        (_, Some(_)) => {
+        (_, Some(Mask::ColourKey) | None) => Ok(None),
+        (_, Some(Mask::Entry(_))) => {
             log::warn!("image: /Mask is neither a reference nor an array; ignored");
             Ok(None)
         }

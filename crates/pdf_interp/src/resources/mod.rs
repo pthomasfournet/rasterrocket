@@ -9,7 +9,7 @@ pub(crate) mod black_generation;
 pub(crate) mod cmap;
 pub(crate) mod cmap_predefined;
 pub(crate) mod colorspace;
-pub(crate) mod dict_ext;
+pub(crate) mod dict_view;
 mod ext_gstate;
 pub(crate) mod font;
 pub(crate) mod font_substitute;
@@ -23,6 +23,8 @@ pub(crate) mod transfer;
 mod transparency_group;
 
 use pdf::{Dictionary, Document, Object};
+
+pub(crate) use dict_view::{DictView, array_of, finite_number, number};
 
 pub use colorspace::{ColorSpace, GroupSpace, RgbGroupSpace};
 pub(crate) use ext_gstate::parse_blend_mode;
@@ -55,51 +57,6 @@ pub(crate) fn obj_to_f64(obj: &Object) -> Option<f64> {
         Object::Integer(n) => Some(*n as f64),
         _ => None,
     }
-}
-
-/// Read a single numeric value from a dictionary key.
-///
-/// Returns `None` if the key is absent or the value is not a Real or Integer.
-pub(crate) fn read_f64_1(dict: &Dictionary, key: &[u8]) -> Option<f64> {
-    obj_to_f64(dict.get(key)?)
-}
-
-/// Parse a fixed-length array of `f64` values from a PDF dictionary.
-///
-/// Returns `None` if the key is absent, the value is not an array, the array
-/// has fewer than `N` elements, or any of the first `N` elements is not numeric.
-pub(crate) fn read_f64_n<const N: usize>(dict: &Dictionary, key: &[u8]) -> Option<[f64; N]> {
-    let arr = dict.get(key)?.as_array()?;
-    if arr.len() < N {
-        return None;
-    }
-    let mut out = [0.0f64; N];
-    for (i, obj) in arr.iter().take(N).enumerate() {
-        out[i] = obj_to_f64(obj)?;
-    }
-    Some(out)
-}
-
-/// Read the `BBox` array `[llx, lly, urx, ury]` from a dictionary.
-///
-/// Returns `None` if absent or fewer than 4 numeric entries.
-/// Normalises the result so that `llx ≤ urx` and `lly ≤ ury` — PDF allows
-/// inverted `BBox` values.
-pub(crate) fn read_bbox(dict: &Dictionary) -> Option<[f64; 4]> {
-    let mut r = read_f64_n::<4>(dict, b"BBox")?;
-    if r[0] > r[2] {
-        r.swap(0, 2);
-    }
-    if r[1] > r[3] {
-        r.swap(1, 3);
-    }
-    Some(r)
-}
-
-/// Read a 6-element `Matrix` array from a dictionary, returning `None` if the
-/// key is absent or has fewer than 6 numeric entries.
-pub(crate) fn read_matrix(dict: &Dictionary) -> Option<[f64; 6]> {
-    read_f64_n::<6>(dict, b"Matrix")
 }
 
 /// Dereference a PDF `Object` to an owned `Dictionary`.

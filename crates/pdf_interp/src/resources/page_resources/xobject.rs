@@ -4,11 +4,7 @@
 use pdf::{Dictionary, Object, ObjectId};
 
 use super::{Category, PageResources};
-#[cfg(feature = "nvjpeg2k")]
-use crate::resources::dict_ext::DictExt;
-use crate::resources::{
-    TransparencyGroupParams, image, read_bbox, read_matrix, read_transparency_group,
-};
+use crate::resources::{DictView, TransparencyGroupParams, image, read_transparency_group};
 
 /// Parsed Form `XObject` — content bytes and the CTM matrix to apply.
 ///
@@ -85,7 +81,7 @@ impl PageResources<'_> {
         self.with_xobject_dict(name, |_, dict| {
             let full = device_jpx_size(dict, threshold)?;
             Some(
-                !image::reduced_draw_size(self.doc, dict, draw_size)
+                !image::reduced_draw_size(self.doc, dict.dict(), draw_size)
                     .is_some_and(|draw| image::draw_halves(full, draw)),
             )
         })
@@ -108,11 +104,11 @@ impl PageResources<'_> {
     fn with_xobject_dict<T>(
         &self,
         name: &[u8],
-        f: impl FnOnce(ObjectId, &Dictionary) -> Option<T>,
+        f: impl FnOnce(ObjectId, DictView<'_>) -> Option<T>,
     ) -> Option<T> {
         let id = self.xobject_id(name)?;
         let obj = self.doc.get_object(id).ok()?;
-        f(id, &obj.as_stream()?.dict)
+        f(id, DictView::new(self.doc, &obj.as_stream()?.dict))
     }
 
     /// Resolve the named `XObject` and return it as a [`FormXObject`] if its
@@ -130,10 +126,10 @@ impl PageResources<'_> {
     #[must_use]
     pub fn form_xobject_entry(&self, name: &[u8]) -> Option<(ObjectId, bool)> {
         self.with_xobject_dict(name, |stream_id, dict| {
-            if dict.get(b"Subtype")?.as_name()? != b"Form" {
+            if !dict.name_is(b"Subtype", b"Form") {
                 return None;
             }
-            Some((stream_id, dict.get(b"Resources").is_some()))
+            Some((stream_id, dict.dict().get(b"Resources").is_some()))
         })
     }
 
@@ -157,8 +153,9 @@ impl PageResources<'_> {
             }
         };
         // Optional Matrix — defaults to identity if absent or malformed.
-        let matrix = read_matrix(&stream.dict).unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-        let bbox = read_bbox(&stream.dict);
+        let dict = DictView::new(self.doc, &stream.dict);
+        let matrix = dict.matrix().unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let bbox = dict.bbox();
         let has_own_resources = stream.dict.get(b"Resources").is_some();
         let transparency = read_transparency_group(self.doc, &stream.dict);
         Some(FormXObject {
@@ -175,7 +172,7 @@ impl PageResources<'_> {
     /// optional content group or membership dictionary governing it.
     #[must_use]
     pub fn xobject_optional_content(&self, name: &[u8]) -> Option<Object> {
-        self.with_xobject_dict(name, |_, dict| dict.get(b"OC").cloned())
+        self.with_xobject_dict(name, |_, dict| dict.dict().get(b"OC").cloned())
     }
 
     /// The `Intent` of the `XObject` resource `name`: an image's own
@@ -183,8 +180,8 @@ impl PageResources<'_> {
     #[must_use]
     pub fn xobject_intent(&self, name: &[u8]) -> Option<crate::RenderingIntent> {
         self.with_xobject_dict(name, |_, dict| {
-            let intent = dict.get(b"Intent")?.as_name()?;
-            Some(crate::RenderingIntent::from_pdf_name(intent))
+            let intent = dict.name(b"Intent")?;
+            Some(crate::RenderingIntent::from_pdf_name(&intent))
         })
     }
 }
@@ -193,12 +190,12 @@ impl PageResources<'_> {
 /// decoder takes it: terminal filter `JPXDecode` and an area meeting the
 /// dispatch threshold `threshold` ([`image::jpx_area_dispatches`]).
 #[cfg(feature = "nvjpeg2k")]
-fn device_jpx_size(dict: &Dictionary, threshold: u32) -> Option<(u32, u32)> {
-    let chain = image::image_filter_chain(dict.get(b"Filter")?);
+fn device_jpx_size(dict: DictView<'_>, threshold: u32) -> Option<(u32, u32)> {
+    let chain = image::image_filter_chain(dict.dict().get(b"Filter")?);
     if chain.last().is_none_or(|f| f != "JPXDecode") {
         return None;
     }
-    let dim = |key: &[u8]| dict.get_i64(key).and_then(|v| u32::try_from(v).ok());
+    let dim = |key: &[u8]| dict.i64(key).and_then(|v| u32::try_from(v).ok());
     let (w, h) = (dim(b"Width")?, dim(b"Height")?);
     image::jpx_area_dispatches(w, h, threshold).then_some((w, h))
 }

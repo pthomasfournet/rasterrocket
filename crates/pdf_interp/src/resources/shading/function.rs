@@ -20,10 +20,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use pdf::{Dictionary, Document, Object, ObjectId};
+use pdf::{Document, Object, ObjectId};
 
-use crate::resources::dict_ext::DictExt;
-use crate::resources::obj_to_f64;
+use crate::resources::DictView;
 
 mod postscript;
 mod sampled;
@@ -317,7 +316,8 @@ impl<'d> Compiler<'d> {
             Object::Stream(s) => (&s.dict, Some(s)),
             _ => return Function::INVALID,
         };
-        let range = numbers(dict, b"Range");
+        let dict = DictView::new(doc, dict);
+        let range = dict.numbers(b"Range");
         if depth >= MAX_FN_DEPTH {
             log::warn!(
                 "function: nesting depth {depth} exceeds limit {MAX_FN_DEPTH} — \
@@ -331,23 +331,24 @@ impl<'d> Compiler<'d> {
                 .map_err(|e| log::debug!("function: stream decode failed: {e}"))
                 .ok()
         };
-        let body = match dict.get_i64(b"FunctionType") {
+        let body = match dict.i64(b"FunctionType") {
             None => Body::Invalid,
             Some(0) => Body::Sampled(Sampled::compile(dict, stream_bytes())),
             Some(2) => Body::Exponential {
                 domain: read_fn_domain(dict),
                 c0: read_color(dict, b"C0"),
                 c1: read_color(dict, b"C1"),
-                exponent: dict.get(b"N").and_then(obj_to_f64).unwrap_or(1.0),
+                exponent: dict.f64(b"N").unwrap_or(1.0),
             },
-            Some(3) => match dict.get(b"Functions").and_then(Object::as_array) {
+            Some(3) => match dict.array(b"Functions") {
                 Some(fns) if !fns.is_empty() => {
+                    let fns = fns.items();
                     let domain = read_fn_domain(dict);
-                    let bounds = numbers(dict, b"Bounds");
+                    let bounds = dict.numbers(b"Bounds");
                     // §7.10.4: k sub-functions take k − 1 Bounds.  Otherwise
                     // the first sub-function covers the Domain unchanged.
                     let (fns, bounds, encode) = if bounds.len() + 1 == fns.len() {
-                        (fns, bounds, numbers(dict, b"Encode"))
+                        (fns, bounds, dict.numbers(b"Encode"))
                     } else {
                         log::warn!(
                             "function: Type 3 function has {} sub-functions but {} Bounds \
@@ -367,7 +368,7 @@ impl<'d> Compiler<'d> {
                 _ => Body::Invalid,
             },
             Some(4) => Body::PostScript {
-                domain: numbers(dict, b"Domain"),
+                domain: dict.numbers(b"Domain"),
                 program: stream_bytes().and_then(|src| {
                     Program::parse(&src)
                         .map_err(|e| log::warn!("function: Type 4 program rejected: {e}"))
@@ -467,16 +468,8 @@ fn pad(values: &[f64], n: usize) -> Vec<f64> {
 }
 
 /// A colour array (`C0` or `C1`); `None` when absent or holding no number.
-fn read_color(dict: &Dictionary, key: &[u8]) -> Option<Vec<f64>> {
-    Some(numbers(dict, key)).filter(|v| !v.is_empty())
-}
-
-/// The numbers of the array under `key`, non-numeric elements skipped;
-/// empty when the key is absent or not a direct array.
-fn numbers(dict: &Dictionary, key: &[u8]) -> Vec<f64> {
-    dict.get(key)
-        .and_then(Object::as_array)
-        .map_or_default(|a| a.iter().filter_map(obj_to_f64).collect())
+fn read_color(dict: DictView<'_>, key: &[u8]) -> Option<Vec<f64>> {
+    Some(dict.numbers(key)).filter(|v| !v.is_empty())
 }
 
 /// The first `m` intervals of the flat `Domain` numbers `domain`; an
@@ -490,23 +483,10 @@ fn domain_pairs(domain: &[f64], m: usize) -> impl Iterator<Item = (f64, f64)> + 
 
 /// Read the `Domain` key (1D) from a function or shading dict; defaults to
 /// `[0, 1]`.
-pub(super) fn read_fn_domain(dict: &Dictionary) -> (f64, f64) {
-    domain_pairs(&numbers(dict, b"Domain"), 1)
+pub(super) fn read_fn_domain(dict: DictView<'_>) -> (f64, f64) {
+    domain_pairs(&dict.numbers(b"Domain"), 1)
         .next()
         .unwrap_or((0.0, 1.0))
-}
-
-/// Read a fixed-length array of `f64` values from a dictionary key.
-pub(super) fn read_f64_array(dict: &Dictionary, key: &[u8], expected: usize) -> Option<Vec<f64>> {
-    let arr = dict.get(key)?.as_array()?;
-    if arr.len() < expected {
-        return None;
-    }
-    let vals: Vec<f64> = arr.iter().take(expected).filter_map(obj_to_f64).collect();
-    if vals.len() < expected {
-        return None;
-    }
-    Some(vals)
 }
 
 #[cfg(test)]

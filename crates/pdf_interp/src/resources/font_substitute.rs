@@ -7,9 +7,9 @@
 //! typeface, and from the font descriptor's `Flags`, `FontWeight` and
 //! `ItalicAngle` (PDF §9.8.2) where the name is silent.
 
-use pdf::{Dictionary, Document, Object};
+use pdf::{Dictionary, Document};
 
-use crate::resources::dict_ext::DictExt as _;
+use crate::resources::DictView;
 use crate::resources::font::{
     FLAG_FIXED_PITCH, FLAG_FORCE_BOLD, FLAG_ITALIC, FLAG_SERIF, descriptor_flags,
 };
@@ -264,11 +264,15 @@ impl FaceName {
     /// The name of the font `font_dict` whose resolved descriptor is
     /// `fd`; `None` when neither names a family.
     #[must_use]
-    pub(crate) fn of(font_dict: &Dictionary, fd: Option<&Dictionary>) -> Option<Self> {
-        let name = font_dict
-            .get_name(b"BaseFont")
-            .or_else(|| fd.and_then(|d| d.get_name(b"FontName")))?;
-        Self::parse(&String::from_utf8_lossy(name))
+    pub(crate) fn of(
+        doc: &Document,
+        font_dict: &Dictionary,
+        fd: Option<&Dictionary>,
+    ) -> Option<Self> {
+        let name = DictView::new(doc, font_dict)
+            .name(b"BaseFont")
+            .or_else(|| fd.and_then(|d| DictView::new(doc, d).name(b"FontName")))?;
+        Self::parse(&String::from_utf8_lossy(&name))
     }
 
     /// The name `name`, normalised; `None` when it has no family part.
@@ -315,21 +319,20 @@ fn without_subset_tag(name: &str) -> &str {
 /// resolved font descriptor is `fd` (that of the font dictionary itself
 /// for a simple font, of the descendant `CIDFont` for a Type 0 font).
 #[must_use]
-pub(crate) fn substitute_style(font_dict: &Dictionary, fd: Option<&Dictionary>) -> SubstituteStyle {
-    let name = font_dict
-        .get_name(b"BaseFont")
-        .map_or_default(|n| String::from_utf8_lossy(n).to_ascii_lowercase());
+pub(crate) fn substitute_style(
+    doc: &Document,
+    font_dict: &Dictionary,
+    fd: Option<&Dictionary>,
+) -> SubstituteStyle {
+    let name = DictView::new(doc, font_dict)
+        .name(b"BaseFont")
+        .map_or_default(|n| String::from_utf8_lossy(&n).to_ascii_lowercase());
     let name = without_subset_tag(&name);
 
-    let flags = descriptor_flags(fd);
-    let weight = fd
-        .and_then(|d| d.get(b"FontWeight"))
-        .and_then(Object::as_f64)
-        .unwrap_or(0.0);
-    let italic_angle = fd
-        .and_then(|d| d.get(b"ItalicAngle"))
-        .and_then(Object::as_f64)
-        .unwrap_or(0.0);
+    let flags = descriptor_flags(doc, fd);
+    let fd = fd.map(|d| DictView::new(doc, d));
+    let weight = fd.and_then(|d| d.f64(b"FontWeight")).unwrap_or(0.0);
+    let italic_angle = fd.and_then(|d| d.f64(b"ItalicAngle")).unwrap_or(0.0);
 
     classify(name, flags, weight, italic_angle)
 }
@@ -390,7 +393,7 @@ fn classify(name: &str, flags: i64, weight: f64, italic_angle: f64) -> Substitut
 #[must_use]
 pub(crate) fn ordering_script(doc: &Document, cid_font: &Dictionary) -> Option<Script> {
     let info = super::resolve_dict(doc, cid_font.get(b"CIDSystemInfo")?)?;
-    Script::from_ordering(info.get(b"Ordering")?.as_str()?)
+    Script::from_ordering(DictView::new(doc, &info).get(b"Ordering")?.as_str()?)
 }
 
 /// The script most of the glyph names in `differences` belong to.
@@ -430,6 +433,7 @@ pub(crate) fn differences_script(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pdf::Object;
 
     fn style(family: SubstituteFamily, bold: bool, italic: bool) -> SubstituteStyle {
         SubstituteStyle {
@@ -641,6 +645,10 @@ mod tests {
     fn subset_tag_is_ignored() {
         let mut dict = Dictionary::new();
         dict.set("BaseFont", Object::Name(b"ABCDEF+Courier".to_vec()));
-        assert_eq!(substitute_style(&dict, None).family, SubstituteFamily::Mono);
+        let doc = crate::test_helpers::empty_doc();
+        assert_eq!(
+            substitute_style(&doc, &dict, None).family,
+            SubstituteFamily::Mono
+        );
     }
 }

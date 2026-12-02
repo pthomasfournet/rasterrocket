@@ -677,7 +677,8 @@ resources/
   mod.rs             — PageResources; lazy resolve_*
   page_resources.rs  — the resource dictionaries in effect for a content
                        stream; named-resource lookup
-  dict_ext.rs        — typed accessors for `rasterrocket_parser::Dictionary`
+  dict_view.rs       — DictView: typed readers of a dictionary that follow
+                       indirect references in values and array elements
   ext_gstate.rs      — ExtGState dictionaries: the parameters `gs` sets
   black_generation.rs — BG / UCR black generation and undercolour removal
                        (§8.4.5, §10.4.2)

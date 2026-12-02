@@ -427,16 +427,11 @@ impl PageBox {
 /// finite lower-left corner and a positive finite extent.
 type BoxRect = (f64, f64, f64, f64);
 
-/// The number `o` holds, directly or through an indirect reference.
-fn number(doc: &Document, o: &pdf::Object) -> Option<f64> {
-    doc.resolve(o).ok().and_then(|o| resources::obj_to_f64(&o))
-}
-
 /// The rectangle `obj` describes, normalised so that `(llx, lly)` is the
 /// minimum corner; `None` unless `obj` is an array of four finite numbers
 /// (each direct or indirect) spanning a positive area.
 fn parse_box(doc: &Document, obj: &pdf::Object) -> Option<BoxRect> {
-    let number = |o| number(doc, o);
+    let number = |o| resources::number(doc, o);
     let pdf::Object::Array(arr) = obj else {
         return None;
     };
@@ -742,7 +737,7 @@ fn page_user_unit(
     let Some(obj) = dict.get(b"UserUnit") else {
         return Ok(1.0);
     };
-    let Some(v) = number(doc, obj) else {
+    let Some(v) = resources::number(doc, obj) else {
         return Err(InterpError::InvalidPageGeometry(format!(
             "UserUnit on page object {} is not a number (got {})",
             page_id.0,
