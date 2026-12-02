@@ -14,10 +14,10 @@ The `rasterrocket` crate is the integration entry point. It wraps `rasterrocket-
 pub fn raster_pdf(
     path: &Path,
     opts: &RasterOptions,
-) -> impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)>
+) -> impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)> + use<>
 ```
 
-Renders a range of pages from a PDF file. Returns an iterator that yields `(page_num, result)` for each page in `opts.first_page..=opts.last_page`.
+Renders a range of pages from a PDF file. Returns an iterator that yields `(page_num, result)` for each page in `opts.first_page..=opts.last_page`. The iterator owns copies of its arguments: it may outlive them and move to another thread.
 
 **Behaviour:**
 
@@ -50,7 +50,7 @@ A panic while rendering a page propagates out of `Iterator::next`; this iterator
 pub fn raster_pdf_from_bytes(
     bytes: Vec<u8>,
     opts: &RasterOptions,
-) -> impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)>
+) -> impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)> + use<>
 ```
 
 Identical to [`raster_pdf`](#raster_pdf) but renders a PDF held entirely in
