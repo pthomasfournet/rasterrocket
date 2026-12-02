@@ -40,9 +40,8 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 
 use crate::cuda::{
-    CUstream as CudaHandle, DeviceBuf, cuCtxSetCurrent, cuDeviceGetAttribute,
-    cuDevicePrimaryCtxRelease, cuStreamDestroy, cuStreamGetFlags, cuStreamSynchronize,
-    init_primary_ctx_and_stream,
+    CUstream as CudaHandle, DeviceBuf, cuCtxSetCurrent, cuDevicePrimaryCtxRelease, cuStreamDestroy,
+    cuStreamSynchronize, init_primary_ctx_and_stream,
 };
 
 // ── CUDA runtime API (libcudart.so) ───────────────────────────────────────────
@@ -84,6 +83,13 @@ struct NppStreamContext {
     compute_capability_minor: i32,
     stream_flags: u32,
     reserved0: i32,
+}
+
+// ── CUDA driver API (libcuda.so): what the NPP stream context is filled from ──
+
+unsafe extern "C" {
+    fn cuStreamGetFlags(stream: CudaHandle, flags: *mut u32) -> i32;
+    fn cuDeviceGetAttribute(value: *mut i32, attribute: i32, device: i32) -> i32;
 }
 
 /// `CUdevice_attribute` values (`cuda.h`) the stream context is filled from.
