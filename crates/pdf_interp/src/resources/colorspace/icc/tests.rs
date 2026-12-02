@@ -501,6 +501,7 @@ fn a_gray_device_to_pcs_table_converts_as_little_cms() {
             assert_eq!(Some(*px), one, "{intent:?} bpc {bpc} at {v}");
         }
     }
+}
 
 /// A document whose objects 4 and 5 are profile streams of `bytes`, of the
 /// dictionary entries `entries[0]` and `entries[1]`.
