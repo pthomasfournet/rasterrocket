@@ -173,7 +173,7 @@ fn profile_document(pages: u32) -> Vec<u8> {
 /// A document of [`FONT_PAGES`] pages, each showing text in a TrueType
 /// font of its own, every program padded by [`FONT_PADDING`] zeros.
 fn font_document() -> Vec<u8> {
-    let mut program = include_bytes!("../../font_test_data/test_data/ttf/ahem.ttf").to_vec();
+    let mut program = include_bytes!("../../../tests/fixtures/fonts/ahem.ttf").to_vec();
     let length = program.len() + FONT_PADDING;
     program.resize(length, 0);
     let program = deflate(&program);
