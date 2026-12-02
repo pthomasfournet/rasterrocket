@@ -101,8 +101,14 @@ impl CacheBackend for CudaBackend {
     type Device = Arc<CudaStream>;
     type HostSlab = PinnedHostSlice<u8>;
 
+    /// `pixels` is borrowed pageable memory, which cudarc cannot keep
+    /// alive past the call, and CUDA documents an asynchronous copy from
+    /// pageable memory as possibly returning before the source is read;
+    /// the stream is synchronised before the borrow ends.
     fn upload_slab(device: &Self::Device, pixels: &[u8]) -> Result<Self::DeviceBuffer, CacheError> {
-        upload_padded(device, pixels)
+        let slab = upload_padded(device, pixels)?;
+        device.synchronize().map_err(CacheError::Cuda)?;
+        Ok(slab)
     }
 
     fn download_slab(
