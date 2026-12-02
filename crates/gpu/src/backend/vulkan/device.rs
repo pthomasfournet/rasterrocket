@@ -16,6 +16,7 @@ use ash::ext::{memory_budget, pci_bus_info};
 use ash::khr::{portability_enumeration, portability_subset};
 use ash::vk;
 use std::ffi::{CStr, c_char};
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -84,19 +85,19 @@ pub(super) struct DeviceCtx {
     pub(super) index: usize,
     /// Borrowed PFNs onto the live instance for runtime queries (e.g. memory budget).
     pub(super) instance: ash::Instance,
-    /// Vulkan loader; must outlive instance.
-    #[expect(
-        dead_code,
-        reason = "kept alive for the lifetime of `instance`/`device`; ash::Entry holds the dlopen'd libvulkan handle"
-    )]
-    pub(super) entry: ash::Entry,
+    /// Vulkan loader; must outlive instance.  Released after the instance
+    /// is destroyed, and never when the device is left undestroyed (lost),
+    /// since unloading the loader would unmap code the leaked device and
+    /// instance may still run.
+    pub(super) entry: ManuallyDrop<ash::Entry>,
 }
 
 impl Drop for DeviceCtx {
     fn drop(&mut self) {
         if self.is_lost() {
             log::warn!(
-                "vulkan: device {} is left undestroyed: work submitted to it may still run",
+                "vulkan: device {} is left undestroyed, with its instance and the Vulkan \
+                 loader: work submitted to it may still run",
                 self.index
             );
             return;
@@ -110,6 +111,9 @@ impl Drop for DeviceCtx {
         unsafe {
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
+            // Safety: the instance created through the loader is
+            // destroyed, and `entry` is not used after this.
+            ManuallyDrop::drop(&mut self.entry);
         }
         let _ = OPEN_DEVICES.fetch_sub(1, Ordering::AcqRel);
     }
@@ -195,7 +199,7 @@ pub(super) fn init(selector: Option<&DeviceSelector>) -> Result<Arc<DeviceCtx>> 
         has_int64: setup.int64,
         index,
         instance,
-        entry,
+        entry: ManuallyDrop::new(entry),
     }))
 }
 
