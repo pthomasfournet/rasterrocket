@@ -10,7 +10,7 @@
 //! signature once (its first entry), so the parser's work is bounded by
 //! [`TAGS`] copies of data no larger than the profile.
 
-use moxcms::{CmsError, ColorProfile};
+use moxcms::{CmsError, ColorProfile, DataColorSpace, ToneReprCurve};
 
 /// Header length (ICC.1:2022 §7.2).
 const HEADER: usize = 128;
@@ -59,7 +59,97 @@ impl std::fmt::Display for Refusal {
 /// The refusal of [`sanitized`], or the parser's error, as text.
 pub(crate) fn parse(bytes: &[u8]) -> Result<ColorProfile, String> {
     let rebuilt = sanitized(bytes).map_err(|e| e.to_string())?;
-    ColorProfile::new_from_slice(&rebuilt).map_err(|e: CmsError| e.to_string())
+    let mut profile =
+        ColorProfile::new_from_slice(&rebuilt).map_err(|e: CmsError| e.to_string())?;
+    separate_equal_neighbours(&mut profile);
+    Ok(profile)
+}
+
+/// Re-encode the green tone curve of an RGB profile whose green curve
+/// equals exactly one of its neighbours, so that it equals neither.
+///
+/// The converter takes an RGB profile whose red and green, or green and
+/// blue, curves compare equal to have three equal curves and applies the
+/// red curve to every channel.  The green curve is rewritten to one that
+/// compares unequal and evaluates alike: a parametric curve in the next
+/// longer form of ICC.1:2022 §10.18 with the same parameters (the
+/// converter builds the same evaluator from both), a one-entry table as
+/// the parametric gamma it encodes, an identity table as gamma 1; a
+/// seven-parameter curve as a 4 096-entry table of its values, and a
+/// table of `n ≥ 2` entries as one of `2n − 1` entries, the added entries
+/// the rounded midpoints of their neighbours.
+fn separate_equal_neighbours(profile: &mut ColorProfile) {
+    if profile.color_space != DataColorSpace::Rgb {
+        return;
+    }
+    let (Some(red), Some(green), Some(blue)) =
+        (&profile.red_trc, &profile.green_trc, &profile.blue_trc)
+    else {
+        return;
+    };
+    let (rg, gb) = (red == green, green == blue);
+    if rg == gb {
+        return;
+    }
+    let separated = match green {
+        ToneReprCurve::Parametric(params) => match params.as_slice() {
+            [gamma] => ToneReprCurve::Parametric(vec![*gamma, 1.0, 0.0]),
+            [gamma, a, b2] => ToneReprCurve::Parametric(vec![*gamma, *a, *b2, 0.0]),
+            [gamma, a, b2, c] => {
+                ToneReprCurve::Parametric(vec![*gamma, *a, *b2, 0.0, -*b2 / *a, *c, *c])
+            }
+            [gamma, a, b2, c, d] => {
+                ToneReprCurve::Parametric(vec![*gamma, *a, *b2, *c, *d, 0.0, 0.0])
+            }
+            _ => sampled(params),
+        },
+        ToneReprCurve::Lut(table) => match table.as_slice() {
+            [] => ToneReprCurve::Parametric(vec![1.0]),
+            [gamma] => ToneReprCurve::Parametric(vec![f32::from(*gamma) / 256.0]),
+            _ => {
+                let mut out = Vec::with_capacity(2 * table.len() - 1);
+                for pair in table.windows(2) {
+                    out.push(pair[0]);
+                    out.push(
+                        u16::try_from((u32::from(pair[0]) + u32::from(pair[1])).div_ceil(2))
+                            .unwrap_or(u16::MAX),
+                    );
+                }
+                out.extend(table.last());
+                ToneReprCurve::Lut(out)
+            }
+        },
+    };
+    profile.green_trc = Some(separated);
+}
+
+/// The seven-parameter curve `p` (ICC.1:2022 §10.18, function type 4) as a
+/// table of 4 096 entries.
+#[expect(
+    clippy::many_single_char_names,
+    reason = "the parameter names of ICC.1:2022 Table 68"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is clamped to [0, 65535] before the cast"
+)]
+fn sampled(p: &[f32]) -> ToneReprCurve {
+    let at = |i: usize| p.get(i).copied().unwrap_or(0.0);
+    let (gamma, a, b, c, d, e, f) = (at(0), at(1), at(2), at(3), at(4), at(5), at(6));
+    let table = (0..4096u16)
+        .map(|i| {
+            let x = f32::from(i) / 4095.0;
+            let y = if x >= d {
+                a.mul_add(x, b).max(0.0).powf(gamma) + e
+            } else {
+                c.mul_add(x, f)
+            };
+            // Saturating: a value outside [0, 1] is clamped to the table's range.
+            (y.clamp(0.0, 1.0) * 65535.0).round() as u16
+        })
+        .collect();
+    ToneReprCurve::Lut(table)
 }
 
 /// `bytes` rebuilt from its header and, of the tags the conversions read,
@@ -258,6 +348,75 @@ mod tests {
         bytes[offset..offset + 4].copy_from_slice(b"zzzz");
         let original = ColorProfile::new_from_slice(&profiles()[1].1).unwrap();
         assert_eq!(converted(&parse(&bytes).unwrap()), converted(&original));
+    }
+
+    /// An RGB profile of the sRGB colorants with the tone curves `curves`
+    /// (red, green, blue) and no coding-independent code points.
+    fn rgb_profile(curves: [moxcms::ToneReprCurve; 3]) -> ColorProfile {
+        let mut profile = ColorProfile::new_srgb();
+        profile.cicp = None;
+        let [r, g, b] = curves;
+        profile.red_trc = Some(r);
+        profile.green_trc = Some(g);
+        profile.blue_trc = Some(b);
+        profile
+    }
+
+    /// Mid-gray, `[128; 3]`, converted from `src` to `dst`.
+    fn mid_gray(src: &ColorProfile, dst: &ColorProfile) -> [u8; 3] {
+        let transform = src
+            .create_transform_8bit(Layout::Rgb, dst, Layout::Rgb, TransformOptions::default())
+            .expect("transform");
+        let mut out = [0; 3];
+        transform.transform(&[128; 3], &mut out).expect("converts");
+        out
+    }
+
+    /// An RGB profile whose red and green tone curves are equal and whose
+    /// blue curve differs converts each channel through its own curve, in
+    /// either direction.  Expected values: Little CMS 2.17, `transicc -n
+    /// -t1` on the encoded profiles, rounded.
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the table values lie in [0, 65535]"
+    )]
+    fn two_equal_curves_keep_the_third() {
+        use moxcms::ToneReprCurve::{Lut, Parametric};
+        let gamma_22 = rgb_profile([
+            Parametric(vec![2.2]),
+            Parametric(vec![2.2]),
+            Parametric(vec![2.2]),
+        ]);
+        let table = |gamma: f64| {
+            Lut((0..256u32)
+                .map(|i| {
+                    let y = (f64::from(i) / 255.0).powf(gamma);
+                    (y * 65535.0).round() as u16
+                })
+                .collect())
+        };
+        for curves in [
+            [
+                Parametric(vec![2.2]),
+                Parametric(vec![2.2]),
+                Parametric(vec![1.0]),
+            ],
+            [table(2.2), table(2.2), table(1.0)],
+        ] {
+            let bytes = rgb_profile(curves).encode().expect("encodes");
+            let profile = parse(&bytes).expect("parses");
+            let near = |got: [u8; 3], want: [u8; 3]| {
+                got.iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= 1)
+            };
+            let to = mid_gray(&profile, &gamma_22);
+            assert!(near(to, [128, 128, 186]), "to gamma 2.2: {to:?}");
+            let to = mid_gray(&profile, &ColorProfile::new_srgb());
+            assert!(near(to, [129, 129, 188]), "to sRGB: {to:?}");
+            let from = mid_gray(&ColorProfile::new_srgb(), &profile);
+            assert!(near(from, [127, 127, 55]), "from sRGB: {from:?}");
+        }
     }
 
     /// Bytes shorter than a header are refused.
