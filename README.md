@@ -936,3 +936,16 @@ Per-version regression history and the full pdftoppm comparison are in **[the Be
 | Scan, JBIG2+JPX | 576 | 19.6 s | 148.9 s | **7.6×** |
 
 Largest gains on scan-heavy corpora where SIMD JPEG decoding (CPU) and nvJPEG/nvJPEG2000 (GPU) dominate. Short native-text PDFs are startup-bound and show modest gains. See [the Benchmarks wiki page](https://github.com/pthomasfournet/rasterrocket/wiki/Benchmarks) for the full table including an Intel i7-8700K (AVX2-only) comparison.
+
+## Licence
+
+rasterrocket is distributed under the MIT licence ([LICENSE](LICENSE)). A
+built `rrocket` also contains third-party code and data under their own
+licences: the Rust packages it links, the C sources some of them vendor,
+the vendored forks under `crates/` (among them the AV1 decoder, whose
+`PATENTS` grant asks to be reproduced with binaries), and the bundled
+fonts, CMaps and ICC profiles. `scripts/third_party_notices.py` writes
+their licence texts for a build (`--target`, `--features`,
+`--no-default-features`) to `THIRD-PARTY-NOTICES`; the release workflow's
+PGO + BOLT artifact carries that file and LICENSE beside the binary. When
+you redistribute a binary you built, ship that file with it.

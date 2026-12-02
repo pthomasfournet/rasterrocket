@@ -731,6 +731,10 @@ jobs:
             echo "$stale" >&2
             exit 1
           fi
+      # The notices the release artifact carries (pgo.yml): every package
+      # the release build links has a licence file.
+      - name: Write the third-party notices of the release build
+        run: python3 -I scripts/third_party_notices.py --target x86_64-unknown-linux-gnu --output "$RUNNER_TEMP/THIRD-PARTY-NOTICES"
       - name: Install typos
         uses: taiki-e/install-action@v2
         with:
