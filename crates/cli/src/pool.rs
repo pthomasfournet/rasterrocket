@@ -30,9 +30,8 @@ const CANCEL_POLL: Duration = Duration::from_millis(100);
 pub(crate) struct RenderPool(rayon::ThreadPool);
 
 impl RenderPool {
-    /// A pool of `num_threads` workers (0: one per CPU), each with 8 MiB of
-    /// stack: path flattening and Bézier subdivision recurse deeply on
-    /// degenerate inputs and overflow the 2 MiB default.
+    /// A pool of `num_threads` workers (0: one per CPU), each with
+    /// [`pdf_raster::RENDER_STACK_BYTES`] of stack.
     ///
     /// # Errors
     ///
@@ -41,7 +40,7 @@ impl RenderPool {
         rayon::ThreadPoolBuilder::new()
             .num_threads(num_threads)
             .thread_name(|i| format!("raster-worker-{i}"))
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(pdf_raster::RENDER_STACK_BYTES)
             .build()
             .map(Self)
     }

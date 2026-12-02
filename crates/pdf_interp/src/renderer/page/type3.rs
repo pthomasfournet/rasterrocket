@@ -247,7 +247,6 @@ impl PageRenderer<'_> {
         let (width, height) = (frame.width, frame.height);
         let context = self.resources.resource_context_id();
         let mut child = self.try_child(CanvasKind::Rgb, width, height, context)?;
-        child.pattern_depth = self.pattern_depth;
         child.form_depth = self.form_depth + 1;
         child.resources = self.resources.inherited();
         child.gstate.current_mut().ctm = frame.child_ctm;

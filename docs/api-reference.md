@@ -1029,6 +1029,21 @@ decompression and reported in `PageDiagnostics::image_failures`, or fails the
 page under `strict`. The other resource bounds of the interpreter are listed
 under [Size limits](cli-reference.md#size-limits) in the CLI reference.
 
+### `RENDER_STACK_BYTES`
+
+```rust
+pub const RENDER_STACK_BYTES: usize = 8 * 1024 * 1024;
+```
+
+The stack a thread that renders pages needs. The workers of `render_channel`
+and of the CLI have it. `raster_pdf`, `raster_pdf_from_bytes` and the
+`render_page_*` functions render on the calling thread, so a caller on a
+thread it spawns sets it (`std::thread::Builder::stack_size`,
+`rayon::ThreadPoolBuilder::stack_size`). A main thread usually has 8 MiB on
+Linux and macOS and 1 MiB on Windows. Path flattening and nested forms, tiling
+patterns, Type 3 glyphs and soft masks recurse; their nesting is bounded per
+page, but on hostile input the bound exceeds a spawned thread's 2 MiB default.
+
 ---
 
 ### Re-exports

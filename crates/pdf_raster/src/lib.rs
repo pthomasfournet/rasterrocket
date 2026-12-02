@@ -230,6 +230,15 @@ pub use render::{
 };
 pub use request::{CancelToken, ColorModel, RenderParams, RenderRegion};
 
+/// The stack, in bytes, of a thread that renders pages.
+///
+/// The workers of [`render_channel`] have it, and a caller of [`raster_pdf`]
+/// or a `render_page_*` function, which render on the calling thread,
+/// provides it.  Path flattening, Bézier subdivision and nested forms,
+/// patterns, Type 3 glyphs and soft masks recurse, and their depth on
+/// hostile input exceeds the 2 MiB default of a spawned thread.
+pub const RENDER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 /// Release the GPU state the calling thread holds: its nvJPEG and
 /// nvJPEG2000 decoders, and its CUDA streams, page-locked staging buffers
 /// and NPP rotator.

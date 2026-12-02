@@ -1167,6 +1167,12 @@ impl<'doc> PageRenderer<'doc> {
         child.share_memos(self);
         child.set_optional_content(Arc::clone(self.optional_content()));
         child.census = text_census::Census::Uncounted;
+        // Nesting is counted per page, across child renderers: a form, glyph
+        // or pattern entered inside a cell or glyph is one level deeper than
+        // its parent's, and a form active in the parent is not re-entered.
+        child.form_depth = self.form_depth;
+        child.active_forms.clone_from(&self.active_forms);
+        child.pattern_depth = self.pattern_depth;
         Some(child)
     }
 

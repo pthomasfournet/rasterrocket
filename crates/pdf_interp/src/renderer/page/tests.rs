@@ -2716,3 +2716,26 @@ fn flatness_is_capped_at_one_device_pixel() {
     // π · 40² ≈ 5027 pixels.
     assert!((4900..=5100).contains(&dark), "dark pixels {dark}");
 }
+
+/// A child renderer (a pattern cell or a Type 3 glyph) continues its
+/// parent's nesting: the form depth, the forms being executed and the
+/// pattern depth carry over, so the per-page bounds hold across children.
+#[test]
+fn child_renderer_inherits_nesting() {
+    use super::MAX_FORM_DEPTH;
+    use super::canvas::CanvasKind;
+    use crate::test_helpers::empty_doc;
+
+    let doc = empty_doc();
+    let mut parent = PageRenderer::new(1, 1, &doc, (1, 0));
+    parent.form_depth = MAX_FORM_DEPTH - 1;
+    parent.active_forms = vec![(7, 0), (9, 0)];
+    parent.pattern_depth = 3;
+
+    let child = parent
+        .try_child(CanvasKind::Rgb, 4, 4, (1, 0))
+        .expect("a 4×4 child canvas");
+    assert_eq!(child.form_depth, MAX_FORM_DEPTH - 1);
+    assert_eq!(child.active_forms, [(7, 0), (9, 0)]);
+    assert_eq!(child.pattern_depth, 3);
+}

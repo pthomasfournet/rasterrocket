@@ -440,6 +440,7 @@ fn render_pool() -> Result<&'static rayon::ThreadPool, &'static String> {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("rasterrocket-render-{i}"))
+            .stack_size(crate::RENDER_STACK_BYTES)
             .build()
             .map_err(|e| format!("the render thread pool did not start: {e}"))
     })
