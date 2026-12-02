@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use super::ComponentData;
 use super::codestream::{Header, WaveletTransform};
 use crate::error::{ColorError, Result, bail, err};
-use crate::math::{self, Level, Simd, dispatch, f32x8};
+use crate::math::{self, Simd, dispatch, f32x8};
 
 /// An inverse MCT that has been validated but not yet applied, together with
 /// the DC level shift of each of the first three components.
@@ -56,7 +56,7 @@ pub(crate) fn inverse_transform(
 pub(crate) fn apply_inverse(components: &mut [ComponentData], pending: PendingMct) {
     let (s, _) = components.split_at_mut(3);
     let [s0, s1, s2] = s else { unreachable!() };
-    dispatch!(Level::new(), simd => apply_inner_impl(
+    dispatch!(crate::math::level(), simd => apply_inner_impl(
         simd,
         pending,
         &mut s0.container,
@@ -75,7 +75,7 @@ pub(crate) fn apply_inverse(components: &mut [ComponentData], pending: PendingMc
 pub(crate) fn inverse_into_rgb8(components: &[ComponentData], pending: PendingMct) -> Vec<u8> {
     let pixels = components[0].container.truncated().len();
     let mut out = vec![0_u8; pixels * 3];
-    dispatch!(Level::new(), simd => into_rgb8_impl(
+    dispatch!(crate::math::level(), simd => into_rgb8_impl(
         simd,
         pending,
         &components[0].container,

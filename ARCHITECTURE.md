@@ -1411,6 +1411,11 @@ local change. The local changes cut memory traffic under parallel decoding
 (strip-mined vertical IDWT, fused MCT and level shift, no redundant zeroing or
 copying) and add `Image::decode_u8`, which fuses the inverse MCT into the
 8-bit output. Each keeps output byte-identical to the vendored baseline.
+The floating-point kernels (9-7 wavelet, irreversible component transform,
+sYCC and CIELAB conversions) round each product before its sum, where
+upstream fuses the two when the CPU or the build has the instruction, so a
+lossy image decodes to the same samples at every SIMD level and in every
+build.
 The fork adds an HTJ2K (ISO/IEC 15444-15) block decoder, which upstream
 lacks: an HT code-block yields the sign, magnitude and bitplane the Annex D
 decoder produces, so reconstruction and dequantisation are shared; a

@@ -8,7 +8,7 @@ use super::codestream::WaveletTransform;
 use super::decode::{DecompositionStorage, TileDecodeContext};
 use super::rect::IntRect;
 use crate::j2c::Header;
-use crate::math::{self, Level, SIMD_WIDTH, Simd, dispatch, f32x8};
+use crate::math::{self, SIMD_WIDTH, Simd, dispatch, f32x8};
 
 /// The output from performing the IDWT operation.
 pub(crate) struct IDWTOutput {
@@ -175,7 +175,7 @@ fn filter_2d(
     transform: WaveletTransform,
     storage: &DecompositionStorage<'_>,
 ) -> IDWTTempOutput {
-    dispatch!(Level::new(), simd => {
+    dispatch!(crate::math::level(), simd => {
         filter_2d_inner(simd, input, coefficients, decomposition, transform, storage);
     });
 

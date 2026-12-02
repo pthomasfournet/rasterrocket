@@ -614,11 +614,11 @@ fn sign_shift_offset(component_info: &ComponentInfo) -> f32 {
 }
 
 fn apply_sign_shift(channel_data: &mut [ComponentData], component_infos: &[ComponentInfo]) {
-    use crate::math::{Level, dispatch, f32x8};
+    use crate::math::{dispatch, f32x8};
 
     for (channel, component_info) in channel_data.iter_mut().zip(component_infos.iter()) {
         let offset = sign_shift_offset(component_info);
-        dispatch!(Level::new(), simd => {
+        dispatch!(crate::math::level(), simd => {
             let offset_v = f32x8::splat(simd, offset);
             for chunk in channel.container.as_chunks_mut::<8>().0 {
                 let v = f32x8::from_slice(simd, chunk);

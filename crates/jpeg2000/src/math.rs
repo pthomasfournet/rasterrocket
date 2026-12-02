@@ -35,8 +35,9 @@ mod inner {
 
         #[inline(always)]
         pub(crate) fn mul_add(self, mul: Self, addend: Self) -> Self {
+            // Not fused: see `super::mul_add`.
             Self {
-                inner: self.inner.mul_add(mul.inner, addend.inner),
+                inner: self.inner * mul.inner + addend.inner,
             }
         }
 
@@ -495,38 +496,18 @@ mod inner {
     pub(crate) use simd_dispatch as dispatch;
 }
 
-// Note that these polyfills can be very imprecise, but hopefully good enough
-// for the vast majority of cases.
-
+/// `a × b + c` with the product rounded to `f32` before the sum.
+///
+/// The operation is not fused, here or in the vector kernels: a fused
+/// multiply-add rounds once, so a decoder that fused where the CPU or the
+/// build offers the instruction would return samples that depend on both.
 #[inline(always)]
 pub(crate) fn mul_add(a: f32, b: f32, c: f32) -> f32 {
-    #[cfg(all(
-        feature = "std",
-        any(
-            all(
-                any(target_arch = "x86", target_arch = "x86_64"),
-                target_feature = "fma"
-            ),
-            all(target_arch = "aarch64", target_feature = "neon")
-        )
-    ))]
-    {
-        f32::mul_add(a, b, c)
-    }
-    #[cfg(not(all(
-        feature = "std",
-        any(
-            all(
-                any(target_arch = "x86", target_arch = "x86_64"),
-                target_feature = "fma"
-            ),
-            all(target_arch = "aarch64", target_feature = "neon")
-        )
-    )))]
-    {
-        a * b + c
-    }
+    a * b + c
 }
+
+// Note that these polyfills can be very imprecise, but hopefully good enough
+// for the vast majority of cases.
 
 #[inline(always)]
 pub(crate) fn floor_f32(x: f32) -> f32 {
@@ -594,6 +575,24 @@ pub(crate) fn max_f32(a: f32, b: f32) -> f32 {
 }
 
 pub(crate) use inner::*;
+
+#[cfg(all(test, feature = "simd"))]
+std::thread_local! {
+    /// The level [`level`] returns on this thread instead of the detected
+    /// one.
+    pub(crate) static FORCED_LEVEL: core::cell::Cell<Option<Level>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// The SIMD level the kernels run at: the highest the CPU supports.
+#[inline]
+pub(crate) fn level() -> Level {
+    #[cfg(all(test, feature = "simd"))]
+    if let Some(level) = FORCED_LEVEL.get() {
+        return level;
+    }
+    Level::new()
+}
 
 /// A wrapper around `Vec<f32>` that pads the vector to a multiple of `N` elements.
 /// This allows SIMD operations to safely process the data without bounds checking

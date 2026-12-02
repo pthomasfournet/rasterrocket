@@ -84,7 +84,7 @@ use crate::jp2::icc::ICCMetadata;
 pub mod error;
 pub(crate) mod math;
 
-use crate::math::{Level, SIMD_WIDTH, Simd, dispatch, f32x8};
+use crate::math::{SIMD_WIDTH, Simd, dispatch, f32x8};
 pub use error::{
     ColorError, DecodeError, DecodingError, FormatError, MarkerError, Result, TileError,
     ValidationError,
@@ -97,6 +97,8 @@ pub mod integration;
 mod j2c;
 mod jp2;
 pub(crate) mod reader;
+#[cfg(all(test, feature = "simd"))]
+mod simd_level_tests;
 
 /// JP2 signature box: 00 00 00 0C 6A 50 20 20
 pub(crate) const JP2_MAGIC: &[u8] = b"\x00\x00\x00\x0C\x6A\x50\x20\x20";
@@ -657,7 +659,7 @@ fn interleave_and_convert(image: &DecodedImage<'_>, buf: &mut [u8]) {
 }
 
 fn interleave_to_u8<const N: usize>(planes: [&[f32]; N], scale: f32, out: &mut [u8]) {
-    dispatch!(Level::new(), simd => interleave_to_u8_impl(simd, planes, scale, out));
+    dispatch!(crate::math::level(), simd => interleave_to_u8_impl(simd, planes, scale, out));
 }
 
 #[inline(always)]
@@ -736,17 +738,17 @@ fn convert_color_space(image: &mut DecodedImage<'_>, bit_depth: u8) -> Result<()
     {
         match e {
             EnumeratedColorspace::Sycc => {
-                dispatch!(Level::new(), simd => {
+                dispatch!(crate::math::level(), simd => {
                     sycc_to_rgb(simd, image.decoded_components, bit_depth)
                 })?;
             }
             EnumeratedColorspace::CieLab(cielab) => {
-                dispatch!(Level::new(), simd => {
+                dispatch!(crate::math::level(), simd => {
                     cielab_to_rgb(simd, image.decoded_components, bit_depth, cielab)
                 })?;
             }
             EnumeratedColorspace::Ycck => {
-                dispatch!(Level::new(), simd => {
+                dispatch!(crate::math::level(), simd => {
                     ycck_to_cmyk(simd, image.decoded_components, bit_depth)
                 })?;
             }

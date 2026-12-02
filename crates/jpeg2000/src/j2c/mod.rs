@@ -23,7 +23,7 @@ use crate::j2c::codestream::markers;
 use crate::reader::BitReader;
 use crate::{DecodeSettings, Image, resolve_alpha_and_color_space};
 
-use crate::math::{Level, SIMD_WIDTH, Simd, SimdBuffer, dispatch, f32x8};
+use crate::math::{SIMD_WIDTH, Simd, SimdBuffer, dispatch, f32x8};
 pub(crate) use bitplane::BITPLANE_BIT_SIZE;
 pub(crate) use codestream::Header;
 pub use decode::DecoderContext;
@@ -76,7 +76,7 @@ impl ComponentData {
     pub(crate) fn shifted_u8(&self, offset: f32) -> Vec<u8> {
         let samples = self.samples();
         let mut out = vec![0_u8; samples.len()];
-        dispatch!(Level::new(), simd => shifted_u8_impl(simd, samples, offset, &mut out));
+        dispatch!(crate::math::level(), simd => shifted_u8_impl(simd, samples, offset, &mut out));
         out
     }
 }

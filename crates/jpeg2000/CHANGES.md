@@ -198,6 +198,22 @@ byte-identical on the benchmark images and passes the full test suite.
   reconstructs signed components as unsigned.  Decoded output is
   unchanged.
 
+## Samples independent of the CPU and the build
+
+- `math.rs`: `mul_add`, of the vector type and of the scalar remainder, is
+  a product rounded to `f32` followed by a sum. Upstream fuses it where the
+  instruction exists: in the vector kernels at the run-time SIMD level
+  (AVX2 and up, NEON), in the scalar remainder when the build has FMA. The
+  9-7 wavelet, the irreversible component transform and the sYCC and
+  CIELAB conversions go through it, so a lossy image decoded to samples
+  that depended on the CPU and on the build's target features, by one
+  level in a few samples. **Changes output** on hosts and builds that
+  fused: by one level, in lossy images only; a build without FMA on a CPU
+  without AVX2 is unchanged. `math::level()` is the level every kernel
+  dispatches on. Tests (`src/simd_level_tests.rs`):
+  `mul_add_rounds_its_product_at_every_simd_level`,
+  `samples_are_the_same_at_every_simd_level`.
+
 ## Release tooling
 
 - `Cargo.toml`: `[package.metadata.release] release = false`, so
