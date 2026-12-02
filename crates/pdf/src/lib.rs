@@ -32,7 +32,7 @@ pub use document::{
     ContentFailure, Document, PageContent, Resolved, is_encrypted, is_encrypted_bytes,
 };
 pub use error::PdfError;
-pub use lexer::{decode_name, parse_number};
+pub use lexer::{decode_hex_digits, decode_literal_string, decode_name, parse_number};
 pub use linearization::LinearizationHints;
 pub use object::{MAX_OBJECT_NUMBER, Object, ObjectId, Stream, StringFormat, parse_object};
 pub use page_tree::descend_to_page_index;

@@ -174,128 +174,13 @@ impl<'a> Tokenizer<'a, '_> {
                 _ => {}
             }
         }
-        Cow::Owned(self.decode_literal_string())
-    }
-
-    /// Decode a literal string from the current position (just past its
-    /// opening parenthesis) through its closing parenthesis, applying the
-    /// escapes of PDF §7.3.4.2.
-    fn decode_literal_string(&mut self) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut depth = 1usize;
-        while let Some(b) = self.peek() {
-            self.advance();
-            match b {
-                b'(' => {
-                    depth += 1;
-                    out.push(b'(');
-                }
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                    out.push(b')');
-                }
-                b'\\' => match self.peek() {
-                    Some(b'n') => {
-                        self.advance();
-                        out.push(b'\n');
-                    }
-                    Some(b'r') => {
-                        self.advance();
-                        out.push(b'\r');
-                    }
-                    Some(b't') => {
-                        self.advance();
-                        out.push(b'\t');
-                    }
-                    Some(b'b') => {
-                        self.advance();
-                        out.push(b'\x08');
-                    }
-                    Some(b'f') => {
-                        self.advance();
-                        out.push(b'\x0C');
-                    }
-                    Some(b'(') => {
-                        self.advance();
-                        out.push(b'(');
-                    }
-                    Some(b')') => {
-                        self.advance();
-                        out.push(b')');
-                    }
-                    Some(b'\\') => {
-                        self.advance();
-                        out.push(b'\\');
-                    }
-                    Some(b'\r') => {
-                        self.advance();
-                        // CRLF line continuation — skip both bytes.
-                        if self.peek() == Some(b'\n') {
-                            self.advance();
-                        }
-                    }
-                    Some(b'\n') => {
-                        self.advance();
-                    }
-                    Some(d) if d.is_ascii_digit() && d < b'8' => {
-                        // Up to 3 octal digits (PDF §7.3.4.2).
-                        // Max octal value is \377 (255); mask to u8 is safe.
-                        let mut val: u16 = 0;
-                        for _ in 0..3 {
-                            match self.peek() {
-                                Some(c) if c.is_ascii_digit() && c < b'8' => {
-                                    val = val * 8 + u16::from(c - b'0');
-                                    self.advance();
-                                }
-                                _ => break,
-                            }
-                        }
-                        // Truncate to low byte; values >255 are malformed PDF.
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "intentional: malformed PDF octal values >255 are truncated per spec leniency"
-                        )]
-                        out.push(val as u8);
-                    }
-                    _ => {} // Unrecognised escape — PDF spec says ignore the backslash.
-                },
-                other => out.push(other),
-            }
-        }
-        out
+        Cow::Owned(pdf::decode_literal_string(self.src, &mut self.pos))
     }
 
     fn read_hex_string(&mut self) -> Vec<u8> {
         // Caller has verified the current byte is '<'; skip it.
         self.advance();
-        let mut out = Vec::new();
-        let mut hi: Option<u8> = None;
-        while let Some(b) = self.peek() {
-            self.advance();
-            if b == b'>' {
-                break;
-            }
-            if is_whitespace(b) {
-                continue;
-            }
-            let nibble = hex_nibble(b);
-            match hi {
-                None => hi = Some(nibble),
-                Some(h) => {
-                    out.push((h << 4) | nibble);
-                    hi = None;
-                }
-            }
-        }
-        // A trailing unpaired nibble is treated as the high nibble with low=0
-        // (PDF §7.3.4.3).
-        if let Some(h) = hi {
-            out.push(h << 4);
-        }
-        out
+        pdf::decode_hex_digits(self.src, &mut self.pos)
     }
 
     /// Add `tok` to `items`, the elements of an open container, unless the
@@ -603,17 +488,6 @@ const fn is_delimiter(b: u8) -> bool {
     )
 }
 
-/// Convert a single ASCII hex character to its nibble value.
-/// Non-hex characters return 0 (lenient).
-const fn hex_nibble(b: u8) -> u8 {
-    match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - b'a' + 10,
-        b'A'..=b'F' => b - b'A' + 10,
-        _ => 0,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,6 +538,14 @@ mod tests {
     fn literal_string_nested_parens() {
         let t = tokens(b"(a(b)c)");
         assert_eq!(t[0], Token::String(b"a(b)c".to_vec().into()));
+    }
+
+    /// The content tokenizer and the object parser decode a literal
+    /// string alike: an unknown escape keeps its byte.
+    #[test]
+    fn literal_string_unknown_escape_keeps_the_byte() {
+        let t = tokens(b"(C:\\Users\\x)");
+        assert_eq!(t[0], Token::String(b"C:Usersx".to_vec().into()));
     }
 
     #[test]

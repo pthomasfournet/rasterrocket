@@ -945,6 +945,26 @@ mod tests {
         );
     }
 
+    /// A backslash before a byte that begins no escape is dropped and the
+    /// byte kept; a backslash before an end-of-line marker removes both.
+    #[test]
+    fn literal_string_escapes() {
+        for (source, value) in [
+            (&b"(C:\\Users\\x)"[..], &b"C:Usersx"[..]),
+            (b"(a\\\nb)", b"ab"),
+            (b"(a\\\r\nb)", b"ab"),
+            (b"(a\\\rb)", b"ab"),
+            (b"(\\(x\\) \\\\ \\101)", b"(x) \\ A"),
+        ] {
+            assert_eq!(
+                parse(source),
+                Object::String(value.to_vec(), StringFormat::Literal),
+                "{}",
+                String::from_utf8_lossy(source)
+            );
+        }
+    }
+
     #[test]
     fn hex_string() {
         assert_eq!(
