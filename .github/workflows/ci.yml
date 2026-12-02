@@ -9,11 +9,11 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # Overrides `.cargo/config.toml`'s `-C target-cpu=native`.  Hosted runners
-  # vary in CPU and share the `target/` cache, so a native build restored on
-  # a runner without the original CPU's extensions dies with SIGILL (as a
-  # build script did for v1.4.1).  SIMD selection is runtime-dispatched, so
-  # the baseline target loses no coverage.
+  # The baseline target, stated so that no `target-cpu=native` reaches the
+  # cache: hosted runners vary in CPU and share the `target/` cache, so a
+  # native build restored on a runner without the original CPU's extensions
+  # dies with SIGILL (as a build script did for v1.4.1).  SIMD selection is
+  # runtime-dispatched, so the baseline target loses no coverage.
   RUSTFLAGS: "-C target-cpu=generic"
 
 jobs:

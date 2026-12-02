@@ -667,7 +667,7 @@ is **untested**: it is expected to work, nothing more.
 
 ### Support
 
-**CPU:** x86-64 (AMD and Intel) and `aarch64` (ARM, including Apple silicon). AVX2/AVX-512 on x86-64; NEON on aarch64. Build with `-C target-cpu=native` to enable AVX-512 or native NEON width. Tested on the hardware above; the platform guides list what each CI leg runs.
+**CPU:** x86-64 (AMD and Intel) and `aarch64` (ARM, including Apple silicon). AVX2/AVX-512 on x86-64, selected at run time; NEON on aarch64. The default build targets the architecture's baseline and runs on any CPU of it; `RUSTFLAGS="-C target-cpu=native"` is the opt-in for a binary tied to the build host's CPU, which lets the compiler vectorise the remaining code at the host's vector width. Tested on the hardware above; the platform guides list what each CI leg runs.
 
 **GPU (optional):**
 - **NVIDIA via CUDA 13** — nvJPEG2000, ICC CLUT, deskew and the image cache, plus nvJPEG, which is wired but dormant by default because the CPU decoder beats it. Under `auto`, nvJPEG2000 is dormant too: its decoder start-up costs more than it saves.  `cudarc` is pinned to the `cuda-13030` driver-API binding, so a CUDA 13.x driver is required. Tested on the RTX 5070; on the RTX 2080 SUPER from an nvcc 12.4 build under Linux and a CUDA 13.5 build under Windows (see [Tested hardware](#tested-hardware)).
@@ -680,8 +680,13 @@ All GPU features fall back to CPU automatically when unavailable.  AMD/Radeon RO
 ## Build
 
 ```bash
-# CPU-only (no CUDA)
+# CPU-only (no CUDA).  The binary runs on any CPU of the architecture; the
+# SIMD kernels (AVX2, AVX-512) are selected at run time.
 cargo build --release -p rasterrocket-cli
+
+# Tied to the build host's CPU: the compiler also vectorises the remaining
+# code for it.  The binary may not start on another CPU.
+RUSTFLAGS="-C target-cpu=native" cargo build --release -p rasterrocket-cli
 
 # With the AV1 decoder's assembly kernels (AVIF comic pages decode about six
 # times faster; a damaged picture can decode differently per CPU).  An x86
@@ -812,7 +817,7 @@ The library also takes `PDF_RASTER_BACKEND=d3d12` (`BackendPolicy::ForceD3d12`):
 
 ### Compile cache (`sccache`) — optional
 
-`.cargo/config.toml` sets `SCCACHE_CACHE_MULTIARCH=1` so `-C target-cpu=native` builds *can* be cached, but the wrapper itself is opt-in: plain `cargo build` works without sccache.  To enable:
+`.cargo/config.toml` sets `SCCACHE_CACHE_MULTIARCH=1` so opt-in `-C target-cpu=native` builds *can* be cached, but the wrapper itself is opt-in: plain `cargo build` works without sccache.  To enable:
 
 ```bash
 # one-time: install sccache from your distribution's packages or a release

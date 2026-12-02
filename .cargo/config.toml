@@ -2,22 +2,18 @@
 # Cap parallel jobs to half the logical CPUs to avoid RAM spikes during
 # debug builds (each codegen unit needs ~300–600 MiB of LLVM working set).
 jobs = 6
-# Compile for the host CPU by default.  The explicit SIMD paths in raster/
-# and gpu/ already use is_x86_feature_detected! for runtime dispatch, but
-# this lets LLVM auto-vectorise the rest of the code with the host's full
-# vector width.  A binary built this way runs only on CPUs with the build
-# host's features: for a portable binary set RUSTFLAGS="-C target-cpu=generic"
-# (or a named baseline such as x86-64-v3).
-#
-# Cargo precedence note: the RUSTFLAGS env var fully *replaces* this value
-# (it does not append).  If a script needs to add flags (e.g. `-D warnings`),
-# it must include `-C target-cpu=native` itself or auto-vectorisation drops
-# back to the generic-x86_64 baseline.
-rustflags = ["-C", "target-cpu=native"]
+# No `target-cpu` is set: a build targets the toolchain's baseline for the
+# target (x86-64, aarch64) and runs on every CPU of that architecture.  The
+# explicit x86-64 SIMD kernels select their tier at run time
+# (`is_x86_feature_detected!`) and NEON is part of the aarch64 baseline, so
+# the baseline build reaches every kernel.  A build tied to the build host's CPU, whose
+# remaining code LLVM auto-vectorises at the host's full vector width, is
+# the opt-in `RUSTFLAGS="-C target-cpu=native"`.
 
 [env]
 # Permit `sccache` (if a contributor opts in via RUSTC_WRAPPER=sccache)
-# to cache builds whose RUSTFLAGS include `-C target-cpu=native`.
+# to cache builds whose RUSTFLAGS include `-C target-cpu=native`, the
+# opt-in host-tied build.
 # Without this env var, sccache rejects `target-cpu=native` builds as
 # non-portable cache keys.  Setting it project-locally is a no-op when
 # sccache is not in use, so no contributor pays for it.  Do NOT rsync

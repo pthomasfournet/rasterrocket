@@ -52,8 +52,8 @@
 # Prerequisites: cargo and rustc of the repository toolchain, git, taskset,
 # findmnt, and the fixtures named in the rows file under tests/fixtures/
 # (gitignored).  RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS and
-# CARGO_BUILD_RUSTFLAGS must be unset, so that the repository's
-# -C target-cpu=native applies.  A full run also requires the performance
+# CARGO_BUILD_RUSTFLAGS must be unset: every cargo build runs with
+# RUSTFLAGS="-C target-cpu=native", a binary tied to this host's CPU.  A full run also requires the performance
 # governor on every CPU, transparent huge pages `madvise` or `never`
 # (recorded as env key thp), and a working tree equal to HEAD.  Each failed
 # check prints its remedy; the system changes need the owner's go-ahead:
@@ -62,7 +62,8 @@
 #   sudo mkdir -p /mnt/rr-bench-ram &&
 #     sudo mount -t tmpfs -o size=4G,mode=1777 tmpfs /mnt/rr-bench-ram
 # Where builds share a memory budget with other work, run the cargo builds
-# first under that budget's wrapper; the driver's own builds are then no-ops.
+# first under that budget's wrapper, with the same RUSTFLAGS; the driver's
+# own builds are then no-ops.
 #
 # OUT_DIR must be absent or empty.  It receives:
 #   env.tsv      key<TAB>value machine state, from a fixed key set (priority
@@ -88,6 +89,8 @@ shopt -s inherit_errexit
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 rows_file=$here/os_bench_rows.tsv
+# The flags of every cargo build: the binaries are tied to this host's CPU.
+build_rustflags="-C target-cpu=native"
 
 ram_gib_limit=4
 ram_remedy='with the owner'"'"'s go-ahead: sudo mkdir -p /mnt/rr-bench-ram && sudo mount -t tmpfs -o size=4G,mode=1777 tmpfs /mnt/rr-bench-ram'
@@ -370,7 +373,7 @@ done
 if ((!dry)); then
     step="build environment check"
     for v in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS; do
-        [[ -z ${!v:-} ]] || die "$v is set and would replace the repository's -C target-cpu=native" "unset $v"
+        [[ -z ${!v:-} ]] || die "$v is set and would change the builds' flags (RUSTFLAGS=\"$build_rustflags\")" "unset $v"
     done
 fi
 
@@ -396,15 +399,16 @@ show() {
     echo "${q% }"
 }
 
-# build DIR CMD...: CMD in DIR, its output appended to build.log.
+# build DIR CMD...: CMD in DIR with RUSTFLAGS=$build_rustflags, its output
+# appended to build.log.
 build() {
     local dir=$1
     shift
     if ((dry)); then
-        echo "(cd $(show "$dir") && $(show "$@")) >> $(show "$out/build.log") 2>&1"
+        echo "(cd $(show "$dir") && RUSTFLAGS=$(show "$build_rustflags") $(show "$@")) >> $(show "$out/build.log") 2>&1"
     else
-        echo "== $(show "$@")  [in .${dir#"$root"}]" >> "$out/build.log"
-        (cd "$dir" && "$@") >> "$out/build.log" 2>&1
+        echo "== RUSTFLAGS=$(show "$build_rustflags") $(show "$@")  [in .${dir#"$root"}]" >> "$out/build.log"
+        (cd "$dir" && RUSTFLAGS=$build_rustflags "$@") >> "$out/build.log" 2>&1
     fi
 }
 

@@ -17,8 +17,8 @@ Raphael iGPU, which now runs Windows. Other hardware is untested; see
   reports line coverage of the CPU-only suites, and each release tag builds
   a PGO + BOLT x86-64 binary (`scripts/release_pgo_build.sh`), uploaded as
   a workflow artifact.
-- **CPU:** x86-64 uses AVX2, or AVX-512 when built with
-  `-C target-cpu=native` on a CPU that has it, with a scalar fallback.
+- **CPU:** x86-64 uses AVX2, or AVX-512 on a CPU that has it, selected at
+  run time, with a scalar fallback.
   aarch64 uses NEON.
 
 ## Install
@@ -31,7 +31,9 @@ cargo build --release -p rasterrocket-cli
 ```
 
 You also need Rust 1.100 or newer, from [rustup.rs](https://rustup.rs). The
-binary is `target/release/rrocket`. `--features av1-asm` adds the assembly
+binary is `target/release/rrocket`; it runs on any CPU of the architecture.
+`RUSTFLAGS="-C target-cpu=native"` before the command ties it to the build
+host's CPU instead. `--features av1-asm` adds the assembly
 kernels of the AV1 decoder behind AVIF comic pages (about six times faster;
 a damaged picture can decode differently per CPU); on x86 they need `nasm`
 (`sudo apt install nasm`), an arm64 build assembles them with the C compiler.

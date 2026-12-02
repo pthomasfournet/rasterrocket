@@ -1492,7 +1492,7 @@ Implements `std::error::Error`; `InterpError::Pdf(e)` has `e` as its `source()`.
 
 **x86-64:**
 - AVX2 SIMD blend and fill paths are runtime-detected with a scalar fallback.
-- AVX-512 (`avx512f/bw/vl/dq/vnni/vpopcntdq` and related sub-extensions) is activated by building with `-C target-cpu=native` on a compatible CPU. Developed and benchmarked on an AMD Ryzen 9900X3D.
+- AVX-512 (`avx512f/bw/vl/dq/vnni/vpopcntdq` and related sub-extensions) paths are runtime-detected too, in the default build. `RUSTFLAGS="-C target-cpu=native"` is the opt-in for a build tied to the build host's CPU. Developed and benchmarked on an AMD Ryzen 9900X3D.
 - All Intel consumer CPUs (Alder/Raptor/Arrow Lake) have AVX2; AVX-512 is disabled on them — Xeon only. Of Intel CPUs only an i7-8700K (Coffee Lake, AVX2) is tested.
 
 **aarch64:**
