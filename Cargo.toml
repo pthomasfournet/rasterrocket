@@ -25,7 +25,6 @@ members = [
     "crates/harfrust",
     "crates/rav1d",
     "crates/zune_jpeg",
-    "crates/font_test_data",
 ]
 # Every member but `pdf_bridge`, whose build script needs a poppler source
 # tree (`POPPLER_SRC`): a bare `cargo build` / `check` / `test` at the root
@@ -51,7 +50,6 @@ default-members = [
     "crates/harfrust",
     "crates/rav1d",
     "crates/zune_jpeg",
-    "crates/font_test_data",
 ]
 
 [workspace.package]

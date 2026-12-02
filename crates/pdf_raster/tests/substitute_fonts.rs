@@ -32,7 +32,7 @@ fn standard_fonts_draw_without_an_embedded_program() {
 /// a TrueType file) draws with a substitute instead of losing its text.
 #[test]
 fn corrupt_embedded_program_draws_a_substitute() {
-    const AHEM: &[u8] = include_bytes!("../../font_test_data/test_data/ttf/ahem.ttf");
+    const AHEM: &[u8] = include_bytes!("../../../tests/fixtures/fonts/ahem.ttf");
     let pdf = font_page(
         (64, 32),
         "<< /Type /Font /Subtype /TrueType /BaseFont /Ahem /FirstChar 65 /LastChar 66 \

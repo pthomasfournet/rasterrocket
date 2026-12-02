@@ -11,7 +11,7 @@ mod common;
 use common::{font_page, session, stream_object};
 use rasterrocket::{BackendPolicy, render_page_rgb};
 
-const AHEM: &[u8] = include_bytes!("../../font_test_data/test_data/ttf/ahem.ttf");
+const AHEM: &[u8] = include_bytes!("../../../tests/fixtures/fonts/ahem.ttf");
 /// Glyph indices in Ahem.
 const SPACE: u32 = 3;
 const SQUARE: u32 = 58;

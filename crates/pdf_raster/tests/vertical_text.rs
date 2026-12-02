@@ -14,7 +14,7 @@ use common::{session, stream_object, with_page_tree};
 use rasterrocket::{BackendPolicy, render_page_rgb};
 
 /// Ahem: every printing glyph is a full em square (x 0..1000, y −200..800).
-const AHEM: &[u8] = include_bytes!("../../font_test_data/test_data/ttf/ahem.ttf");
+const AHEM: &[u8] = include_bytes!("../../../tests/fixtures/fonts/ahem.ttf");
 
 /// Three Ahem `X` squares (glyph 58) at 16 pt from (24, 56).
 const THREE_SQUARES: &str = "BT /F1 16 Tf 24 56 Td <003A003A003A> Tj ET";

@@ -179,7 +179,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         let ahem = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../font_test_data/test_data/ttf/ahem.ttf"
+            "/../../tests/fixtures/fonts/ahem.ttf"
         );
         let _bytes = std::fs::copy(ahem, dir.join("renamed.ttf")).expect("install");
         let library = FontLibrary::shared(std::slice::from_ref(&dir), false);

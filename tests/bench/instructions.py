@@ -82,7 +82,7 @@ def text_page() -> bytes:
         )
         lines.append(b"BT %s %d Tf 20 %d Td (%s) Tj ET" % (font, size, 780 - i * 12, text))
     widths = b"[" + b" ".join([b"1000"] * 95) + b"]"
-    ttf = ROOT / "crates/font_test_data/test_data/ttf"
+    ttf = ROOT / "tests/fixtures/fonts"
     return one_page(
         b"\n".join(lines),
         b"/Font << /F1 5 0 R /F2 6 0 R >>",

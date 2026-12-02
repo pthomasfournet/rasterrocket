@@ -28,7 +28,7 @@ fn font_dirs_supply_the_installed_substitute() {
         "font-dirs-substitute",
         &[(
             "LiberationSans-Regular.ttf",
-            include_bytes!("../../font_test_data/test_data/ttf/ahem.ttf"),
+            include_bytes!("../../../tests/fixtures/fonts/ahem.ttf"),
         )],
     );
     let helvetica = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
@@ -48,7 +48,7 @@ fn font_dirs_supply_fallback_glyphs() {
         "font-dirs-fallback",
         &[(
             "material_symbols_subset.ttf",
-            include_bytes!("../../font_test_data/test_data/ttf/material_symbols_subset.ttf"),
+            include_bytes!("../../../tests/fixtures/fonts/material_symbols_subset.ttf"),
         )],
     );
     let font = "<< /Type /Font /Subtype /TrueType /BaseFont /Arial \
@@ -67,7 +67,7 @@ fn font_dirs_supply_the_face_a_font_names() {
         "font-dirs-named",
         &[(
             "renamed.ttf",
-            include_bytes!("../../font_test_data/test_data/ttf/ahem.ttf"),
+            include_bytes!("../../../tests/fixtures/fonts/ahem.ttf"),
         )],
     );
     let font = |name: &str| {

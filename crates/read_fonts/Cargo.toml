@@ -61,7 +61,7 @@ once_cell = { version = "1.21.4", default-features = false, features = [
 
 [dev-dependencies]
 read-fonts = { path = "." }
-font-test-data = { path = "../font_test_data" }
+font-test-data = "=0.10.1"
 serde_json = "1.0"
 
 # Not part of rasterrocket's releases: the version stays that of the

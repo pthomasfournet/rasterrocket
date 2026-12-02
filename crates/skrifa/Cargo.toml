@@ -51,7 +51,7 @@ once_cell = { version = "1.21.4", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-font-test-data = { path = "../font_test_data" }
+font-test-data = "=0.10.1"
 read-fonts = { version = "0.46.0", path = "../read_fonts", features = [
     "scaler_test",
     "serde",

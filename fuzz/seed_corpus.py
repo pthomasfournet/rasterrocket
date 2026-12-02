@@ -26,6 +26,7 @@ start-up as an ODR violation.
 
 import argparse
 import hashlib
+import json
 import pathlib
 import re
 import sys
@@ -492,15 +493,28 @@ def camera_seeds(out: pathlib.Path) -> None:
 
 def font_seeds(out: pathlib.Path) -> None:
     """Write `fuzz_font` seeds.  Selector: [face_index, size]."""
-    for pattern in (
-        "crates/font/src/tests/data/*",
-        "crates/font_test_data/test_data/ttf/*",
-        "crates/font_test_data/test_data/ttc/*",
-        "crates/font_test_data/test_data/type1/*",
-    ):
-        for f in committed(pattern):
-            if f.suffix.lower() in FONT_SUFFIXES:
-                write(out, "fuzz_font", bytes([0, 24]) + f.read_bytes())
+    fonts = committed("crates/font/src/tests/data/*") + committed("tests/fixtures/fonts/*")
+    upstream = font_test_data_dir()
+    for sub in ("ttf", "ttc", "type1"):
+        found = sorted(f for f in (upstream / sub).glob("*") if f.is_file())
+        if not found:
+            sys.exit(f"no font-test-data files in {upstream / sub}")
+        fonts += found
+    for f in fonts:
+        if f.suffix.lower() in FONT_SUFFIXES:
+            write(out, "fuzz_font", bytes([0, 24]) + f.read_bytes())
+
+
+def font_test_data_dir() -> pathlib.Path:
+    """Return the `test_data` directory of the `font-test-data` crate the
+    font forks' tests depend on, as Cargo resolved it."""
+    meta = run_checked(
+        ["cargo", "metadata", "--format-version", "1", "--manifest-path", str(ROOT / "Cargo.toml")]
+    )
+    for package in json.loads(meta)["packages"]:
+        if package["name"] == "font-test-data":
+            return pathlib.Path(package["manifest_path"]).parent / "test_data"
+    sys.exit("font-test-data is not in the workspace's dependency graph")
 
 
 def filter_seeds(out: pathlib.Path) -> None:

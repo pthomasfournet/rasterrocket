@@ -348,7 +348,7 @@ fn characters_outside_the_cjk_collections_are_drawn_through_their_block_font() {
 }
 
 /// The Ahem test font, every glyph a full-em square.
-const AHEM: &[u8] = include_bytes!("../../font_test_data/test_data/ttf/ahem.ttf");
+const AHEM: &[u8] = include_bytes!("../../../tests/fixtures/fonts/ahem.ttf");
 
 /// The dark pixels of a text field showing `XXX` in an embedded `Ahem`
 /// composite font with the `Identity-H` encoding and no `ToUnicode` map,

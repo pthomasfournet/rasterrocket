@@ -15,8 +15,8 @@ release). It is not published and changes are not sent upstream.
 - `Cargo.toml`: `rust-version` is inherited from the workspace (1.100), so
   every crate of the repository builds with the same minimum toolchain;
   the other workspace-inherited fields and dependencies are resolved to
-  values; `publish = false`; `font-test-data` points at the copy in
-  `crates/font_test_data` (same upstream commit). The benchmarks and their
+  values; `publish = false`; `font-test-data` is the registry release `=0.10.1`
+  (the test data of the upstream base). The benchmarks and their
   `criterion` / `rand` dev-dependencies are removed.
   `[package.metadata.release] release = false` keeps the crate out of
   `cargo release`, so its version stays that of the upstream base. A

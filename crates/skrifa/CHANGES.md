@@ -16,8 +16,8 @@ release). It is not published and changes are not sent upstream.
   every crate of the repository builds with the same minimum toolchain;
   the other workspace-inherited fields and dependencies are resolved to
   values; `publish = false`; `read-fonts` is the fork in
-  `crates/read_fonts` and `font-test-data` the copy in
-  `crates/font_test_data`.
+  `crates/read_fonts` and `font-test-data` the registry release
+  `=0.10.1`.
   `[package.metadata.release] release = false` keeps the crate out of
   `cargo release`, so its version stays that of the upstream base. A
   `[lints.clippy]` table allows `needless_return_with_question_mark` and

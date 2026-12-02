@@ -6,7 +6,6 @@
 crates/rav1d/** linguist-vendored
 crates/read_fonts/** linguist-vendored
 crates/skrifa/** linguist-vendored
-crates/font_test_data/** linguist-vendored
 crates/harfrust/** linguist-vendored
 crates/zune_jpeg/** linguist-vendored
 crates/jpeg2000/** linguist-vendored

@@ -1431,8 +1431,8 @@ allocated (`ValidationError::ImageTooLarge`).
 Local forks of the font-parsing crates, vendored like `crates/jpeg2000`: not
 published, not released by `cargo release`, never sent upstream, base recorded
 in each `UPSTREAM.toml`, every local change listed in each `CHANGES.md`.
-`crates/font_test_data` is a copy of upstream's test fonts, with the small
-build changes its `Cargo.toml` header lists, so both upstream test suites run (`cargo test -p read-fonts -p skrifa`). The local
+Their test suites take upstream's test fonts from the `font-test-data`
+crate (pinned to the release of the forks' base), so both run (`cargo test -p read-fonts -p skrifa`). The local
 changes make embedded PDF font programs load where upstream rejected them
 (Type 1 programs with an unknown `/Encoding`, a `%!PS-Adobe-3.0
 Resource-Font` header or single-token procedures such as `{3}`; sfnt
