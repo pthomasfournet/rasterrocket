@@ -17,6 +17,7 @@ mod lexer;
 mod linearization;
 mod madvise;
 mod object;
+mod object_cache;
 mod objstm;
 mod page_tree;
 #[cfg(test)]

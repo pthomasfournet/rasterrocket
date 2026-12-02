@@ -853,7 +853,8 @@ rasterrocket parses untrusted PDF and comic-archive input. Its hardening posture
   cap, a per-page bitmap byte budget and a per-image decode budget (see
   [Size limits](docs/cli-reference.md#size-limits)); decoded object streams
   are cached under a 256 MiB budget with a bounded allowance for decoding
-  evicted ones again, and a stream with neither a correct `/Length` nor a
+  evicted ones again, the undecoded bodies of parsed stream objects are kept
+  under a 128 MiB budget, and a stream with neither a correct `/Length` nor a
   terminator of its own ends before the next object, so a small file cannot claim time or memory quadratic in its size. Release builds use
   `panic = "abort"`, so a panic would end the process; the fuzz targets
   exist to keep the renderer from reaching one.

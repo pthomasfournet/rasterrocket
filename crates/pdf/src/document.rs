@@ -7,10 +7,9 @@
 //! memory.
 
 use std::{
-    collections::HashMap,
     path::Path,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -25,6 +24,7 @@ use crate::{
     error::PdfError,
     linearization::LinearizationHints,
     object::{MAX_OBJECT_NUMBER, Object, ObjectId, parse_indirect_object},
+    object_cache::ObjectCache,
     objstm::ObjStmCache,
     repair::scan_objects,
     stream::decode_stream,
@@ -171,8 +171,9 @@ pub struct Document {
     /// document's lifetime.  A reference resolves by number alone: one whose
     /// generation differs from the entry's still reaches that object rather
     /// than null (§7.3.10), since writers emit such references in files that
-    /// display correctly elsewhere.
-    cache: Mutex<HashMap<u32, Arc<Object>>>,
+    /// display correctly elsewhere.  Stream objects, which hold their
+    /// bodies, are kept within a byte budget.
+    cache: ObjectCache,
     /// Object-stream decompression cache (shared across threads).
     objstm: ObjStmCache,
     /// Catalogue object ID, resolved once from the trailer.
@@ -426,7 +427,7 @@ impl Document {
             data,
             base,
             xref,
-            cache: Mutex::new(HashMap::new()),
+            cache: ObjectCache::default(),
             objstm: ObjStmCache::new(),
             catalog_id: OnceLock::new(),
             pages_root_id: OnceLock::new(),
@@ -547,27 +548,13 @@ impl Document {
                     detail: "above the largest object number and no direct page-tree node".into(),
                 });
         }
-        {
-            // Poison recovery: a previous panic while holding the lock left the
-            // mutex poisoned. The cache is just a memo of immutable parses, so
-            // the inner state is safe to keep using.
-            let guard = self
-                .cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(obj) = guard.get(&id.0) {
-                return Ok(Arc::clone(obj));
-            }
+        if let Some(obj) = self.cache.get(id.0) {
+            return Ok(obj);
         }
-
         let obj = self.parse_object_uncached(id, depth)?;
-        let arc = Arc::new(self.with_direct_filters(obj, depth));
-        let _ = self
+        Ok(self
             .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.0, Arc::clone(&arc));
-        Ok(arc)
+            .insert(id.0, self.with_direct_filters(obj, depth)))
     }
 
     /// The value of type `T` derived from object `id`, computed by `make` on

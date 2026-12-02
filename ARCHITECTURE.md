@@ -423,6 +423,12 @@ cached as `Arc<Object>`.
   every position in the file. `read_xref` returns that base with the table
   and `Document::body()` exposes the file from the header on, so offsets
   are applied as written.
+- **Parsed objects** (`object_cache.rs`). An object is parsed once and kept
+  by number. A stream object holds a copy of its undecoded body, so stream
+  objects are kept within 128 MiB of bodies (256 bytes charged for each
+  besides): past it the streams parsed first are dropped and parsed again
+  when next read, and a stream whose body alone exceeds it is not kept. An
+  object handed out lives as long as its holder.
 - **Object streams** (`objstm.rs`). Decoded containers are cached under a
   256 MiB aggregate budget, least recently used first out; an evicted
   container is decoded again within an allowance of four budgets (1 GiB),
