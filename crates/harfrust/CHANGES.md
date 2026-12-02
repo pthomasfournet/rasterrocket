@@ -30,7 +30,7 @@ read-fonts 0.46), and the two are rebased together.
 
 - Upstream's test suite (`harfrust/tests`, about 6 000 shaping cases with
   their fonts) is not vendored. The unit tests are, and some embed fonts
-  from outside `src` (13 files, about 1 MB): the ten they read from
+  from outside `src` (16 files, about 1 MB): the thirteen they read from
   upstream's `tests/fonts` are copied to the same paths, and
   `Roboto-Regular.ttf` and `NotoSansDevanagari-Regular.ttf` (upstream
   `benches/fonts`) and one fuzzer case (upstream `fuzz/corpus/fuzz_shape`)
@@ -152,3 +152,77 @@ Ported:
   upstream wrote it, with its unit tests, which read the already copied
   `TestMORXOne.ttf`, except that the comment on the class-count bound in
   `collect_second_glyphs` states the bound without naming another shaper.
+
+## Upstream review (2026-12-02)
+
+Upstream history after `f33cff93f` through `8343c3229` (2026-11-29, after
+the 0.16.2 release; 92 commits to `harfrust/` and the WASM shaper merge
+431ff1f) was reviewed; the base in `UPSTREAM.toml` is unchanged.  Each
+change was cherry-picked onto `f33cff93f` in upstream's order and its
+`src` diff applied here, one commit of ours per upstream commit or tight
+group, each message naming the upstream commits.  Upstream's test suite
+stays unvendored; the unit tests come with the changes, and the fonts
+they read are copied to the same paths: `in-house/kern-format1.ttf`,
+`in-house/e671efb00d233d04699b796e0495015fa4e73335.ttf` and
+`rb_custom/kerx-stream-20.ttf`.
+
+Ported:
+
+- Budget and hardening: 88353a0 (stch repeat count capped at
+  STCH_MAX_GLYPHS, with 786eaef and a32e072, the stretch alignment it
+  completes), a4869b9 and e1ce865 (AAT state machines charge only
+  non-advancing transitions; non-advancing contextual and ligature
+  actions charged), e796db9 (appended positions zeroed, a failed `sync`
+  retires its separate output), 8343c32 (AAT chain and subtable counts
+  honoured; failed kerx pair searches resume after the skipped glyphs),
+  ce4ac2f (an empty buffer is not shaped), and last 8353c0e (skipped
+  glyphs charged 1/32 of a unit; allowance 65 536 units per character,
+  floor 524 288, length allowance 512 glyphs per character).  Until
+  8353c0e, 8343c32's unit test runs with a budget of one unit per
+  skipped glyph; 8353c0e restores upstream's.  Measured before and after
+  8353c0e (its commit message has the figures): runs of 100 000
+  combining marks on Noto Devanagari and Arabic faces and ordinary prose
+  shape within 3 % of the previous time, none failing; upstream's
+  reduced Duployan font, which failed before, shapes; a crafted font
+  that spends the budget does about 5.7 times the work before failing.
+  Only substitute faces are shaped here, never a font from a PDF.
+- Correctness: fb6d84b, 49e31a9, 80f90b8, e95208d, 44e854e, cebda62,
+  cf4364f, 3a0bb8e, eaf6f8f, bee3b44, e36f0c3, 4b42b18, 5f836ad,
+  34db6d6, d0eb2d2, e0cb96d, e0106ee, b45582c, 2c22846, 369701d,
+  de59900, ee082a4, 02f8662, 7b42d29, 8c60cb3, 250d96f, 7704b06,
+  3ad4765, f86cdc9, f37f2cb, b773904.  7704b06's unit test sits after
+  the fork's own `set_masks` test.
+- Performance: ff63c58, 61f4e16, 1da9342, 363916c, dc8202f, 05f3212,
+  5d9c7ee, 222ae5d, 0e49332.
+- e1cb502: the Unicode License v3 is shipped as `LICENSE-UNICODE` (a
+  copy of upstream's root file, which upstream links from the crate)
+  and named in `README.md` and the `Cargo.toml` header.
+
+Covered: e8ac5da and eb66dff (kerx contour-point attachment added and
+removed again) net to nothing.
+
+Not applicable:
+
+- The WASM shaper (149e8b4, 30fea9a, 7eb626a, dda60c6, 19e2f80,
+  c9a8c59, ebbf13e, 2220ac8, 2ac47ed, 79f82be, 9ebc646, 3c23fdf,
+  f873229, 0c894df, 7a8f04f, 1cdc7cf, 6b4a665, 57d5c14, 1fd7981,
+  173d9ec, f7aabe4, 6c8cbe9, 02bfc4f, 4e4a12e, f60e027, 9d83ae3,
+  5e5ae49, 843e9f1 and the merge 431ff1f): adds `wasmi` and a shaper
+  choice to `ShapeOptions`; no font with a `Wasm` table is shaped here.
+  ce4ac2f of that series is ported above.
+- C API: 0d95be9, 84c039b (`harfrust_capi` is not vendored).
+- 9849d82: speeds up the `tracing` feature's message callbacks, a
+  feature no crate of the workspace enables.
+- ac7eac5, 3df56a8, 38c97a4, 1bbbf5b: plan caching keyed by resolved
+  language systems; shaping here sets no language and keeps its own
+  plan cache.
+- 38340b5: a configurable not-found glyph; nothing here sets one.
+- 5c6e575, 97357d9, 63daabc: shaping-suite regeneration (suite not
+  vendored).
+- bc38b4e: upstream's 0.16.2 release.
+
+Later than the range: 83ce296 (language tag length limit, with C API
+changes) and 88a044e (WASM debug messages) come after `8343c3229` and
+are left for the next review.
+
+Rejected: none.
