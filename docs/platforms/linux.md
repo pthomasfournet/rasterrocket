@@ -24,17 +24,17 @@ Raphael iGPU, which now runs Windows. Other hardware is untested; see
 ## Install
 
 ```bash
-sudo apt install build-essential nasm   # the C linker and, on x86, the assembler (Debian, Ubuntu)
+sudo apt install build-essential   # the C linker (Debian, Ubuntu)
 git clone https://github.com/pthomasfournet/rasterrocket
 cd rasterrocket
 cargo build --release -p rasterrocket-cli
 ```
 
 You also need Rust 1.100 or newer, from [rustup.rs](https://rustup.rs). The
-binary is `target/release/rrocket`. `nasm` assembles the x86 kernels of the
-AV1 decoder behind AVIF comic pages; an arm64 build does not use it, and
-`--no-default-features --features bundled-fonts` builds without those
-kernels on any CPU.
+binary is `target/release/rrocket`. `--features av1-asm` adds the assembly
+kernels of the AV1 decoder behind AVIF comic pages (about six times faster;
+a damaged picture can decode differently per CPU); on x86 they need `nasm`
+(`sudo apt install nasm`), an arm64 build assembles them with the C compiler.
 
 ## GPU
 

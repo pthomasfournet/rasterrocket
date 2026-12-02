@@ -404,11 +404,11 @@ The CLI crate forwards each of these feature names to the library.
 ### Dependencies
 
 **To build:** a Rust toolchain (1.100 or newer, edition 2024), the platform's C linker
-(`build-essential` on Debian/Ubuntu, the Xcode Command Line Tools on macOS) and, on x86,
-the `nasm` assembler (`nasm` on Debian/Ubuntu and in Homebrew), which assembles the AV1
-decoder's kernels for AVIF comic pages; arm64 builds assemble theirs with the C compiler.
-`--no-default-features --features bundled-fonts` builds without those kernels and without
-`nasm`, with a slower AVIF decode. The CPU build
+(`build-essential` on Debian/Ubuntu, the Xcode Command Line Tools on macOS).
+`--features av1-asm` adds the AV1 decoder's assembly kernels for AVIF comic pages (about six
+times faster; a damaged picture can decode differently per CPU), which on x86 need the `nasm`
+assembler (`nasm` on Debian/Ubuntu and in Homebrew); arm64 builds assemble them with the C
+compiler. The CPU build
 needs nothing else; the GPU features add the CUDA 13 toolkit or the Vulkan SDK (`slangc`),
 and the GPU crate's `d3d12` feature slangc 2026.20 and DXC 1.9.2609 (install commands in the
 [README](../README.md#build)).

@@ -6,16 +6,15 @@ CUDA and Vulkan features on one machine of our own, with an RTX 2080 SUPER
 second one, with an RTX 5070, an AMD Radeon iGPU and WARP (see [Windows](#windows)). The BSDs are not tested, and no CI
 job covers them. The code has no Linux-only dependency in its render path: it is
 Rust, plus two C libraries that `cargo` builds, libdeflate for compression
-and mimalloc, the command-line tool's allocator, and, on x86, the AV1
-decoder's assembly kernels, which need `nasm`. It is expected to build on
+and mimalloc, the command-line tool's allocator (the AV1 decoder's
+assembly kernels, which need `nasm` on x86, are opt-in). It is expected to build on
 the BSDs wherever Rust and a C compiler are available, but expected is not
 tested. Please report what you find.
 
 ## FreeBSD, OpenBSD, NetBSD
 
-- **Build:** as on [Linux](linux.md), with the system C compiler and, on
-  x86, `nasm` (or `--no-default-features --features bundled-fonts`, which
-  drops the assembly kernels).
+- **Build:** as on [Linux](linux.md), with the system C compiler (and, on
+  x86, `nasm` for `--features av1-asm`).
 - **Fonts:** searched in `/usr/local/share/fonts`, where the ports and
   packages install them, as well as `~/.fonts`, `~/.local/share/fonts`, and
   any directory named by `RROCKET_FONT_DIR`.
@@ -39,10 +38,9 @@ tested. Please report what you find.
   the GPU-page and ICC parity suites on the pinned WARP software adapter;
   its build needs slangc 2026.20 and DXC 1.9.2609.
 - **Build:** with the MSVC toolchain from `rustup`, the Visual Studio
-  Build Tools and, on x86-64, `nasm` on `PATH` (`choco install nasm`; the
-  installer leaves it in `C:\Program Files\NASM`) for the AV1 decoder's
-  kernels; `--no-default-features --features bundled-fonts` builds without
-  them.
+  Build Tools; `--features av1-asm` (the AV1 decoder's assembly kernels)
+  also needs, on x86-64, `nasm` on `PATH` (`choco install nasm`; the
+  installer leaves it in `C:\Program Files\NASM`).
 - **Fonts:** searched in `C:/Windows/Fonts`. Fonts installed for one user
   only (`%LOCALAPPDATA%\Microsoft\Windows\Fonts`) are not searched yet; name
   that directory with `RROCKET_FONT_DIR`.

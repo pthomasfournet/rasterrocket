@@ -30,10 +30,11 @@ vulkan           = ["pdf_raster/vulkan"]
 d3d12            = ["pdf_raster/d3d12"]
 gpu-validation   = ["pdf_raster/gpu-validation"]
 # Bundled Noto fallback faces; on by default, off with --no-default-features.
-default          = ["bundled-fonts", "av1-asm"]
+default          = ["bundled-fonts"]
 bundled-fonts    = ["pdf_raster/bundled-fonts"]
-# Assembly kernels of the AV1 decoder behind AVIF comic pages; on by default.
-# An x86 build with it needs the nasm executable.
+# Assembly kernels of the AV1 decoder behind AVIF comic pages; off by
+# default (see the comic crate's feature).  An x86 build with it needs the
+# nasm executable.
 av1-asm          = ["comic/av1-asm"]
 
 [dependencies]

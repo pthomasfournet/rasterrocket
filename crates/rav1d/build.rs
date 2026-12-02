@@ -242,13 +242,6 @@ mod asm {
             #[cfg(feature = "bitdepth_16")]
             x86_64_bpc16,
         ][..];
-        let arm_all = &[
-            arm_generic,
-            #[cfg(feature = "bitdepth_8")]
-            arm_bpc8,
-            #[cfg(feature = "bitdepth_16")]
-            arm_bpc16,
-        ][..];
         let arm64_all = &[
             arm_generic,
             arm_dotprod,
@@ -263,7 +256,12 @@ mod asm {
         let asm_file_names = match arch {
             Arch::X86(ArchX86::X86_32) => x86_all,
             Arch::X86(ArchX86::X86_64) => x86_64_all,
-            Arch::Arm(ArchArm::Arm32) => arm_all,
+            Arch::Arm(ArchArm::Arm32) => {
+                panic!(
+                    "the \"asm\" feature has no 32-bit ARM kernels in this fork; \
+                     build without it"
+                )
+            }
             Arch::Arm(ArchArm::Arm64) => arm64_all,
         };
 

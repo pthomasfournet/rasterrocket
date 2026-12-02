@@ -105,14 +105,15 @@ jobs:
       - name: Test vendored JPEG decoder (upstream suite + fork tests)
         run: cargo test -p zune-jpeg --release
 
-      # The fork's own tests; its use by the comic crate is tested there.
-      # The second command keeps the build without assembly, which needs no
-      # nasm, compiling.
-      - name: Test vendored AV1 decoder, check it without assembly
+      # The fork's own tests (its default build has the assembly); its use
+      # by the comic crate is tested there.  The CLI's opt-in assembly
+      # build is checked, and the comic tests run with it.
+      - name: Test vendored AV1 decoder; check the CLI with its assembly
         run: |
           cargo test -p rav1d --release --lib
           cargo check -p rav1d --no-default-features --features bitdepth_8,bitdepth_16
-          cargo check -p rasterrocket-cli --no-default-features --features bundled-fonts
+          cargo check -p rasterrocket-cli --features av1-asm
+          cargo test -p rasterrocket-comic --features av1-asm
 
       - name: Test rasterrocket-cli (argument handling, end-to-end runs of the binary)
         run: cargo test -p rasterrocket-cli
@@ -361,7 +362,9 @@ jobs:
 
       - name: Test rasterrocket-color, -encode, -comic (AV1 assembly kernels)
         if: runner.os == 'Windows'
-        run: cargo test -p rasterrocket-color -p rasterrocket-encode -p rasterrocket-comic
+        run: |
+          cargo test -p rasterrocket-color -p rasterrocket-encode -p rasterrocket-comic
+          cargo test -p rasterrocket-comic --features av1-asm
 
       # As in the CPU-only job: test executables stay out of the cache.
       - name: Drop test executables from the build cache

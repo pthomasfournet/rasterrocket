@@ -16,9 +16,9 @@ on one A-series machine only; M-series Macs are untested (see
   render, benchmark or GPU result here comes from an M-series chip.
 - **Intel Macs:** the x86-64 code paths (AVX2, with a scalar fallback) are
   the ones every Linux PC uses, but they are not tested on macOS. An Intel
-  build also needs the `nasm` assembler (`brew install nasm`) for the AV1
-  decoder's kernels; Apple-silicon builds assemble theirs with the Xcode
-  tools.
+  build with `--features av1-asm` also needs the `nasm` assembler
+  (`brew install nasm`) for the AV1 decoder's kernels; Apple-silicon builds
+  assemble theirs with the Xcode tools.
 
 ## Install
 

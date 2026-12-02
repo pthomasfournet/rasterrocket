@@ -18,9 +18,14 @@ unless the entry says otherwise.
 
 - Kept: the Rust sources (`src/**/*.rs`), the assembly sources the `asm`
   feature builds (`src/x86/*.asm`, `src/ext/x86/x86inc.asm`,
-  `src/arm/**/*.S` and the header they include, `src/arm/asm-offsets.h`),
-  `build.rs`, `COPYING`, `README.md`, `THANKS.md`, and `doc/PATENTS` as
-  `PATENTS`.
+  `src/arm/asm.S`, `src/arm/64/*.S` and the header they include,
+  `src/arm/asm-offsets.h`), `build.rs`, `COPYING`, `README.md`,
+  `THANKS.md`, and `doc/PATENTS` as `PATENTS`.
+
+- Removed: the 32-bit ARM assembly (`src/arm/32/`, 31,143 lines), for a
+  target the workspace does not support.  `build.rs` stops with a message
+  when the `asm` feature is enabled for 32-bit ARM; the Rust kernels serve
+  that target.
 
 - Left out, none of it part of the library build: the C sources and headers
   of dav1d the port was made from (`*.c`, `*.h`, the `ppc`, `riscv`,
