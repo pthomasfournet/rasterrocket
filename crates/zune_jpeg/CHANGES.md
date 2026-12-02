@@ -213,6 +213,12 @@ unless the entry says otherwise.
   20.4 → 19.8 G user cycles (−2.7 %), corpus-08 and -09 (pages 1–60)
   −0.5 %; page hashes identical.
 
+- The AVX-512 tests' feature check (`supported` in each `tests` module)
+  goes through the repository's `tests/support/simd_tier.rs`, included as
+  the test-only module `simd_tier` (`lib.rs`): a CPU without the features
+  prints a skip line naming the test, and under `RR_REQUIRE_SIMD=1` a skip
+  for a feature `/proc/cpuinfo` lists fails the test.
+
 - **`JpegDecoder::adobe_transform` and `JpegDecoder::set_input_colorspace`
   (new API): the APP14 transform, and an input colour space chosen by the
   caller.** `adobe_transform` returns the colour transform of the stream's

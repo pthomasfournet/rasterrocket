@@ -676,6 +676,13 @@ mod tests {
 
     // ── movdir64b tests ───────────────────────────────────────────────────────
 
+    /// Whether the CPU has `movdir64b`, through
+    /// [`tier_present`](crate::simd::simd_tier::tier_present) for `test`.
+    #[cfg(target_arch = "x86_64")]
+    fn movdir64b_present(test: &str) -> bool {
+        crate::simd::simd_tier::tier_present(test, &[("movdir64b", has_movdir64b())])
+    }
+
     /// `dispatch_rgb8_large` exercises count > `MOVDIR64B_THRESHOLD_PX` so the
     /// movdir64b path (or AVX2 on machines without movdir64b) is selected.
     #[cfg(target_arch = "x86_64")]
@@ -757,7 +764,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn movdir64b_fills_match_scalar_at_every_phase() {
-        if !has_movdir64b() {
+        if !movdir64b_present("movdir64b_fills_match_scalar_at_every_phase") {
             return;
         }
         let color = [3u8, 7, 11];
@@ -781,7 +788,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn movdir64b_rgb8_matches_scalar() {
-        if !has_movdir64b() {
+        if !movdir64b_present("movdir64b_rgb8_matches_scalar") {
             return;
         }
         let color = [11u8, 22, 33];
@@ -799,7 +806,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn movdir64b_gray8_matches_scalar() {
-        if !has_movdir64b() {
+        if !movdir64b_present("movdir64b_gray8_matches_scalar") {
             return;
         }
         let count = 512usize;
@@ -816,7 +823,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn movdir64b_rgb8_odd_count() {
-        if !has_movdir64b() {
+        if !movdir64b_present("movdir64b_rgb8_odd_count") {
             return;
         }
         let color = [3u8, 7, 11];
@@ -833,7 +840,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn movdir64b_gray8_odd_count() {
-        if !has_movdir64b() {
+        if !movdir64b_present("movdir64b_gray8_odd_count") {
             return;
         }
         let count = 259usize;

@@ -229,8 +229,16 @@ mod tests {
     use super::super::scalar;
     use super::*;
 
-    fn supported() -> bool {
-        is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw")
+    /// Whether the CPU has the kernels' features, through
+    /// [`tier_present`](crate::simd_tier::tier_present) for `test`.
+    fn supported(test: &str) -> bool {
+        crate::simd_tier::tier_present(
+            test,
+            &[
+                ("avx512f", is_x86_feature_detected!("avx512f")),
+                ("avx512bw", is_x86_feature_detected!("avx512bw")),
+            ],
+        )
     }
 
     /// `n` pseudo-random samples in 0–255.
@@ -250,7 +258,7 @@ mod tests {
     /// to 300 samples.
     #[test]
     fn matches_scalar_and_avx2() {
-        if !supported() {
+        if !supported("upsampler::avx512::matches_scalar_and_avx2") {
             return;
         }
         for width in 3..=300 {

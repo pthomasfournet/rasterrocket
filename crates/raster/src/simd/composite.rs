@@ -643,7 +643,13 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn avx512_tier_matches_scalar_at_every_length() {
-        if !is_x86_feature_detected!("avx512bw") || !is_x86_feature_detected!("avx512vl") {
+        if !crate::simd::simd_tier::tier_present(
+            "avx512_tier_matches_scalar_at_every_length",
+            &[
+                ("avx512bw", is_x86_feature_detected!("avx512bw")),
+                ("avx512vl", is_x86_feature_detected!("avx512vl")),
+            ],
+        ) {
             return;
         }
         // SAFETY: avx512bw + avx512vl confirmed present above.

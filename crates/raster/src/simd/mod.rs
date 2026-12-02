@@ -19,6 +19,9 @@
 pub(crate) mod blend;
 pub(crate) mod composite;
 pub(crate) mod glyph_unpack;
+#[cfg(all(test, target_arch = "x86_64"))]
+#[path = "../../../../tests/support/simd_tier.rs"]
+mod simd_tier;
 
 pub use blend::{blend_solid_gray8, blend_solid_rgb8};
 pub use composite::composite_aa_rgb8_opaque;

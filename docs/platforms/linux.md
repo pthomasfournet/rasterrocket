@@ -14,7 +14,10 @@ Raphael iGPU, which now runs Windows. Other hardware is untested; see
   (CUDA, nvJPEG, nvJPEG2000, NPP, VA-API, Vulkan; nothing is linked or run
   against the CUDA or VA-API libraries) and runs the Vulkan backend's tests
   and the GPU-page, ICC and image-cache parity tests on lavapipe, Mesa's
-  software Vulkan device. On arm64 (`ubuntu-24.04-arm`)
+  software Vulkan device. The hosted x86-64 runner's CPU varies and may
+  lack AVX-512 and `movdir64b`: the CPU-only job prints which it has and
+  runs those tiers' kernel tests only where it has them (see
+  ARCHITECTURE.md, "Key platform facts"). On arm64 (`ubuntu-24.04-arm`)
   it runs clippy and the tests of the NEON code paths; that runner is the
   only aarch64 Linux machine tested (no Raspberry Pi, Graviton or other
   arm64 server). A separate workflow

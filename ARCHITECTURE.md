@@ -1686,6 +1686,16 @@ Intel i7-8700K (the AVX2 and SSE tiers; no AVX-512) and an Apple A18 Pro
 (NEON), plus CI's GitHub-hosted runners. See the README's
 [Tested hardware](README.md#tested-hardware).
 
+The hosted x86-64 runners' CPU varies from run to run, and none is
+guaranteed to have AVX-512 or `movdir64b`. The CPU-only job prints the
+runner's CPU model and which of `avx512f`, `avx512bw`, `avx512vl`,
+`avx512vbmi` and `movdir64b` its `/proc/cpuinfo` lists, then runs the
+kernel tests of those tiers with their skip lines shown. Under
+`RR_REQUIRE_SIMD=1`, which that job sets, a kernel test that would skip
+for a feature `/proc/cpuinfo` lists fails (`tests/support/simd_tier.rs`),
+so a runner with a tier cannot pass without running its tests; a run on a
+runner without it says nothing about that tier.
+
 **x86-64 (Intel consumer)**
 - AVX2 is the ceiling on all Alder/Raptor/Arrow Lake. AVX-512 is architecturally
   disabled on Arrow Lake; disabled by microcode on Raptor. No current Intel consumer

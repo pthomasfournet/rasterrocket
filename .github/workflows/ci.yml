@@ -35,6 +35,9 @@ jobs:
       # About fifty integration-test binaries are linked; line tables keep
       # panic backtraces readable at half the size of full debug info.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # A SIMD kernel test that would skip for a CPU feature /proc/cpuinfo
+      # lists fails (tests/support/simd_tier.rs).
+      RR_REQUIRE_SIMD: "1"
     steps:
       - uses: actions/checkout@v6
 
@@ -82,6 +85,21 @@ jobs:
 
       - name: Test rasterrocket-render (full unit suite — SIMD dispatch, fill, blend, popcnt)
         run: cargo test -p rasterrocket-render --lib
+
+      # The hosted runners' CPU varies: some have AVX-512, few if any
+      # movdir64b.  The kernel tests of those tiers return early without
+      # them; this step shows the CPU, the tiers it has, and each test's
+      # skip line.  A skip for a feature the CPU lists fails (RR_REQUIRE_SIMD).
+      - name: AVX-512 and movdir64b kernel tests on this runner's CPU
+        run: |
+          grep -m1 '^model name' /proc/cpuinfo
+          for flag in avx512f avx512bw avx512vl avx512vbmi movdir64b; do
+            if grep -qw "$flag" /proc/cpuinfo; then echo "$flag: present"; else echo "$flag: absent"; fi
+          done
+          bash scripts/ci_test_ran.sh cargo test -p rasterrocket-render --lib -- avx512 movdir64b --nocapture
+          bash scripts/ci_test_ran.sh cargo test -p rasterrocket-color --lib -- avx512 --nocapture
+          bash scripts/ci_test_ran.sh cargo test -p rasterrocket --lib -- avx512 --nocapture
+          bash scripts/ci_test_ran.sh cargo test -p zune-jpeg --release --lib -- avx512 --nocapture
 
       # Every unit test of the GPU crate that needs no device, the image
       # cache's CPU side included.
