@@ -15,6 +15,9 @@ pub fn shape(
     if buffer.content_type == Some(ContentType::Glyphs) {
         return Err(ShapeError::AlreadyShaped);
     }
+    if buffer.is_empty() {
+        return Ok(());
+    }
     if let Some(plan) = options.plan {
         shape_with_font(plan, font, buffer, options.features, options.point_size)
     } else {
