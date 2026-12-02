@@ -459,7 +459,7 @@ fn tabulated<const N: usize>(
 /// The ICC-absolute conversion to `space` of the gray matrix/TRC
 /// `profile`, whose PCS scale is `scale` (`D50 / w`): the RGB matrix/TRC
 /// profile with the gray tone curve on every channel and the colorants of
-/// `space` scaled by `w / D50`, which maps the gray `v` on every channel to
+/// the sRGB working space scaled by `w / D50`, which maps the gray `v` on every channel to
 /// the absolute PCS `w · TRC(v)` of `v`.  `None` for a profile that is not
 /// a gray TRC one.
 fn absolute_gray(
@@ -471,8 +471,7 @@ fn absolute_gray(
         .gray_trc
         .as_ref()
         .filter(|_| profile.pcs == moxcms::DataColorSpace::Xyz)?;
-    let mut rgb = ColorProfile::new_srgb();
-    rgb.cicp = None;
+    let mut rgb = WorkingSpace::Srgb.profile();
     rgb.red_trc = Some(trc.clone());
     rgb.green_trc = Some(trc.clone());
     rgb.blue_trc = Some(trc.clone());

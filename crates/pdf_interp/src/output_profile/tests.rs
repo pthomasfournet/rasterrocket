@@ -97,6 +97,65 @@ fn srgb_to_srgb_is_the_identity() {
     }
 }
 
+/// The sRGB working space at 16 bits converts to the sRGB profile whose
+/// colorants are the IEC 61966-2.1 profile's tags, the matrix colours
+/// convert into the space by, with no sample moving more than
+/// [`ROUND_TRIP_LEVELS`]: every gray and 65 536 colours of a fixed
+/// pseudo-random sequence.
+#[test]
+fn sixteen_bit_srgb_round_trips_through_the_srgb_profile() {
+    let colorants = crate::resources::icc_shaper::SRGB_D50_COLORANTS;
+    let mut iec = ColorProfile::new_srgb();
+    iec.cicp = None;
+    let column = |c: usize| moxcms::Xyzd {
+        x: colorants[0][c],
+        y: colorants[1][c],
+        z: colorants[2][c],
+    };
+    iec.red_colorant = column(0);
+    iec.green_colorant = column(1);
+    iec.blue_colorant = column(2);
+    let profile = OutputProfile::from_bytes(iec.encode().expect("encodes")).unwrap();
+    let mut samples: Vec<u16> = (0..=u16::MAX).flat_map(|v| [v; 3]).collect();
+    let mut state = 0x2545_f491_u32;
+    samples.extend((0..3 << 16).map(|_| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        #[expect(clippy::cast_possible_truncation, reason = "the low 16 bits")]
+        let v = state as u16;
+        v
+    }));
+    let width = u32::try_from(samples.len() / 3).unwrap();
+    let mut rgb = Bitmap::<Rgb16>::new(width, 1, 1, false);
+    rgb.row_samples_mut(0).copy_from_slice(&samples);
+    let FinishedCanvas::Rgb16(out) = profile
+        .convert(
+            FinishedCanvas::Rgb16(rgb),
+            WorkingSpace::Srgb,
+            (RenderingIntent::RelativeColorimetric, false),
+            &mut CanvasBuffers::default(),
+        )
+        .unwrap()
+    else {
+        panic!("16-bit RGB")
+    };
+    let moved: Vec<u16> = out
+        .row_samples(0)
+        .iter()
+        .zip(&samples)
+        .map(|(a, b)| a.abs_diff(*b))
+        .collect();
+    let worst = moved.iter().max().copied().unwrap_or(0);
+    assert!(worst <= ROUND_TRIP_LEVELS, "a sample moved {worst} levels");
+}
+
+/// The most a 16-bit sample moves on its round trip through the sRGB
+/// profile ([`sixteen_bit_srgb_round_trips_through_the_srgb_profile`]):
+/// the converter's 16-bit evaluation of the tone curves, the matrix being
+/// one both ways (7 levels measured on x86-64).
+const ROUND_TRIP_LEVELS: u16 = 16;
+
 #[test]
 fn a_gray_profile_converts_to_gray_keeping_alpha() {
     let profile = OutputProfile::from_bytes(gray_bytes()).unwrap();

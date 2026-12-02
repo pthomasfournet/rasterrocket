@@ -74,21 +74,30 @@ impl WorkingSpace {
     /// The space as a matrix/TRC profile described by its tags alone: a
     /// CICP description would let a transform evaluate the standard curve
     /// instead of the tags, which the adjustments of a conversion edit.
+    /// Its colorants are those whose inverse is [`Self::pcs_to_linear`], so
+    /// a conversion out of the space and one into it share one matrix.
     #[must_use]
     pub fn profile(self) -> ColorProfile {
         let mut profile = ColorProfile::new_srgb();
         profile.cicp = None;
-        if self == Self::Wide {
-            let column = |c: usize| Xyzd {
-                x: ROMM_COLORANTS[0][c],
-                y: ROMM_COLORANTS[1][c],
-                z: ROMM_COLORANTS[2][c],
-            };
-            profile.red_colorant = column(0);
-            profile.green_colorant = column(1);
-            profile.blue_colorant = column(2);
-        }
+        let colorants = self.colorants();
+        let column = |c: usize| Xyzd {
+            x: colorants[0][c],
+            y: colorants[1][c],
+            z: colorants[2][c],
+        };
+        profile.red_colorant = column(0);
+        profile.green_colorant = column(1);
+        profile.blue_colorant = column(2);
         profile
+    }
+
+    /// The colorants of the space as columns, D50-adapted.
+    const fn colorants(self) -> Mat3 {
+        match self {
+            Self::Srgb => SRGB_D50_COLORANTS,
+            Self::Wide => ROMM_COLORANTS,
+        }
     }
 
     /// The D50 PCS → linear component matrix of the space.

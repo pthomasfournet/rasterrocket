@@ -282,7 +282,8 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!((plain.red_colorant.x - ColorProfile::new_srgb().red_colorant.x).abs() < 1e-4);
+        let working = WorkingSpace::Srgb.profile();
+        assert!((plain.red_colorant.x - working.red_colorant.x).abs() < 1e-4);
         let ratio = abs.green_colorant.z / plain.green_colorant.z;
         assert!((ratio - D50[2] / 0.7).abs() < 1e-4, "{ratio}");
     }
