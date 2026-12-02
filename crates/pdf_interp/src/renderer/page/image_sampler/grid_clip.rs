@@ -54,6 +54,12 @@ impl GridRow<'_> {
     pub(in crate::renderer::page) fn coverage(&self, dx: u32) -> u8 {
         self.0.coverage(dx as i32)
     }
+
+    /// Whether the clip admits every column of the row with full coverage.
+    #[inline]
+    pub(in crate::renderer::page) const fn is_full(&self) -> bool {
+        matches!(self.0, RowClip::Full)
+    }
 }
 
 #[cfg(test)]

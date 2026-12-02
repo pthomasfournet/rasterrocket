@@ -70,4 +70,4 @@ pub(super) use filter::Filter;
 pub(super) use grid::{GridView, SampleGrid};
 pub(super) use grid_clip::GridClip;
 pub(super) use mask::MaskSampler;
-pub(super) use taps::{BlendedRows, sample_bytes};
+pub(super) use taps::{BlendedRows, SeparableTaps, sample_bytes};

@@ -6,6 +6,8 @@
 //! in integer arithmetic, rounded to nearest; [`BlendedRows`] forms the same
 //! means a row at a time for a separable grid, with identical results.
 
+use std::ops::Range;
+
 use color::{Sample, Wide};
 
 use super::{HALF_SAMPLE, WEIGHT_BITS};
@@ -209,6 +211,21 @@ impl<'a, const N: usize, S: Sample> BlendedRows<'a, N, S> {
 }
 
 impl SeparableTaps {
+    /// The bounding-box columns whose source x lies on the image, when they
+    /// are one run: a row with y taps has taps at exactly these columns.
+    /// `None` when no column lies on the image or the run has a gap.
+    pub(in crate::renderer::page) fn on_image_columns(&self) -> Option<Range<usize>> {
+        let start = self.cols.iter().position(Option::is_some)?;
+        let end = self.cols[start..]
+            .iter()
+            .position(Option::is_none)
+            .map_or(self.cols.len(), |n| start + n);
+        self.cols[end..]
+            .iter()
+            .all(Option::is_none)
+            .then_some(start..end)
+    }
+
     /// Taps of the pixel in bounding-box column `col` of a row whose y taps
     /// are `row`; `None` when the pixel centre falls outside the image.
     #[inline]

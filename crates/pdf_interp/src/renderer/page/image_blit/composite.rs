@@ -6,14 +6,19 @@
 //! their host copy.  A sample buffer is checked against the image's
 //! dimensions before any pixel is read.
 
-use color::Sample;
+use std::ops::Range;
+
+use color::{Pixel, PixelMode, Sample};
+use raster::Bitmap;
 use raster::pipe::ChannelMask;
 
 use super::super::PageRenderer;
 use super::super::canvas::{CanvasKind, blend, with_canvas};
 use super::super::depth::CanvasSample;
 use super::super::image_compositor::ImageCompositor;
-use super::super::image_sampler::{BlendedRows, GridClip, MaskSampler, SampleGrid, sample_bytes};
+use super::super::image_sampler::{
+    BlendedRows, GridClip, MaskSampler, SampleGrid, SeparableTaps, sample_bytes,
+};
 use super::super::pixel_rect::PixelRect;
 use crate::renderer::color::PROCESS_CHANNELS;
 use crate::renderer::gstate::Ctm;
@@ -254,6 +259,22 @@ impl PageRenderer<'_> {
                         RowBlend::Gray(BlendedRows::new(cols))
                     }
                 });
+        // The columns of a draw whose samples reach the canvas unchanged
+        // where the clip admits a whole row: blended a row at a time
+        // (separable, no soft mask), an image rather than a stencil,
+        // composited by coverage alone (no pipe) and with no transfer
+        // function.  On such a row each column on the image has the maximum
+        // alpha, and the coverage blend of a sample at the maximum alpha is
+        // a copy; a column off the image paints nothing.
+        let stored_columns = separable
+            .as_ref()
+            .filter(|_| {
+                !stencil
+                    && compositor.paint.is_none()
+                    && compositor.wide_transfer.is_none()
+                    && rgb_transfer.is_none()
+            })
+            .and_then(SeparableTaps::on_image_columns);
         for dy in grid.y0..grid.y1 {
             let Some(row_clip) = grid_clip.row(dy) else {
                 continue;
@@ -270,6 +291,17 @@ impl PageRenderer<'_> {
                 }
                 _ => RowSamples::PerPixel,
             };
+            if let Some(cols) = stored_columns.clone()
+                && row_clip.is_full()
+                && with_canvas!(&mut self.canvas, |b| store_row(
+                    b,
+                    (grid.x0, dy),
+                    cols,
+                    samples
+                ))
+            {
+                continue;
+            }
             shape.fill(A::ZERO);
             for (((col, dx), out), shape) in (0..)
                 .zip(grid.x0..grid.x1)
@@ -322,6 +354,50 @@ impl PageRenderer<'_> {
                 .paint_row(b, grid.x0, dy, &colours, &shape));
         }
     }
+}
+
+/// Write the samples `cols` of one device row of a draw into row `y` of
+/// `bitmap`, sample `i` at column `x0 + i`, a gray sample as its neutral:
+/// the pixels the coverage blend writes for samples of the maximum alpha.
+/// Columns past the row's end are not written.  Returns `false`, writing
+/// nothing, unless the samples are blended a row at a time and of the
+/// bitmap's depth.
+///
+/// The bitmap is RGB without an alpha plane, the bitmap of the coverage
+/// blend.
+fn store_row<P: Pixel, T: Sample>(
+    bitmap: &mut Bitmap<P>,
+    (x0, y): (u32, u32),
+    cols: Range<usize>,
+    samples: RowSamples<'_, T>,
+) -> bool {
+    debug_assert!(
+        matches!(P::MODE, PixelMode::Rgb8 | PixelMode::Rgb16) && bitmap.alpha_plane().is_none(),
+        "rows are stored only on the bitmap of the coverage blend"
+    );
+    let (row, _, _) = bitmap.row_planes_mut(y);
+    let Some(dst) = row.get_mut((x0 as usize + cols.start) * 3..) else {
+        return true;
+    };
+    match samples {
+        RowSamples::Rgb(rgb) => {
+            let Some(src) = P::Sample::same_depth(rgb[cols].as_flattened()) else {
+                return false;
+            };
+            let n = dst.len().min(src.len());
+            dst[..n].copy_from_slice(&src[..n]);
+        }
+        RowSamples::Gray(gray) => {
+            let Some(src) = P::Sample::same_depth(gray[cols].as_flattened()) else {
+                return false;
+            };
+            for (px, &g) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src) {
+                *px = [g; 3];
+            }
+        }
+        RowSamples::PerPixel => return false,
+    }
+    true
 }
 
 /// The per-row sample cache of a separable image draw, by channel count.
