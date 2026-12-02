@@ -153,11 +153,12 @@ struct WriterState {
     /// (filesystem mtimes drive eviction; the counter avoids a
     /// directory scan on every insert).
     budget: u64,
-    /// Bytes written by *this process* since startup — not a global
-    /// view of the on-disk cache.  Starts at zero on a fresh process
-    /// even when `<root>/` already holds prior data; reconciled by
-    /// `evict_to_fit` on the first budget-exceeding write.  Across
-    /// concurrent processes, budget enforcement is eventual.
+    /// Bytes the cache root holds: measured by the writer thread's
+    /// first pass of `evict_to_fit` (before any write of this tier,
+    /// so data left by earlier sessions and processes counts), then
+    /// advanced by each write and reconciled by every later eviction
+    /// pass.  Across concurrent processes, budget enforcement is
+    /// eventual.
     used_estimate: AtomicU64,
 }
 
@@ -453,12 +454,15 @@ impl Drop for DiskTier {
 /// Drop oldest documents (by directory mtime) until total disk
 /// usage is under budget.  Eviction unit is the doc-id
 /// directory, not individual files — partial-document caches
-/// are wasteful.
+/// are wasteful.  The directory `keep` (the one being written)
+/// is never removed; when it alone exceeds the budget, `entry`,
+/// the file just written there, is removed instead, so the cache
+/// does not grow past the budget through one document.
 ///
 /// Best-effort: filesystem errors during the scan are logged
 /// and the eviction pass returns early; the next write will
 /// retry.
-fn evict_to_fit(state: &WriterState) {
+fn evict_to_fit(state: &WriterState, keep: Option<&Path>, entry: Option<&Path>) {
     if state.budget == 0 {
         return;
     }
@@ -483,6 +487,9 @@ fn evict_to_fit(state: &WriterState) {
         if current <= state.budget {
             break;
         }
+        if keep.is_some_and(|keep| keep == d.path) {
+            continue;
+        }
         if let Err(e) = fs::remove_dir_all(&d.path) {
             log::warn!(
                 "disk-tier: remove_dir_all({}) failed: {e}",
@@ -491,6 +498,18 @@ fn evict_to_fit(state: &WriterState) {
             continue;
         }
         current = current.saturating_sub(d.size_bytes);
+    }
+    if current > state.budget
+        && let Some(entry) = entry
+        && let Ok(meta) = fs::metadata(entry)
+        && fs::remove_file(entry).is_ok()
+    {
+        log::debug!(
+            "disk-tier: {} removed: its document alone exceeds the {} byte budget",
+            entry.display(),
+            state.budget
+        );
+        current = current.saturating_sub(meta.len());
     }
     state.used_estimate.store(current, Ordering::Relaxed);
 }
@@ -502,6 +521,9 @@ fn evict_to_fit(state: &WriterState) {
 /// if the budget was exceeded.  Each `FlushAck` job: ack the
 /// caller (it's a barrier, not a write).
 fn writer_loop(receiver: mpsc::Receiver<WriterMsg>, state: &WriterState, in_flight: &AtomicUsize) {
+    // Measure what earlier sessions left in the root, evicting if it
+    // is over budget, before this tier writes.
+    evict_to_fit(state, None, None);
     // `for msg in receiver` consumes the receiver and runs until
     // the channel is closed (sender dropped).
     for msg in receiver {
@@ -538,7 +560,7 @@ fn writer_loop(receiver: mpsc::Receiver<WriterMsg>, state: &WriterState, in_flig
                     .used_estimate
                     .fetch_add(job.entry_size, Ordering::Relaxed);
                 if state.budget > 0 && state.used_estimate.load(Ordering::Relaxed) > state.budget {
-                    evict_to_fit(state);
+                    evict_to_fit(state, job.final_path.parent(), Some(&job.final_path));
                 }
                 do_decrement();
             }
@@ -1210,6 +1232,74 @@ mod tests {
         );
         assert!(tier.lookup(doc_b, &hash).is_some(), "doc_b should remain");
         assert!(tier.lookup(doc_c, &hash).is_some(), "doc_c just inserted");
+    }
+
+    /// Data an earlier tier left in the root counts against the budget
+    /// of the next: the third document of three, written by a second
+    /// tier, evicts the oldest.
+    #[test]
+    fn the_budget_counts_what_earlier_tiers_wrote() {
+        let dir = tempdir().expect("tempdir");
+        let budget = 2 * (HEADER_LEN as u64 + 16 * 16 * 3) + 8;
+        let pixels = vec![0xCDu8; 16 * 16 * 3];
+        let hash = ContentHash([0xFF; 32]);
+        let (doc_a, doc_b, doc_c) = (DocId([0xA0; 32]), DocId([0xB0; 32]), DocId([0xC0; 32]));
+        for doc in [doc_a, doc_b] {
+            let tier = mk_tier(dir.path(), budget);
+            tier.insert(doc, hash, 16, 16, ImageLayout::Rgb, &pixels);
+            tier.flush();
+            drop(tier);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let tier = mk_tier(dir.path(), budget);
+        tier.insert(doc_c, hash, 16, 16, ImageLayout::Rgb, &pixels);
+        tier.flush();
+        assert!(tier.lookup(doc_a, &hash).is_none(), "the oldest is evicted");
+        assert!(tier.lookup(doc_b, &hash).is_some());
+        assert!(tier.lookup(doc_c, &hash).is_some());
+    }
+
+    /// The document being written is never evicted; once it alone
+    /// exceeds the budget its new entries are dropped instead, and the
+    /// other documents are evicted first.
+    #[test]
+    fn the_document_being_written_is_kept() {
+        let dir = tempdir().expect("tempdir");
+        let budget = 2 * (HEADER_LEN as u64 + 16 * 16 * 3) + 8;
+        let pixels = vec![0xCDu8; 16 * 16 * 3];
+        let (doc_a, doc_b) = (DocId([0xA0; 32]), DocId([0xB0; 32]));
+        let tier = mk_tier(dir.path(), budget);
+        tier.insert(
+            doc_a,
+            ContentHash([1; 32]),
+            16,
+            16,
+            ImageLayout::Rgb,
+            &pixels,
+        );
+        tier.flush();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for n in 1..=3 {
+            tier.insert(
+                doc_b,
+                ContentHash([n; 32]),
+                16,
+                16,
+                ImageLayout::Rgb,
+                &pixels,
+            );
+            tier.flush();
+        }
+        assert!(
+            tier.lookup(doc_a, &ContentHash([1; 32])).is_none(),
+            "the other document goes first"
+        );
+        assert!(tier.lookup(doc_b, &ContentHash([1; 32])).is_some());
+        assert!(tier.lookup(doc_b, &ContentHash([2; 32])).is_some());
+        assert!(
+            tier.lookup(doc_b, &ContentHash([3; 32])).is_none(),
+            "over budget: dropped"
+        );
     }
 
     #[test]
