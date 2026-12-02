@@ -247,6 +247,22 @@ impl<'doc> PageResources<'doc> {
             .as_deref()
     }
 
+    /// The resources in effect as one dictionary: each category
+    /// sub-dictionary that [`Self::resource_subdict`] finds, under its
+    /// key.  A reader that walks resources whole (rather than looking one
+    /// name up) reads this, so it inherits each category as the renderer
+    /// does.
+    #[must_use]
+    pub(crate) fn effective_dictionary(&self) -> Dictionary {
+        let mut resources = Dictionary::new();
+        for category in Category::ALL {
+            if let Some(sub) = self.resource_subdict(category) {
+                resources.set(category.key(), Object::Dictionary(sub.clone()));
+            }
+        }
+        resources
+    }
+
     /// The identity of the font dictionary the named resource (e.g. `b"F1"`)
     /// refers to, with the resource entry itself.
     ///

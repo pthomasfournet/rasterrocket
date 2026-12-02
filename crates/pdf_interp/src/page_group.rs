@@ -108,8 +108,8 @@ fn page_reaches(
         doc,
         visited: HashMap::new(),
     };
-    inherited_resources(doc, page_id).is_some_and(|r| scan.resources_reach(&r, 0, pred))
-        || (annotations && scan.annotations_reach(page, pred))
+    let resources = crate::resources::PageResources::new(doc, page_id).effective_dictionary();
+    scan.resources_reach(&resources, 0, pred) || (annotations && scan.annotations_reach(page, pred))
 }
 
 /// Whether an `ExtGState` names a blend mode other than `Normal`.
@@ -120,12 +120,6 @@ fn sets_blend_mode(gs: DictView<'_>) -> bool {
 /// Whether an `ExtGState` turns stroking or non-stroking overprint on.
 fn sets_overprint(gs: DictView<'_>) -> bool {
     gs.bool(b"OP") == Some(true) || gs.bool(b"op") == Some(true)
-}
-
-/// The `/Resources` of `page_id` or of its nearest ancestor that has one
-/// (ISO 32000-2 §7.7.3.4).
-fn inherited_resources(doc: &Document, page_id: ObjectId) -> Option<Dictionary> {
-    resolve_dict(doc, &doc.get_inherited_page_attr(page_id, b"Resources")?)
 }
 
 /// A walk over resource dictionaries that stops at the first `ExtGState` a
@@ -519,5 +513,28 @@ mod tests {
             )],
         );
         assert!(page_group(&doc, (4, 0)).is_some(), "appearance stream");
+    }
+
+    /// A page whose own `/Resources` has no `ExtGState` takes its parent's
+    /// for the walk as the renderer takes it: the blend mode and the
+    /// overprint that its content can set from there are found.
+    #[test]
+    fn the_walk_inherits_each_resource_category_as_the_renderer_does() {
+        let doc = make_doc_with_objects(&[
+            (
+                4,
+                "<< /Type /Page /Parent 5 0 R /Resources << /Font << >> >> >>".to_owned(),
+            ),
+            (
+                5,
+                "<< /Type /Pages /Kids [4 0 R] /Count 1 /Resources << /ExtGState << \
+                 /D << /BM /Difference >> /O << /OP true >> >> >> >>"
+                    .to_owned(),
+            ),
+        ]);
+        let resources = crate::resources::PageResources::new(&doc, (4, 0));
+        assert!(resources.ext_gstate(b"D").is_some(), "the renderer's rule");
+        assert!(page_group(&doc, (4, 0)).is_some(), "blend mode");
+        assert!(page_uses_overprint(&doc, (4, 0), false), "overprint");
     }
 }
