@@ -184,6 +184,14 @@ wrote them with their tests. The base in `UPSTREAM.toml` is unchanged;
   replaced): on the 224 JBIG2 pages of a 200 dpi book, single-threaded,
   7.6 → 7.1 G user cycles (−7 %), with identical page hashes. The tests
   decode through `PageBitmap::rows`.
+- `ffe54d842` (#1859) A halftone region whose pattern dictionary holds one
+  pattern decodes no gray-scale bitplanes (HBPP = ⌈log₂ 1⌉ = 0, 6.6.5);
+  every grid cell takes pattern 0. It decoded one, reading a plane the
+  data does not hold. Tests: `halftone::single_pattern`,
+  `halftone::single_pattern_mmr`.
+- `113b8f105` (#1894) `integration::register_decoding_hook` registers once
+  under a `std::sync::Once` and reports `false` when `image` already holds
+  a `jbig2` hook.
 
 ## Upstream review (2026-10-30)
 
@@ -211,3 +219,9 @@ private: API changes with no decoding change), #1850 (comments and docs
 trimmed). #1783, first left out as an API change, was brought over on
 2026-11-18 (above): the pixel-by-pixel hand-over it removes cost as much
 as the generic-region decode on the renderer's JBIG2 pages.
+
+On 2026-12-02 it was reviewed through `113b8f105` (2026-11-27, crates.io
+0.4.0). Brought over: #1859 and #1894, above. Covered by this fork: #1858
+(the adaptive-template x offset of a pattern dictionary held in `i16`, for
+patterns wider than 128 pixels; test
+`halftone::patterns_at_least_128_pixels_wide`).

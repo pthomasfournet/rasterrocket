@@ -67,7 +67,7 @@ pub(crate) fn decode_into(
     let bits_per_pixel = (pattern_dict.patterns.len() as u32)
         .saturating_sub(1)
         .checked_ilog2()
-        .map_or(1, |n| n + 1);
+        .map_or(0, |n| n + 1);
 
     // "4) Decode an image GI of size HGW by HGH with HBPP bits per pixel using
     // the gray-scale image decoding procedure as described in Annex C." (6.6.5)

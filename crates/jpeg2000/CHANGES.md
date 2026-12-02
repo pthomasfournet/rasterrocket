@@ -239,6 +239,9 @@ how far upstream history was examined.
   count of zero, is refused with `ValidationError::InvalidComponentMetadata`
   instead of describing samples the decode does not produce. Test:
   `codestream::from_codestream_takes_the_given_channels`.
+- `113b8f105` (#1894): `integration::register_decoding_hook` registers once
+  under a `std::sync::Once` and reports `false` when `image` already holds
+  a `jp2` hook.
 
 ## Upstream review (2026-10-30)
 
@@ -256,6 +259,9 @@ On 2026-11-14 it was reviewed through `3449e54b9` (2026-11-14, crates.io
 0.5.0). Brought over: #1821, above. Not applicable: #1762 and #1800
 (cancellation; no caller decodes under a cancellation signal) and #1851
 (comments and docs trimmed).
+
+On 2026-12-02 it was reviewed through `113b8f105` (2026-11-27, crates.io
+0.5.0). Brought over: #1894, above.
 
 ## Hardening
 
