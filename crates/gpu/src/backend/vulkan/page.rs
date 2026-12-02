@@ -181,6 +181,8 @@ impl VulkanBackend {
             let mut sizes = Vec::with_capacity(staged.len() + 1);
             for (input, len) in &mut staged {
                 let len = *len;
+                // SAFETY: see the comment on `run_page_held` above: `input` is lent to this page,
+                // which is waited on before it is written again.
                 unsafe { record_upload(backend, input, len) }?;
                 handles.push(input.device.handle());
                 sizes.push(device_size(len));
@@ -205,8 +207,10 @@ impl VulkanBackend {
                 (job.bins.tiles_x, job.bins.tiles_y, 1),
             )?;
             stamp(backend, 2)?;
+            // SAFETY: as for the uploads above.
             unsafe { record_download(backend, target, page_len) }?;
             if let Some(status) = status.as_deref_mut() {
+                // SAFETY: as for the uploads above.
                 unsafe { record_download(backend, status, STATUS_BYTES) }?;
             }
             stamp(backend, 3)?;
@@ -219,12 +223,15 @@ impl VulkanBackend {
         // A fault means some pixel is wrong: no pixel reaches `out`.
         let words = match status.as_deref() {
             Some(status) => Some(status_words(
+                // SAFETY: `run_page_held` returned, so the page that wrote `status` has completed
+                // or been waited on.
                 unsafe { host_view(self, status) }?
                     .first_chunk::<STATUS_BYTES>()
                     .ok_or_else(|| BackendError::msg("render_page: the status buffer is short"))?,
             )),
             None => None,
         };
+        // SAFETY: as for `status` above.
         let pixels = unsafe { host_view(self, target) }?;
         job.finish(pixels, words.as_ref(), out, stride)?;
         self.page_clock.record(held);
@@ -314,6 +321,7 @@ impl VulkanBackend {
         // SAFETY: the three buffers are this call's own, and `run_page`
         // returns only once the page has completed or been waited on.
         crate::backend::GpuBackend::run_page(self, |backend| {
+            // SAFETY: see the comment on `run_page` above.
             unsafe { record_upload(backend, input, operands.len()) }?;
             backend
                 .recorder
@@ -333,9 +341,13 @@ impl VulkanBackend {
                 &push,
                 (n.div_ceil(64), 1, 1),
             )?;
+            // SAFETY: as above.
             unsafe { record_download(backend, output, quotients_len) }?;
+            // SAFETY: as above.
             unsafe { record_download(backend, status, STATUS_BYTES) }
         })?;
+        // SAFETY: `run_page` returned, so the page that wrote `output` has completed or been waited
+        // on.
         let quotients = unsafe { host_view(self, output) }?[..quotients_len]
             .as_chunks::<4>()
             .0
@@ -346,6 +358,7 @@ impl VulkanBackend {
                 crate::backend::kernel_status::join(u32::from_ne_bytes(lo), u32::from_ne_bytes(hi))
             })
             .collect();
+        // SAFETY: as for `output` above.
         let status = unsafe { host_view(self, status) }?
             .first_chunk::<STATUS_BYTES>()
             .ok_or_else(|| BackendError::msg("floor_div_probe: the status buffer is short"))?;

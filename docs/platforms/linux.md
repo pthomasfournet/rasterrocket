@@ -10,7 +10,11 @@ Raphael iGPU, which now runs Windows. Other hardware is untested; see
 
 - **CI:** each push runs the test suite on x86-64 (`ubuntu-latest`),
   except the GPU tests that need a device; the GPU crate's device-free
-  unit tests run. On arm64 (`ubuntu-24.04-arm`)
+  unit tests run. Another job compiles and lints every Linux GPU feature
+  (CUDA, nvJPEG, nvJPEG2000, NPP, VA-API, Vulkan; nothing is linked or run
+  against the CUDA or VA-API libraries) and runs the Vulkan backend's tests
+  and the GPU-page, ICC and image-cache parity tests on lavapipe, Mesa's
+  software Vulkan device. On arm64 (`ubuntu-24.04-arm`)
   it runs clippy and the tests of the NEON code paths; that runner is the
   only aarch64 Linux machine tested (no Raspberry Pi, Graviton or other
   arm64 server). A separate workflow

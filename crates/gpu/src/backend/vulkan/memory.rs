@@ -252,6 +252,8 @@ pub struct HostBuffer {
 // only one thread accesses the slice at a time, which is enforced by the
 // &self / &mut self borrow checker.
 unsafe impl Send for HostBuffer {}
+// SAFETY: shared references give only `&[u8]` views of the mapping;
+// writes need `&mut self`.
 unsafe impl Sync for HostBuffer {}
 
 impl std::fmt::Debug for HostBuffer {
@@ -282,10 +284,10 @@ impl HostBuffer {
         reason = "self.size was set from a `usize` at alloc time via `u64::try_from(usize)`, so the round-trip back to usize is exact on every host"
     )]
     pub const fn as_slice(&self) -> &[u8] {
-        // Safety: gpu-allocator returns a valid `*mut u8` that stays
+        let len = self.size as usize;
+        // SAFETY: gpu-allocator returns a valid `*mut u8` that stays
         // mapped for the allocation's lifetime; the slice lifetime is
         // tied to `&self` so the pointer is dereferenceable.
-        let len = self.size as usize;
         unsafe { std::slice::from_raw_parts(self.mapped_ptr, len) }
     }
     /// Mutable view of the persistently-mapped contents.

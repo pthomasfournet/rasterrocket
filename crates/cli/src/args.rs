@@ -1996,6 +1996,15 @@ impl Args {
     /// it) in a build without VA-API, as a forced backend the build lacks is
     /// refused at session open; the library reads the name as unknown and
     /// would render under `auto`.
+    #[cfg_attr(
+        feature = "vaapi",
+        expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            clippy::missing_const_for_fn,
+            reason = "a build with VA-API has no backend name to refuse; the signature is the one the other builds need"
+        )
+    )]
     pub(crate) fn validate_backend_env(&self) -> Result<(), String> {
         #[cfg(not(feature = "vaapi"))]
         if self.backend.is_none()

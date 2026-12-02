@@ -590,6 +590,103 @@ jobs:
           RR_GPU_PAGE_POLICY: d3d12
         run: bash scripts/ci_test_ran.sh cargo test --locked --release -p rasterrocket --features d3d12,gpu-icc --test gpu_page_render_parity --test gpu_icc_render_parity -- --nocapture --test-threads=1
 
+  # ── Linux GPU features, and the Vulkan backend on lavapipe ──────────────
+  #
+  # The other jobs build without GPU features, so the Vulkan backend and the
+  # nvJPEG, nvJPEG2000, NPP and VA-API code compile only here.  The build
+  # scripts need nvcc (the CUDA kernels' PTX and the nvJPEG2000 C++ shim,
+  # with the CUDA runtime and nvJPEG2000 headers) and slangc (SPIR-V);
+  # nothing is linked against the CUDA or VA-API libraries, since clippy
+  # does not link.  The runner has no GPU: the Vulkan tests run on lavapipe,
+  # Mesa's software Vulkan device, as the D3D12 job's run on WARP, and
+  # PDF_RASTER_REQUIRE_VULKAN makes a device that does not open a failure.
+  gpu-features:
+    name: GPU features (clippy) and Vulkan on lavapipe (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Every GPU feature a Linux build of the library and the CLI takes.
+      GPU_FEATURES: nvjpeg,nvjpeg2k,vaapi,gpu-icc,gpu-deskew,cache,vulkan
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      # nasm assembles the AV1 decoder's x86 kernels (the CLI's comic
+      # input); mesa-vulkan-drivers holds lavapipe and pulls in the loader.
+      - name: Install nasm and lavapipe
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nasm mesa-vulkan-drivers
+          icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -n 1)
+          [[ -n $icd ]] || { echo "no lavapipe ICD manifest was installed" >&2; exit 1; }
+          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+
+      # NVIDIA's repository for Ubuntu 24.04; the keyring package's SHA-256
+      # is the one the repository's index lists.  CUDA 13.3 is the toolkit
+      # the project builds with.
+      - name: Install nvcc 13.3 and the CUDA runtime and nvJPEG2000 headers
+        run: |
+          deb="$RUNNER_TEMP/cuda-keyring.deb"
+          curl -fsSL -o "$deb" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          echo "d2a6b11c096396d868758b86dab1823b25e14d70333f1dfa74da5ddaf6a06dba  $deb" | sha256sum -c -
+          sudo dpkg -i "$deb"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-13-3 cuda-cudart-dev-13-3 libnvjpeg2k0-dev-cuda-13
+          echo "NVCC=/usr/local/cuda-13.3/bin/nvcc" >> "$GITHUB_ENV"
+
+      # The archive's SHA-256 is the digest of the release asset.
+      - name: Install slangc 2026.20
+        run: |
+          archive="$RUNNER_TEMP/slang.tar.gz"
+          curl -fsSL -o "$archive" https://github.com/shader-slang/slang/releases/download/v2026.20/slang-2026.20-linux-x86_64-glibc-2.28.tar.gz
+          echo "84ebd777968caceea26b21bfd014341078be6047be6c5a963a69f984f896cebd  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/slang"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/slang"
+          echo "SLANGC=$RUNNER_TEMP/slang/bin/slangc" >> "$GITHUB_ENV"
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-gpu-features-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-gpu-features-
+
+      # One package per invocation, so that features do not unify across
+      # them; each also lints the path dependencies it builds.
+      - name: Clippy with the GPU features
+        run: |
+          cargo clippy --locked -p rasterrocket-gpu --features nvjpeg,nvjpeg2k,vaapi,gpu-deskew,cache,vulkan,gpu-validation --tests -- -D warnings
+          cargo clippy --locked -p rasterrocket-interp --features nvjpeg,nvjpeg2k,vaapi,gpu-icc,cache,vulkan --tests -- -D warnings
+          cargo clippy --locked -p rasterrocket --features "$GPU_FEATURES,gpu-validation" --tests -- -D warnings
+          cargo clippy --locked -p rasterrocket-cli --features "$GPU_FEATURES" --tests -- -D warnings
+
+      - name: Check the Vulkan page benchmark
+        run: cargo check --locked -p bench --features vulkan --bin page_gpu_bench
+
+      # The backend's own tests and the session-level byte-identity of GPU
+      # pages, the ICC conversion and the image cache against the CPU, on
+      # synthetic pages (the corpus tests skip, the fixtures not being in
+      # the repository).
+      - name: Test the Vulkan backend on lavapipe
+        env:
+          PDF_RASTER_VULKAN_DEVICE: llvmpipe
+          PDF_RASTER_REQUIRE_VULKAN: "1"
+        run: |
+          bash scripts/ci_test_ran.sh cargo test --locked --release -p rasterrocket-gpu --features vulkan,cache --lib --test vulkan_backend_smoke
+          bash scripts/ci_test_ran.sh cargo test --locked --release -p rasterrocket --features vulkan,gpu-icc,cache --test gpu_page_render_parity --test gpu_icc_render_parity --test cache_render_parity --test vulkan_teardown -- --test-threads=1
+
+      # As in the CPU-only job: test executables stay out of the cache.
+      - name: Drop test executables from the build cache
+        run: bash scripts/ci_prune_test_executables.sh target/release
+
   # ── Format and spelling check ─────────────────────────────────────────────
   fmt:
     name: Formatting and spelling

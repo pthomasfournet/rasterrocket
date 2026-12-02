@@ -102,17 +102,17 @@ impl Drop for DeviceCtx {
             );
             return;
         }
-        // Safety: every owned handle was created via the matching create_*
-        // call above; matching destroy_* calls here, in reverse order, are
-        // sound because we have exclusive ownership, `VulkanBackend::drop`
+        let _lifecycle = instance_lifecycle();
+        // SAFETY: every owned handle was created via the matching create_*
+        // call; the destroy_* calls here, in reverse order, are sound
+        // because the context is owned exclusively, `VulkanBackend::drop`
         // waited for the device to go idle before any child of the device
         // dropped, and a device whose drain failed is lost (returned above).
-        let _lifecycle = instance_lifecycle();
+        // The instance created through the loader is destroyed before
+        // `entry`, which is not used after this.
         unsafe {
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
-            // Safety: the instance created through the loader is
-            // destroyed, and `entry` is not used after this.
             ManuallyDrop::drop(&mut self.entry);
         }
         let _ = OPEN_DEVICES.fetch_sub(1, Ordering::AcqRel);
@@ -160,11 +160,13 @@ pub(super) fn init(selector: Option<&DeviceSelector>) -> Result<Arc<DeviceCtx>> 
         chosen,
         compute_queue_family,
     } = open_and_pick(selector)?;
+    // SAFETY: `phys` was enumerated from the live `instance`.
     let mem_props = unsafe { instance.get_physical_device_memory_properties(phys) };
 
     // Pull the dispatch group-count limit once.  Spec guarantees ≥ 65535
     // per axis; some software ICDs (lavapipe) report u32::MAX which is
     // fine — we only check against this to fail loudly, not to clamp.
+    // SAFETY: as above.
     let dev_props = unsafe { instance.get_physical_device_properties(phys) };
     let max_workgroup_count = dev_props.limits.max_compute_work_group_count;
     let max_storage_buffer_range = dev_props.limits.max_storage_buffer_range;
@@ -371,6 +373,7 @@ pub(super) fn resolve_devices(selectors: Option<&[DeviceSelector]>) -> Result<Ve
     let entry = load_entry()?;
     let instance = create_instance(&entry)?;
     let picked = (|| {
+        // SAFETY: `instance` was created above and is destroyed only after this closure.
         let physicals = unsafe { instance.enumerate_physical_devices() }
             .map_err(vk_err("vkEnumeratePhysicalDevices"))?;
         let candidates = physicals
@@ -456,6 +459,9 @@ fn load_entry() -> Result<ash::Entry> {
     let candidates = loader_candidates(sdk.as_deref());
     let mut failures = Vec::with_capacity(candidates.len());
     for path in &candidates {
+        // SAFETY: loading a Vulkan loader library runs its initialisers; the candidates are the
+        // loader's own install locations, and the entry is kept alive as long as every instance
+        // created from it.
         match unsafe { ash::Entry::load_from(path) } {
             Ok(entry) => return Ok(entry),
             Err(e) => failures.push(format!("{}: {e}", path.display())),
@@ -594,6 +600,7 @@ fn pick_physical_device(
     instance: &ash::Instance,
     selector: Option<&DeviceSelector>,
 ) -> Result<(vk::PhysicalDevice, usize, Candidate)> {
+    // SAFETY: `instance` is a live instance.
     let physicals = unsafe { instance.enumerate_physical_devices() }
         .map_err(vk_err("vkEnumeratePhysicalDevices"))?;
     if physicals.is_empty() {
@@ -668,6 +675,7 @@ fn describe_physical_device(
     instance: &ash::Instance,
     phys: vk::PhysicalDevice,
 ) -> Result<Candidate> {
+    // SAFETY: `instance` is a live instance and `phys` one of its physical devices.
     let props = unsafe { instance.get_physical_device_properties(phys) };
     let name = device_name(&props);
 
@@ -679,6 +687,7 @@ fn describe_physical_device(
         (None, Err(Ineligible::ApiBelow13))
     } else {
         let features = SupportedFeatures::query(instance, phys);
+        // SAFETY: `instance` is a live instance and `phys` one of its physical devices.
         let queue_families = unsafe { instance.get_physical_device_queue_family_properties(phys) };
         let queue = match features.missing_required {
             Some(name) => Err(Ineligible::MissingFeature(name)),
@@ -694,6 +703,7 @@ fn describe_physical_device(
         (Some(features), queue)
     };
 
+    // SAFETY: `instance` is a live instance and `phys` one of its physical devices.
     let mem_props = unsafe { instance.get_physical_device_memory_properties(phys) };
     let (pci, uuid) = query_identity(instance, phys, props.api_version)?;
 
@@ -721,6 +731,8 @@ fn query_identity(
     if api_version < vk::API_VERSION_1_1 {
         return Ok((None, [0; 16]));
     }
+    // SAFETY: `instance` is a live instance and `phys` one of its physical devices. The extension
+    // query is Vulkan 1.0.
     let exts = unsafe { instance.enumerate_device_extension_properties(phys) }
         .map_err(vk_err("vkEnumerateDeviceExtensionProperties"))?;
     let has_pci = extension_names(&exts).contains(&pci_bus_info::NAME);
@@ -764,6 +776,7 @@ fn create_device(
     queue_family: u32,
     int64: bool,
 ) -> Result<(ash::Device, vk::Queue, DeviceSetup)> {
+    // SAFETY: `instance` is a live instance and `phys` one of its physical devices.
     let available_exts = unsafe { instance.enumerate_device_extension_properties(phys) }
         .map_err(vk_err("vkEnumerateDeviceExtensionProperties"))?;
     let setup = device_setup(&extension_names(&available_exts), int64);
@@ -791,9 +804,13 @@ fn create_device(
         .enabled_extension_names(&enabled_exts)
         .push_next(&mut features2);
 
+    // SAFETY: `instance` is a live instance and `phys` one of its physical devices. `device_info`
+    // and every structure it points to (queue infos, extension names, the feature chain) outlive
+    // the call; `queue_family` has a compute queue.
     let device = unsafe { instance.create_device(phys, &device_info, None) }
         .map_err(vk_err("vkCreateDevice"))?;
 
+    // SAFETY: `device` was created above with one queue in `queue_family`.
     let queue = unsafe { device.get_device_queue(queue_family, 0) };
 
     Ok((device, queue, setup))
@@ -931,6 +948,8 @@ pub(super) fn query_memory_budget(ctx: &DeviceCtx) -> Result<(u64, u64)> {
 
     let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
     let mut props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    // SAFETY: `ctx.phys` belongs to the live `ctx.instance`, and `has_memory_budget` says the
+    // device exposes VK_EXT_memory_budget, whose structure `props2` chains.
     unsafe {
         ctx.instance
             .get_physical_device_memory_properties2(ctx.phys, &mut props2);

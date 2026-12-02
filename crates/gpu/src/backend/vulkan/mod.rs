@@ -19,6 +19,8 @@
 //! - `timestamps` — device timestamps between the stages of a page.
 //! - `transfer` — synchronous staged upload and download.
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 mod barrier;
 mod device;
 mod error;
@@ -758,13 +760,13 @@ mod tests {
     #[test]
     fn vulkan_staged_download_reads_host_cached_memory() {
         let Some(backend) = backend() else { return };
-        if backend.is_integrated() || !offers_host_cached(&backend.device) {
-            eprintln!("skipping: the download is not staged or no cached type exists");
-            return;
-        }
         let buf = backend
             .alloc_device_zeroed(4096)
             .expect("alloc_device_zeroed");
+        if buf.host_reads_cached() || !offers_host_cached(&backend.device) {
+            eprintln!("skipping: the download reads the buffer in place or no cached type exists");
+            return;
+        }
         let mut out = vec![1u8; 4096];
         backend.download(&buf, &mut out).expect("download");
         let flags = backend
