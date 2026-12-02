@@ -11,7 +11,8 @@
 //!
 //! The outline is built in the path's space, mapped to device space by the
 //! stroke's matrix and then moved by [`StrokeParams::shift`]; its curves are
-//! flattened and its edges scanned there.
+//! flattened there, to the device-space length of
+//! [`StrokeParams::flatness`], and its edges scanned.
 
 mod path;
 use path::{MAX_DASHES, dash_count, dash_cycle, flatten_path, make_dashed_path, make_stroke_path};
@@ -41,7 +42,10 @@ pub struct StrokeParams<'a> {
     pub line_join: LineJoin,
     /// Miter limit (dimensionless ratio).
     pub miter_limit: f64,
-    /// Flatness for curve flattening (maximum chord deviation, device pixels).
+    /// Flatness for curve flattening: the maximum chord deviation, as a
+    /// distance in the path's space.  The outline's curves (round caps and
+    /// joins) are flattened in device space, to this distance under the
+    /// matrix's area scale.
     pub flatness: f64,
     /// Whether stroke adjustment is enabled.
     pub stroke_adjust: bool,
@@ -111,7 +115,12 @@ pub fn stroke<P: Pixel>(
 #[must_use]
 pub fn stroke_outline(path: &Path, matrix: &[f64; 6], params: &StrokeParams<'_>) -> Option<XPath> {
     let outline = stroke_outline_path(path, matrix, params)?;
-    Some(XPath::new(&outline, &DEVICE, params.flatness, true))
+    Some(XPath::new(
+        &outline,
+        &DEVICE,
+        device_flatness(matrix, params),
+        true,
+    ))
 }
 
 /// The outline, in device space, of a stroke of `path` with a positive
@@ -194,16 +203,33 @@ fn outline_of(path: &Path, params: &StrokeParams<'_>) -> Path {
     outline
 }
 
+/// The area scale `√|det|` of `matrix`: the device length of a unit length
+/// of the path's space, averaged over directions.
+fn area_scale(matrix: &[f64; 6]) -> f64 {
+    matrix[0]
+        .mul_add(matrix[3], -(matrix[1] * matrix[2]))
+        .abs()
+        .sqrt()
+}
+
+/// The flatness of `params` in device pixels under `matrix`; the flatness
+/// unscaled under a matrix with no finite positive area scale.
+fn device_flatness(matrix: &[f64; 6], params: &StrokeParams<'_>) -> f64 {
+    let scale = area_scale(matrix);
+    if scale > 0.0 && scale.is_finite() {
+        params.flatness * scale
+    } else {
+        params.flatness
+    }
+}
+
 /// `path` flattened and dashed per `params`; `None` when nothing remains.
 fn flattened_dashed(path: &Path, matrix: &[f64; 6], params: &StrokeParams<'_>) -> Option<Path> {
     if path.pts.is_empty() {
         return None;
     }
     let path = flatten_path(path, params.flatness);
-    let device_scale = matrix[0]
-        .mul_add(matrix[3], -(matrix[1] * matrix[2]))
-        .abs()
-        .sqrt();
+    let device_scale = area_scale(matrix);
     let Some((dash, phase)) = dash_cycle(params.line_dash, params.line_dash_phase, device_scale)
     else {
         return Some(path);
@@ -296,7 +322,7 @@ pub fn aa_stroke_outline(
     aa_fill_outlines(
         &outline,
         &DEVICE,
-        params.flatness,
+        device_flatness(matrix, params),
         clip,
         width,
         height,
@@ -413,7 +439,7 @@ fn stroke_wide<P: Pixel>(
         pipe,
         src,
         &DEVICE,
-        params.flatness,
+        device_flatness(matrix, params),
         params.vector_antialias,
         false,
     );
@@ -978,6 +1004,40 @@ mod tests {
         (0..h)
             .flat_map(|y| bmp.row(y).iter().map(|p| p.r).collect::<Vec<_>>())
             .collect()
+    }
+
+    /// Round caps are flattened to the device tolerance whatever the scale
+    /// of the path's space: a line 100 pixels long and 40 wide, drawn in
+    /// units of 1/100 pixel, covers its rectangle and a disc.
+    #[test]
+    fn round_caps_keep_their_shape_under_a_small_scale() {
+        let mut bmp: Bitmap<Rgb8> = Bitmap::new(200, 100, 4, false);
+        let clip = make_clip(200, 100);
+        let mut b = PathBuilder::new();
+        b.move_to(5000.0, 5000.0);
+        b.line_to(15000.0, 5000.0).unwrap();
+        let params = StrokeParams {
+            line_width: 4000.0,
+            line_cap: LineCap::Round,
+            flatness: 0.25 / 0.01,
+            vector_antialias: true,
+            ..default_params()
+        };
+        let white = [255u8; 3];
+        stroke::<Rgb8>(
+            &mut bmp,
+            &clip,
+            &b.build(),
+            &simple_pipe(),
+            &PipeSrc::Solid(&white),
+            &[0.01, 0.0, 0.0, 0.01, 0.0, 0.0],
+            &params,
+        );
+        let ink: f64 = (0..100)
+            .flat_map(|y| bmp.row(y).iter().map(|p| f64::from(p.r) / 255.0))
+            .sum();
+        let exact = 40.0f64.mul_add(100.0, std::f64::consts::PI * 400.0);
+        assert!((ink / exact - 1.0).abs() < 0.01, "{ink} of {exact}");
     }
 
     /// A stroke shifted by integers towards the origin covers the pixels

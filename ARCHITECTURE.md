@@ -233,7 +233,10 @@ produces a fill path from
 the outline — strokes and fills share a single rasterizer. The outline is
 built in the path's space, mapped to device space by the stroke's matrix and
 then moved by `StrokeParams::shift`, a translation in device pixels; its
-curves are flattened and its edges scanned there. The geometry
+curves (round caps and joins) are flattened and its edges scanned there.
+`StrokeParams::flatness` is a distance in the path's space: the path is
+flattened to it there, and the outline in device space to the same distance
+under the matrix's area scale `√|det|`. The geometry
 stages are public on their own: `fill::aa_fill_coverage` (the coverage
 tables an antialiased fill composites), `aa_stroke_coverage` (that of a
 stroke's outline) and `hairline_runs` (the pixel runs of a zero-width
