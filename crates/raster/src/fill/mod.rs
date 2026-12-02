@@ -422,6 +422,7 @@ fn zero_area_lines(xpath: &XPath, flatness: f64) -> Option<XPath> {
         line_dash: &[],
         line_dash_phase: 0.0,
         vector_antialias: true,
+        shift: (0.0, 0.0),
     };
     let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     stroke_outline(&lines.build(), &identity, &params)

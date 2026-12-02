@@ -63,7 +63,7 @@ impl PageRenderer<'_> {
     /// over each pixel of `rect` in row-major order, within the clip.
     ///
     /// The stroke is drawn opaque white on a black RGB bitmap of `rect`'s
-    /// size, the device matrix and the clip moved by `rect`'s origin, so
+    /// size, the stroke's shift and the clip moved by `rect`'s origin, so
     /// the red channel is the coverage whatever the stroke's colour space,
     /// pattern, transfer function or soft mask.  The error names the
     /// bitmap when the allocator refuses it, or when `rect`'s origin lies
@@ -78,8 +78,8 @@ impl PageRenderer<'_> {
         let mut bitmap = Bitmap::<Rgb8>::try_new_filled(width, height, 1, false, 0)?;
         let mut shape = self.stroke_shape(path, line_width);
         let (x0, y0) = (rect.x0, rect.y0);
-        shape.matrix[4] -= f64::from(x0);
-        shape.matrix[5] -= f64::from(y0);
+        shape.shift.0 -= f64::from(x0);
+        shape.shift.1 -= f64::from(y0);
         // A rectangle within the clip lies within the page, whose
         // coordinates fit i32.
         debug_assert!(

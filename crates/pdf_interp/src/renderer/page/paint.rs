@@ -612,19 +612,49 @@ impl PageRenderer<'_> {
     /// matrix and the stroker transforms the outline it builds; flatness
     /// stays a device-space tolerance.  A singular CTM collapses the path
     /// to a line or point, so it is stroked in device space unchanged.
+    ///
+    /// The matrix is that of the whole page, whatever window is drawn: the
+    /// path is moved from the window to the page before it is mapped back,
+    /// and the outline is moved to the window by the shape's integer
+    /// shift.  A window's stroke is therefore the whole page's, with the
+    /// same rounding at every step, moved by an exact translation (see
+    /// [`super::view::page_to_window`]).
     pub(super) fn stroke_shape(&self, path: &raster::path::Path, line_width: f64) -> StrokeShape {
         let gs = self.gstate.current();
-        let device = self.device_matrix();
+        let m = gs.ctm;
+        let device = [
+            m[0],
+            -m[1],
+            m[2],
+            -m[3],
+            m[4],
+            f64::from(self.page_height) - m[5],
+        ];
+        let origin = (
+            f64::from(self.window_origin.0),
+            f64::from(self.window_origin.1),
+        );
         let device_flatness = gs.device_flatness();
-        let (path, matrix, flatness) = match (invert_affine(&device), area_scale(&device)) {
+        let (path, matrix, shift, flatness) = match (invert_affine(&device), area_scale(&device)) {
             (Some(inv), Some(scale)) => {
-                (transform_path(path, &inv), device, device_flatness / scale)
+                let mut on_page = path.clone();
+                for p in &mut on_page.pts {
+                    p.x += origin.0;
+                    p.y += origin.1;
+                }
+                (
+                    transform_path(&on_page, &inv),
+                    device,
+                    (-origin.0, -origin.1),
+                    device_flatness / scale,
+                )
             }
-            _ => (path.clone(), DEVICE_MATRIX, device_flatness),
+            _ => (path.clone(), DEVICE_MATRIX, (0.0, 0.0), device_flatness),
         };
         StrokeShape {
             path,
             matrix,
+            shift,
             device_flatness,
             line_width,
             line_cap: gs.line_cap,
@@ -754,10 +784,14 @@ pub(super) fn fill_device_path<P: color::Pixel>(
 /// The geometry of a stroke as the stroker takes it (see
 /// [`PageRenderer::stroke_shape`]).
 pub(super) struct StrokeShape {
-    /// The path, in the space `matrix` maps to device pixels.
+    /// The path, in the space `matrix` followed by `shift` maps to the
+    /// device pixels of the drawn window.
     pub(super) path: raster::path::Path,
-    /// The map from the path's space to device pixels.
+    /// The map from the path's space to the device pixels the shift is
+    /// applied to.
     pub(super) matrix: [f64; 6],
+    /// The integer translation that follows `matrix`.
+    pub(super) shift: (f64, f64),
     /// The flatness tolerance in device pixels.
     pub(super) device_flatness: f64,
     line_width: f64,
@@ -784,6 +818,7 @@ impl StrokeShape {
             line_dash_phase: self.line_dash_phase,
             stroke_adjust: false,
             vector_antialias: self.vector_antialias,
+            shift: self.shift,
         }
     }
 }

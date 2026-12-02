@@ -230,7 +230,10 @@ that follows a `moveto` replaces it, a closed one-point subpath is kept, and a
 segment after a closepath starts a subpath at the closed one's first point
 (`Path::closed_subpath_start`). Stroke expansion
 produces a fill path from
-the outline — strokes and fills share a single rasterizer. The geometry
+the outline — strokes and fills share a single rasterizer. The outline is
+built in the path's space, mapped to device space by the stroke's matrix and
+then moved by `StrokeParams::shift`, a translation in device pixels; its
+curves are flattened and its edges scanned there. The geometry
 stages are public on their own: `fill::aa_fill_coverage` (the coverage
 tables an antialiased fill composites), `aa_stroke_coverage` (that of a
 stroke's outline) and `hairline_runs` (the pixel runs of a zero-width
@@ -802,7 +805,13 @@ blend modes composite at the canvas's depth.
 one renderer per band window over the whole content stream; `PageState`
 carries what one renderer decoded and resolved to the next, so each image is
 decoded once per page, spot slots are assigned as in the whole-page render,
-and the page reports one set of diagnostics.
+and the page reports one set of diagnostics. Every matrix a renderer holds
+maps into the whole page's device space, and a device coordinate is moved
+into the window by the window's integer origin, an exact subtraction for a
+point at or past that origin (`view::page_to_window`). A fill's path is
+moved point by point; a stroke is built under the whole page's matrix and
+its outline moved by the same integers (`PageRenderer::stroke_shape`), so
+its edges are rounded as the whole page's are.
 
 **Fonts** (`renderer/font_cache/` and its neighbours)
 

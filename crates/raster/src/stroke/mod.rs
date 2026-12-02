@@ -8,6 +8,10 @@
 //!
 //! A stroke is flattened, dashed, then either drawn as a hairline (zero
 //! width) or expanded into an outline and filled.
+//!
+//! The outline is built in the path's space, mapped to device space by the
+//! stroke's matrix and then moved by [`StrokeParams::shift`]; its curves are
+//! flattened and its edges scanned there.
 
 mod path;
 use path::{MAX_DASHES, dash_count, dash_cycle, flatten_path, make_dashed_path, make_stroke_path};
@@ -20,6 +24,7 @@ use crate::path::{Path, PathBuilder, collinear};
 use crate::pipe::{PipeSrc, PipeState, render_bitmap_span};
 use crate::types::{LineCap, LineJoin, floor_i32};
 use crate::xpath::XPath;
+use crate::xpath::transform;
 use color::Pixel;
 
 // ── Public API ────────────────────────────────────────────────────────────────
@@ -46,6 +51,30 @@ pub struct StrokeParams<'a> {
     pub line_dash_phase: f64,
     /// Whether vector anti-aliasing is requested.
     pub vector_antialias: bool,
+    /// A translation in device space, added to each point of the stroke
+    /// after the matrix maps it.
+    ///
+    /// The sum of a coordinate and an integer of the opposite sign and no
+    /// greater magnitude is exact, so a stroke shifted by integers towards
+    /// the origin covers the pixels of the unshifted stroke, shifted: the
+    /// matrix, and with it every rounding of the outline, is the same for
+    /// both.
+    pub shift: (f64, f64),
+}
+
+/// The identity matrix: the map of a path already in device space.
+const DEVICE: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+/// `path` in device space: each point mapped by `matrix`, then moved by
+/// `shift`.
+fn placed(path: &Path, matrix: &[f64; 6], shift: (f64, f64)) -> Path {
+    let mut placed = path.clone();
+    for p in &mut placed.pts {
+        let q = transform(matrix, p.x, p.y);
+        p.x = q.x + shift.0;
+        p.y = q.y + shift.1;
+    }
+    placed
 }
 
 /// Top-level stroke entry point.
@@ -70,7 +99,7 @@ pub fn stroke<P: Pixel>(
     // A zero line width is the thinnest line the device can draw
     // (ISO 32000-2 §8.4.3.2): a one-pixel hairline.
     if params.line_width == 0.0 {
-        stroke_narrow::<P>(bitmap, clip, &path2, pipe, src, matrix, params.flatness);
+        stroke_narrow::<P>(bitmap, clip, &path2, pipe, src, matrix, params);
     } else {
         stroke_wide::<P>(bitmap, clip, &path2, pipe, src, matrix, params);
     }
@@ -82,21 +111,21 @@ pub fn stroke<P: Pixel>(
 #[must_use]
 pub fn stroke_outline(path: &Path, matrix: &[f64; 6], params: &StrokeParams<'_>) -> Option<XPath> {
     let outline = stroke_outline_path(path, matrix, params)?;
-    Some(XPath::new(&outline, matrix, params.flatness, true))
+    Some(XPath::new(&outline, &DEVICE, params.flatness, true))
 }
 
-/// The outline of a stroke of `path` with a positive line width, before
-/// flattening into an [`XPath`]; `None` for a hairline (`line_width == 0`)
-/// or a stroke that covers nothing.
+/// The outline, in device space, of a stroke of `path` with a positive
+/// line width, before flattening into an [`XPath`]; `None` for a hairline
+/// (`line_width == 0`) or a stroke that covers nothing.
 fn stroke_outline_path(path: &Path, matrix: &[f64; 6], params: &StrokeParams<'_>) -> Option<Path> {
     if params.line_width == 0.0 {
         return None;
     }
     let path = flattened_dashed(path, matrix, params)?;
-    Some(outline_of(&path, params))
+    Some(placed(&outline_of(&path, params), matrix, params.shift))
 }
 
-/// The outline of a stroke of the flattened `path`.
+/// The outline of a stroke of the flattened `path`, in the path's space.
 ///
 /// A subpath whose points lie on one line, such as one that runs out and
 /// back along itself, is stroked as the disjoint intervals of the line it
@@ -199,10 +228,10 @@ fn stroke_narrow<P: Pixel>(
     pipe: &PipeState<'_, P::Sample>,
     src: &PipeSrc<'_, P::Sample>,
     matrix: &[f64; 6],
-    flatness: f64,
+    params: &StrokeParams<'_>,
 ) {
     let (width, height) = (bitmap.width, bitmap.height);
-    narrow_runs(clip, path, matrix, flatness, width, height, |x0, x1, y| {
+    narrow_runs(clip, path, matrix, params, width, height, |x0, x1, y| {
         render_bitmap_span::<P>(bitmap, pipe, src, None, x0, x1, y);
     });
 }
@@ -229,7 +258,7 @@ pub fn hairline_runs(
     let Some(path) = flattened_dashed(path, matrix, params) else {
         return;
     };
-    narrow_runs(clip, &path, matrix, params.flatness, width, height, emit);
+    narrow_runs(clip, &path, matrix, params, width, height, emit);
 }
 
 /// The coverage table an antialiased [`stroke`] of `path` composites: the
@@ -266,7 +295,7 @@ pub fn aa_stroke_outline(
     let outline = stroke_outline_path(path, matrix, params)?;
     aa_fill_outlines(
         &outline,
-        matrix,
+        &DEVICE,
         params.flatness,
         clip,
         width,
@@ -283,13 +312,14 @@ fn narrow_runs(
     clip: &Clip,
     path: &Path,
     matrix: &[f64; 6],
-    flatness: f64,
+    params: &StrokeParams<'_>,
     width: u32,
     height: u32,
     mut emit: impl FnMut(i32, i32, i32),
 ) {
     // Build a non-closing XPath (no implicit close for hairlines).
-    let xpath = XPath::new(path, matrix, flatness, false);
+    let path = placed(path, matrix, params.shift);
+    let xpath = XPath::new(&path, &DEVICE, params.flatness, false);
     let mut span = |x0: i32, x1: i32, y: i32, clip_res: ClipResult| {
         narrow_span_runs(clip, x0, x1, y, clip_res, width, height, &mut emit);
     };
@@ -375,14 +405,14 @@ fn stroke_wide<P: Pixel>(
     matrix: &[f64; 6],
     params: &StrokeParams<'_>,
 ) {
-    let outline = outline_of(path, params);
+    let outline = placed(&outline_of(path, params), matrix, params.shift);
     fill_area::<P>(
         bitmap,
         clip,
         &outline,
         pipe,
         src,
-        matrix,
+        &DEVICE,
         params.flatness,
         params.vector_antialias,
         false,
@@ -460,6 +490,7 @@ mod tests {
             line_dash: &[],
             line_dash_phase: 0.0,
             vector_antialias: false,
+            shift: (0.0, 0.0),
         }
     }
 
@@ -542,7 +573,15 @@ mod tests {
 
         // Flatten (it's already flat) and draw hairline.
         let flat = flatten_path(&path, 1.0);
-        stroke_narrow::<Rgb8>(&mut bmp, &clip, &flat, &pipe, &src, &identity_matrix(), 1.0);
+        stroke_narrow::<Rgb8>(
+            &mut bmp,
+            &clip,
+            &flat,
+            &pipe,
+            &src,
+            &identity_matrix(),
+            &default_params(),
+        );
 
         // At least one pixel on the diagonal should be painted.
         let mut any_painted = false;
@@ -573,7 +612,15 @@ mod tests {
                 b.move_to(4.2, 0.5);
                 b.line_to(x1, y1).unwrap();
                 let flat = flatten_path(&b.build(), 1.0);
-                stroke_narrow::<Rgb8>(&mut bmp, &clip, &flat, &pipe, &src, &identity_matrix(), 1.0);
+                stroke_narrow::<Rgb8>(
+                    &mut bmp,
+                    &clip,
+                    &flat,
+                    &pipe,
+                    &src,
+                    &identity_matrix(),
+                    &default_params(),
+                );
             }
             (0..clip_height)
                 .map(|y| bmp.row(y).iter().map(|p| p.r).collect::<Vec<_>>())
@@ -610,7 +657,7 @@ mod tests {
                 &simple_pipe(),
                 &src,
                 &identity_matrix(),
-                1.0,
+                &default_params(),
             );
             (0..16)
                 .map(|y| bmp.row(y).iter().map(|p| p.r).collect::<Vec<_>>())
@@ -905,6 +952,82 @@ mod tests {
         assert_eq!(bmp.row(17)[4].r, 255, "line after the dots not painted");
         assert_eq!(bmp.row(10)[3].r, 0, "background painted");
     }
+
+    /// The red channel of a `w × h` bitmap after `params` strokes a bent,
+    /// curved path under a rotating matrix.
+    fn shifted_stroke(w: u32, h: u32, params: &StrokeParams<'_>) -> Vec<u8> {
+        let mut bmp: Bitmap<Rgb8> = Bitmap::new(w, h, 4, false);
+        let clip = make_clip(w, h);
+        let mut b = PathBuilder::new();
+        b.move_to(1700.3, -1500.1);
+        b.line_to(1741.9, -1483.7).unwrap();
+        b.curve_to(1760.2, -1530.4, 1722.6, -1541.3, 1765.8, -1499.9)
+            .unwrap();
+        let white = [255u8; 3];
+        // Device coordinates near (2000, 1000): a rotation by about 0.4 rad.
+        let matrix = [0.921, 0.389, -0.389, 0.921, -160.37, 1711.13];
+        stroke::<Rgb8>(
+            &mut bmp,
+            &clip,
+            &b.build(),
+            &simple_pipe(),
+            &PipeSrc::Solid(&white),
+            &matrix,
+            params,
+        );
+        (0..h)
+            .flat_map(|y| bmp.row(y).iter().map(|p| p.r).collect::<Vec<_>>())
+            .collect()
+    }
+
+    /// A stroke shifted by integers towards the origin covers the pixels
+    /// of the unshifted stroke, shifted, bit for bit: wide and hairline,
+    /// antialiased and not, solid and dashed.
+    #[test]
+    fn an_integer_shift_moves_the_stroke_exactly() {
+        let (w, h, dx, dy) = (2100u32, 1100u32, 1953u32, 911u32);
+        let dash = [5.3, 2.9];
+        for (line_width, antialias, line_dash) in [
+            (3.7, true, &[][..]),
+            (3.7, false, &[][..]),
+            (0.0, false, &[][..]),
+            (0.6, true, &dash[..]),
+        ] {
+            let params = StrokeParams {
+                line_width,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                flatness: 0.3,
+                vector_antialias: antialias,
+                line_dash,
+                ..default_params()
+            };
+            let whole = shifted_stroke(w, h, &params);
+            assert!(whole.iter().any(|&c| c != 0), "the stroke paints");
+            let window = shifted_stroke(
+                w - dx,
+                h - dy,
+                &StrokeParams {
+                    shift: (-f64::from(dx), -f64::from(dy)),
+                    ..params
+                },
+            );
+            let expected: Vec<u8> = (dy..h)
+                .flat_map(|y| {
+                    let row = (y * w) as usize;
+                    whole[row + dx as usize..row + w as usize].iter().copied()
+                })
+                .collect();
+            assert!(
+                expected.iter().any(|&c| c != 0),
+                "the stroke lies in the window"
+            );
+            assert_eq!(
+                window, expected,
+                "width {line_width}, antialias {antialias}, dash {line_dash:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -940,6 +1063,7 @@ mod overlap_tests {
             line_dash: &[],
             line_dash_phase: 0.0,
             vector_antialias: true,
+            shift: (0.0, 0.0),
         };
         let s = f64::from(scale);
         let clip = Clip::new(0.0, 0.0, f64::from(n), f64::from(n), true);

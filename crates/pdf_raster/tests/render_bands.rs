@@ -203,6 +203,32 @@ fn bands_of_a_page_with_annotations() {
     assert_bands_are_the_page(&s, &RenderParams::new(SCALE), "annotations");
 }
 
+/// Strokes far from the page's origin, where a device coordinate carries
+/// fewer fraction bits than it does near a band's own origin: a thin rule
+/// on a fractional row, a hairline, a dashed curve with round caps and
+/// joins under a rotated and sheared matrix, and a translucent
+/// fill-and-stroke.
+#[test]
+fn bands_of_strokes_far_from_the_origin() {
+    let pdf = one_page(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+         /Resources << /ExtGState << /A << /CA 0.5 /ca 0.5 >> >> >> /Contents 4 0 R >>",
+        vec![stream_object(
+            "",
+            b"0.75 w 36 599.4 m 576 599.4 l S \
+              0 w 40.3 81.7 m 570.1 311.9 l S \
+              q 0.83 0.41 -0.37 0.91 211.3 97.7 cm 1 0 0 RG 3.3 w 1 J 1 j [7.1 3.3] 1.7 d \
+              10.2 20.4 m 90.7 300.1 250.3 -40.9 301.9 260.6 c 12.5 199.3 l S Q \
+              q /A gs 0 0 1 rg 0 0.5 0 RG 5.7 w 301.3 401.9 207.7 143.3 re B Q \
+              q 0.013 0 0 0.013 50 650 cm 400 w 1 J 1 j 1000.5 2000.5 m 30000 5000 l 20000 9000 l S Q",
+        )],
+    );
+    let s = session_of(pdf, &SessionConfig::with_policy(BackendPolicy::CpuOnly));
+    assert_bands_are_the_page(&s, &RenderParams::new(SCALE), "strokes");
+    let region = RenderRegion::new(301, 274, 700, 274);
+    assert_bands_are_the_page(&s, &RenderParams::new(SCALE).with_region(region), "region");
+}
+
 /// The corpus fixtures, by file name.
 const CORPUS: [&str; 10] = [
     "corpus-01-native-text-small.pdf",

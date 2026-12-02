@@ -163,6 +163,7 @@ fn hairline(path: &Path, clip: &Clip, w: u32, h: u32) -> Vec<bool> {
         line_dash: &[],
         line_dash_phase: 0.0,
         vector_antialias: false,
+        shift: (0.0, 0.0),
     };
     let mut painted = vec![false; w as usize * h as usize];
     hairline_runs(path, &IDENTITY, &params, clip, w, h, |x0, x1, y| {
