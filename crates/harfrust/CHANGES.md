@@ -221,8 +221,11 @@ Not applicable:
   vendored).
 - bc38b4e: upstream's 0.16.2 release.
 
-Later than the range: 83ce296 (language tag length limit, with C API
-changes) and 88a044e (WASM debug messages) come after `8343c3229` and
-are left for the next review.
+Through `83ce2966e` (2026-12-01), reviewed 2026-12-02: 83ce296 is
+brought over in `src/language.rs` (a language tag matched against AAT
+selectors reads up to 255 bytes, not 63, as HarfBuzz does; the shaper
+here is given no language, so output is unchanged); its C API and
+shaping-suite changes are not carried. 88a044e (WASM guest debug
+messages) is left out with the WASM shaper.
 
 Rejected: none.
