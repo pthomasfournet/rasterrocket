@@ -168,7 +168,7 @@ Single source of truth for pixel types and colour math. No SIMD, no I/O.
   over `S::MAX` and a wide product type (`u32`, `u64`), conversions between
   depths; `SampleDepth` (`Eight`, `Sixteen`)
 - Concrete: `Rgb8`, `Gray8`, `Cmyk8`, `DeviceN8`, and at 16 bits `Rgb16`,
-  `Gray16`, `Cmyk16`, `DeviceN16`; `AnyColor`
+  `Gray16`, `Cmyk16`, `DeviceN16`
 - `PixelMode` enum — `Mono1 | Mono8 | Rgb8 | Bgr8 | Xbgr8 | Cmyk8 | DeviceN8 |
   Mono16 | Rgb16 | DeviceN16 | Cmyk16`
 - `TransferLut` — `[u8; 256]` newtype for transfer functions
@@ -237,9 +237,9 @@ curves (round caps and joins) are flattened and its edges scanned there.
 `StrokeParams::flatness` is a distance in the path's space: the path is
 flattened to it there, and the outline in device space to the same distance
 under the matrix's area scale `√|det|`. The geometry
-stages are public on their own: `fill::aa_fill_coverage` (the coverage
-tables an antialiased fill composites), `aa_stroke_coverage` (that of a
-stroke's outline) and `hairline_runs` (the pixel runs of a zero-width
+stages are public on their own: `fill::aa_fill_outlines` (the outlines
+an antialiased fill rasterises), `aa_stroke_outline` (that of a
+stroke) and `hairline_runs` (the pixel runs of a zero-width
 stroke), so a caller can scan-convert exactly as `fill` and `stroke` do and
 composite elsewhere.
 

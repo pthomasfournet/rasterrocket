@@ -3220,6 +3220,8 @@ running heads set beside the page, counted `off_page`.  No
 pixel changes (ab_render: 0 of 215 fixture outputs).  The CLI prints no
 page diagnostics, so its output is unchanged.
 
+**Unreleased on master: unused public items of the colour and raster crates are removed.** `AnyColor` (a mode-erased pixel value), `ThinLineMode`, `fill::aa_fill_coverage` and `aa_stroke_coverage` had no caller in the workspace; the coverage of an outline remains available through `aa_fill_outlines` and `aa_stroke_outline`. Internal crates only; the `rasterrocket` API is unchanged.
+
 **Unreleased on master: comic-archive input is a CLI feature, `comic`, on by default.** The CLI linked the comic crate and its image decoders unconditionally. `--no-default-features --features bundled-fonts` now builds a PDF-only `rrocket` with 120 packages instead of 172, which refuses comic input with a message naming the feature; the default build is unchanged, and `av1-asm` implies `comic`.
 
 **Unreleased on master: the font forks' test data comes from crates.io.** `crates/font_test_data`, a copy of upstream's `font-test-data` 0.10.1 differing by one lint edit, held 7.8 MB of test fonts (15.5% of tracked bytes) used only by test suites. The read-fonts and skrifa forks and `rasterrocket-font` now take `font-test-data =0.10.1` from the registry; the three fonts the workspace's own tests and the instruction-count benchmark read by path (Ahem, a Tinos subset, a Material Symbols subset, 40 KB) are in `tests/fixtures/fonts/`, and the fuzz seeder finds upstream's fonts through `cargo metadata`. No library code changes.

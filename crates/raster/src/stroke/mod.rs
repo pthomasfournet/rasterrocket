@@ -1,7 +1,7 @@
 //! Stroke rasterization.
 //!
 //! Public entry points are [`stroke`] and [`stroke_outline`], and the
-//! geometry stages of a stroke, [`aa_stroke_coverage`] and [`hairline_runs`];
+//! geometry stages of a stroke, [`aa_stroke_outline`] and [`hairline_runs`];
 //! the helpers (`stroke_narrow`, `stroke_wide`, and the path-shaping
 //! functions in the private `path` submodule) are crate-internal
 //! implementation details.
@@ -19,7 +19,7 @@ use path::{MAX_DASHES, dash_count, dash_cycle, flatten_path, make_dashed_path, m
 
 use crate::bitmap::Bitmap;
 use crate::clip::{Clip, ClipResult};
-use crate::coverage::{AreaOutline, CoverageTable};
+use crate::coverage::AreaOutline;
 use crate::fill::{aa_fill_outlines, fill_area};
 use crate::path::{Path, PathBuilder, collinear};
 use crate::pipe::{PipeSrc, PipeState, render_bitmap_span};
@@ -285,23 +285,6 @@ pub fn hairline_runs(
         return;
     };
     narrow_runs(clip, &path, matrix, params, width, height, emit);
-}
-
-/// The coverage table an antialiased [`stroke`] of `path` composites: the
-/// table of [`aa_stroke_outline`]; `None` for a hairline and for a stroke
-/// that covers no pixel.
-#[must_use]
-pub fn aa_stroke_coverage(
-    path: &Path,
-    matrix: &[f64; 6],
-    params: &StrokeParams<'_>,
-    clip: &Clip,
-    width: u32,
-    height: u32,
-) -> Option<CoverageTable> {
-    aa_stroke_outline(path, matrix, params, clip, width, height)
-        .map(|outline| outline.table())
-        .filter(|t| !t.is_empty())
 }
 
 /// The outline an antialiased [`stroke`] of `path` rasterises.

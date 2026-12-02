@@ -19,7 +19,7 @@
 
 use crate::bitmap::Bitmap;
 use crate::clip::{Clip, ClipResult};
-use crate::coverage::{AreaOutline, AreaRaster, BLOCK, CoverageTable, run_len, scale, uniform};
+use crate::coverage::{AreaOutline, AreaRaster, BLOCK, run_len, scale, uniform};
 use crate::path::{Path, PathBuilder, collinear};
 use crate::pipe::{self, PipeSrc, PipeState};
 use crate::scanner::XPathScanner;
@@ -310,30 +310,6 @@ fn area_rows(
         scale(coverage, weight);
         emit(y, x, coverage);
     });
-}
-
-/// The coverage tables an antialiased fill of `path` composites, in order:
-/// the tables of [`aa_fill_outlines`], empty ones left out.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the geometry, clip, bitmap size and fill rule are independent inputs"
-)]
-#[must_use]
-pub fn aa_fill_coverage(
-    path: &Path,
-    matrix: &[f64; 6],
-    flatness: f64,
-    clip: &Clip,
-    width: u32,
-    height: u32,
-    eo: bool,
-    with_lines: bool,
-) -> Vec<CoverageTable> {
-    aa_fill_outlines(path, matrix, flatness, clip, width, height, eo, with_lines)
-        .iter()
-        .map(AreaOutline::table)
-        .filter(|t| !t.is_empty())
-        .collect()
 }
 
 /// The outlines an antialiased fill of `path` rasterises, in order.
