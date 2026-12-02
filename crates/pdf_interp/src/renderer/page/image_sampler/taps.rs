@@ -211,6 +211,19 @@ impl<'a, const N: usize, S: Sample> BlendedRows<'a, N, S> {
 }
 
 impl SeparableTaps {
+    /// The source column that bounding-box column 0 reads when every
+    /// column `i` reads source column `start + i` alone, unweighted: a draw
+    /// placed one sample per device pixel along x.
+    pub(in crate::renderer::page) fn unit_columns(&self) -> Option<u32> {
+        let (start, _) = (*self.cols.first()?)?;
+        let start = start[0];
+        self.cols
+            .iter()
+            .zip(start..)
+            .all(|(col, x)| matches!(*col, Some(([left, _], 0)) if left == x))
+            .then_some(start)
+    }
+
     /// The bounding-box columns whose source x lies on the image, when they
     /// are one run: a row with y taps has taps at exactly these columns.
     /// `None` when no column lies on the image or the run has a gap.

@@ -275,6 +275,14 @@ impl PageRenderer<'_> {
                     && rgb_transfer.is_none()
             })
             .and_then(SeparableTaps::on_image_columns);
+        // A row-blended draw placed one sample per pixel along x: a row
+        // whose source y is one unweighted sample row reads that row's
+        // samples `[start, start + span)` as they are, the blend of a single
+        // sample at full weight being the sample.
+        let unit_start = separable
+            .as_ref()
+            .filter(|_| row_blend.is_some())
+            .and_then(SeparableTaps::unit_columns);
         for dy in grid.y0..grid.y1 {
             let Some(row_clip) = grid_clip.row(dy) else {
                 continue;
@@ -282,11 +290,19 @@ impl PageRenderer<'_> {
             // `Some((columns, row taps))` for a separable grid; a row whose
             // source y lies off the image admits no pixel.
             let separable_row = separable.as_ref().map(|cols| (cols, grid.row_taps(dy)));
-            let samples = match (row_blend.as_mut(), separable_row) {
-                (Some(RowBlend::Rgb(rows)), Some((_, Some(row)))) => {
+            let samples = match (row_blend.as_mut(), separable_row, unit_start) {
+                (Some(blend), Some((_, Some(([sy, _], 0)))), Some(sx)) => {
+                    let at = (sy as usize * img_w + sx as usize) * bpp;
+                    let source = &samples_of[at..at + span * bpp];
+                    match blend {
+                        RowBlend::Rgb(_) => RowSamples::Rgb(source.as_chunks::<3>().0),
+                        RowBlend::Gray(_) => RowSamples::Gray(source.as_chunks::<1>().0),
+                    }
+                }
+                (Some(RowBlend::Rgb(rows)), Some((_, Some(row))), _) => {
                     RowSamples::Rgb(rows.blend_row(row, rgb))
                 }
-                (Some(RowBlend::Gray(rows)), Some((_, Some(row)))) => {
+                (Some(RowBlend::Gray(rows)), Some((_, Some(row))), _) => {
                     RowSamples::Gray(rows.blend_row(row, gray))
                 }
                 _ => RowSamples::PerPixel,

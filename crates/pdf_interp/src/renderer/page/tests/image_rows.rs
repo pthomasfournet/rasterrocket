@@ -213,6 +213,20 @@ fn a_row_the_clip_crosses_composites() {
     assert_each(&page, |x, _, v| v == if x <= 4 { 0 } else { 255 });
 }
 
+/// A draw magnified by 1.04 and placed 0.31 pixels left reads source
+/// columns `0, 1, …, 7` at device columns `0, 1, …, 7`, each blended with
+/// its right neighbour by a weight that is not zero; the blend is not a
+/// sample, so not a multiple of the ramp's step of 4.  The same holds
+/// along y for rows.
+#[test]
+fn consecutive_weighted_taps_blend() {
+    let blended = |page: &[u8]| page.iter().any(|v| v % 4 != 0);
+    let page = render("q 8.32 0 0 8 -0.31 0 cm /Im Do Q");
+    assert!(blended(&page), "columns: {page:?}");
+    let page = render("q 8 0 0 8.32 0 -0.312 cm /Im Do Q");
+    assert!(blended(&page), "rows: {page:?}");
+}
+
 /// A soft-masked image takes its alpha from the mask: an all-transparent
 /// mask paints nothing.
 #[test]
