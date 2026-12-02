@@ -26,6 +26,8 @@ unsafe extern "C" {
     pub(crate) fn cuStreamCreate(stream: *mut CUstream, flags: u32) -> i32;
     pub(crate) fn cuStreamDestroy(stream: CUstream) -> i32;
     pub(crate) fn cuStreamSynchronize(stream: CUstream) -> i32;
+    pub(crate) fn cuStreamGetFlags(stream: CUstream, flags: *mut u32) -> i32;
+    pub(crate) fn cuDeviceGetAttribute(value: *mut i32, attribute: i32, device: i32) -> i32;
 }
 
 // ── CUDA runtime API (libcudart.so) ──────────────────────────────────────────

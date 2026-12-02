@@ -372,9 +372,9 @@ fn main() {
     }
 
     // GPU deskew: CUDA NPP geometry library (nppiRotate_8u_C1R_Ctx lives in
-    // libnppig; the stream context helpers nppSetStream/nppGetStreamContext live
-    // in libnppc).  cudart and the driver are also required for cudaMalloc /
-    // cudaMemcpy / cuStreamSynchronize.
+    // libnppig, which needs NPP's core library libnppc).  cudart and the
+    // driver are also required for cudaMemcpyAsync, the device attributes
+    // the NPP stream context is filled from, and cuStreamSynchronize.
     if env::var("CARGO_FEATURE_GPU_DESKEW").is_ok() {
         for lib in ["nppig", "nppc", "cudart"] {
             link_lib_in_dir(&cuda_lib_dirs, lib, "gpu-deskew");
