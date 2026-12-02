@@ -477,7 +477,7 @@ fn compile_cuda_kernels(kernels_dir: &Path, out_dir: &Path, nvcc: &OsStr, host: 
         let ptx = out_dir.join(format!("{kernel}.ptx"));
         run_tool(
             host.apply(&mut Command::new(nvcc))
-                .args(["--ptx", &format!("-arch={arch}"), "-O3", "--use_fast_math"])
+                .args(["--ptx", &format!("-arch={arch}"), "-O3"])
                 .arg("-o")
                 .arg(&ptx)
                 .arg(&src),
