@@ -239,9 +239,23 @@ fn dispatch_unpack(packed: &[u8], width: usize, out: &mut [u8]) {
 /// Each output byte is `0xFF` if the corresponding bit was set, `0x00` otherwise.
 /// Uses the best SIMD available for the target arch (SSE2 on x86-64, NEON on
 /// aarch64), with a scalar fallback for other targets or widths < 16.
+///
+/// # Panics
+///
+/// If `out` is shorter than `width` bytes or `packed` shorter than
+/// `width.div_ceil(8)` bytes.  The vector kernels write through raw
+/// pointers, so both bounds are checked in every build.
 pub fn unpack_mono_row(packed: &[u8], width: usize, out: &mut [u8]) {
-    debug_assert!(out.len() >= width);
-    debug_assert!(packed.len() >= width.div_ceil(8));
+    assert!(
+        out.len() >= width,
+        "unpack_mono_row: output of {} bytes for {width} pixels",
+        out.len()
+    );
+    assert!(
+        packed.len() >= width.div_ceil(8),
+        "unpack_mono_row: {} packed bytes for {width} pixels",
+        packed.len()
+    );
     dispatch_unpack(packed, width, out);
 }
 
@@ -250,6 +264,18 @@ pub fn unpack_mono_row(packed: &[u8], width: usize, out: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "output of 31 bytes for 32 pixels")]
+    fn short_output_is_refused() {
+        unpack_mono_row(&[0xFF; 4], 32, &mut [0; 31]);
+    }
+
+    #[test]
+    #[should_panic(expected = "3 packed bytes for 32 pixels")]
+    fn short_input_is_refused() {
+        unpack_mono_row(&[0xFF; 3], 32, &mut [0; 32]);
+    }
 
     fn make_packed(bits: &[u8]) -> Vec<u8> {
         // `bits` is an array of 0/1 values; pack MSB-first.
