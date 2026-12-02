@@ -1476,7 +1476,10 @@ default), reads and skips a DNL segment, and adds
 `JpegDecoder::intact_rows` (the rows decoded from intact scan data; the
 interpreter reports an image with fewer as partial) and
 `JpegDecoder::set_max_coefficient_bytes` (a bound on the coefficients a
-frame holds whole). `rav1d` decodes the AV1 pictures of AVIF comic pages
+frame holds whole), and `JpegDecoder::adobe_transform` and
+`JpegDecoder::set_input_colorspace`, with which the interpreter applies a
+`DCTDecode` filter's `/ColorTransform` to a stream without an Adobe `APP14`
+segment. `rav1d` decodes the AV1 pictures of AVIF comic pages
 through the fork's safe single-picture entry point `decode_still`
 (`still_layout` reads a stream's chroma layout without decoding); its
 `asm` feature builds the assembly kernels.

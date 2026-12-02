@@ -327,3 +327,92 @@ fn app14_marker_order_does_not_change_rgb_classification() {
     assert_rgb_decode("APP14 before SOF", before_sof);
     assert_rgb_decode("APP14 after SOF", &after_sof);
 }
+
+/// `data` without its JFIF (APP0) and Adobe (APP14) segments.
+fn without_app0_and_app14(data: &[u8]) -> Vec<u8> {
+    let mut result = data[..2].to_vec();
+    let mut offset = 2;
+    while offset + 4 <= data.len() && data[offset] == 0xFF && data[offset + 1] != 0xDA {
+        let end =
+            offset + 2 + usize::from(u16::from_be_bytes([data[offset + 2], data[offset + 3]]));
+        if !matches!(data[offset + 1], 0xE0 | 0xEE) {
+            result.extend_from_slice(&data[offset..end]);
+        }
+        offset = end;
+    }
+    result.extend_from_slice(&data[offset..]);
+    result
+}
+
+#[test]
+fn adobe_transform_is_reported_once_the_headers_are_decoded() {
+    let rgb = include_bytes!("images/app14/baseline_rgb.jpg");
+    for (data, transform) in [
+        (rgb.to_vec(), Some(0)),
+        (with_adobe_transform(rgb, 1), Some(1)),
+        (with_adobe_transform(rgb, 2), Some(2)),
+        (without_app0_and_app14(rgb), None),
+    ] {
+        let mut decoder = JpegDecoder::new(ZCursor::new(&data));
+        assert_eq!(decoder.adobe_transform(), None);
+        decoder.decode_headers().unwrap();
+        assert_eq!(decoder.adobe_transform(), transform);
+    }
+}
+
+/// Samples taken as RGB are copied to RGB output unconverted: they equal
+/// the YCbCr samples the default resolution copies to YCbCr output.
+#[test]
+fn an_input_colorspace_set_after_the_headers_replaces_the_resolved_one() {
+    let data = without_app0_and_app14(include_bytes!("images/app14/baseline_ycbcr.jpg"));
+
+    let raw = JpegDecoder::new_with_options(
+        ZCursor::new(&data),
+        DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::YCbCr),
+    )
+    .decode()
+    .unwrap();
+    let converted = JpegDecoder::new(ZCursor::new(&data)).decode().unwrap();
+    assert_ne!(raw, converted);
+
+    let mut decoder = JpegDecoder::new(ZCursor::new(&data));
+    decoder.decode_headers().unwrap();
+    assert_eq!(decoder.adobe_transform(), None);
+    assert_eq!(decoder.input_colorspace(), Some(ColorSpace::YCbCr));
+    decoder.set_input_colorspace(ColorSpace::RGB).unwrap();
+    assert_eq!(decoder.input_colorspace(), Some(ColorSpace::RGB));
+    assert_eq!(decoder.decode().unwrap(), raw);
+}
+
+/// Four components with no APP14 segment are CMYK; taken as YCCK, their
+/// YCCK output is the same samples, unconverted.
+#[test]
+fn four_components_can_be_taken_as_ycck() {
+    let data = without_app0_and_app14(include_bytes!("images/app14/baseline_cmyk.jpg"));
+    let cmyk = JpegDecoder::new_with_options(
+        ZCursor::new(&data),
+        DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::CMYK),
+    )
+    .decode()
+    .unwrap();
+
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::YCCK);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&data), options);
+    decoder.decode_headers().unwrap();
+    assert_eq!(decoder.input_colorspace(), Some(ColorSpace::CMYK));
+    decoder.set_input_colorspace(ColorSpace::YCCK).unwrap();
+    assert_eq!(decoder.decode().unwrap(), cmyk);
+}
+
+#[test]
+fn an_input_colorspace_needs_the_headers_and_the_frame_component_count() {
+    let data = include_bytes!("images/app14/baseline_rgb.jpg");
+    let mut decoder = JpegDecoder::new(ZCursor::new(data));
+    assert!(decoder.set_input_colorspace(ColorSpace::RGB).is_err());
+    decoder.decode_headers().unwrap();
+    assert!(decoder.set_input_colorspace(ColorSpace::CMYK).is_err());
+    assert!(decoder.set_input_colorspace(ColorSpace::Luma).is_err());
+    assert_eq!(decoder.input_colorspace(), Some(ColorSpace::RGB));
+    decoder.set_input_colorspace(ColorSpace::YCbCr).unwrap();
+    assert_eq!(decoder.input_colorspace(), Some(ColorSpace::YCbCr));
+}

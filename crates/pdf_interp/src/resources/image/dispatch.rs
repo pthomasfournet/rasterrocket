@@ -12,7 +12,9 @@ use pdf::{Document, Object, Stream};
 
 use crate::resources::DictView;
 
-use super::codecs::{JpxOptions, decode_ccitt, decode_dct, decode_jbig2, decode_jpx};
+use super::codecs::{
+    JpxOptions, dct_color_transform, decode_ccitt, decode_dct, decode_jbig2, decode_jpx,
+};
 use super::colorspace::{ImageColour, KeySamples, Samples};
 use super::filters::{image_filter_chain, is_transport_filter, terminal_decode_parms};
 use super::raw::{apply_stencil_decode, decode_raw};
@@ -163,6 +165,7 @@ pub(super) fn decode_image_stream(
             w,
             h,
             ctx,
+            dct_color_transform(doc, parms),
             #[cfg(feature = "cache")]
             dct_cache,
         ),

@@ -6,6 +6,8 @@ use crate::resources::image::ImageData;
 use crate::resources::image::colorspace::{Layout, Samples};
 
 #[cfg(test)]
+mod color_transform_tests;
+#[cfg(test)]
 mod repair_tests;
 mod stream;
 
@@ -29,6 +31,15 @@ use gpu::cache::{
 /// them: an Adobe JPEG that stores inverted ink carries `/Decode [1 0 1 0 1
 /// 0 1 0]`, which the colour conversion applies, so no inversion is implied
 /// by the JPEG itself.  A YCCK stream is converted to CMYK here.
+///
+/// `color_transform` is the `/ColorTransform` entry of the filter's
+/// parameters ([`color_transform`]).  A stream with an Adobe APP14 segment
+/// takes its colour transform from that segment.  Without one, a
+/// `/ColorTransform` of 0 makes three components RGB, unconverted, and a
+/// non-zero one makes four components YCCK.  Otherwise the decoder decides:
+/// three components are YCbCr and four CMYK, the entry's defaults of 1 and
+/// 0, except that three components identified `R`, `G`, `B` with no JFIF
+/// segment are RGB.
 #[expect(
     clippy::too_many_lines,
     reason = "GPU dispatch paths (nvjpeg, vaapi) plus the CPU decode path are each short; \
@@ -53,6 +64,7 @@ pub(in crate::resources::image) fn decode_dct(
         )
     )]
     ctx: &mut crate::resources::image::ImageDecodeCtx<'_>,
+    color_transform: Option<bool>,
     #[cfg(feature = "cache")] cache_ctx: Option<&DctCacheCtx<'_>>,
 ) -> Option<Samples> {
     use zune_core::bytestream::ZCursor;
@@ -68,8 +80,17 @@ pub(in crate::resources::image) fn decode_dct(
     #[cfg(feature = "vaapi")]
     let vaapi = ctx.vaapi;
 
+    // A stream whose input colour space `/ColorTransform` may replace is
+    // decoded on the CPU alone: the device decoders resolve the colour space
+    // from the stream, and the image cache shares samples between streams of
+    // equal bytes, whatever their parameters.
+    #[cfg(any(feature = "cache", feature = "nvjpeg", feature = "vaapi"))]
+    let host_only = color_transform.is_some_and(|transform| {
+        jpeg_sof(data).is_some_and(|sof| forced_input(sof.components, transform).is_some())
+    });
+
     #[cfg(feature = "cache")]
-    let cache_ctx = cache_ctx.filter(|ctx| !ctx.draw_reduces(data));
+    let cache_ctx = cache_ctx.filter(|ctx| !host_only && !ctx.draw_reduces(data));
 
     // Device-image-cache fast path: if a cache is wired in and the encoded
     // bytes are already cached (cross-document content-hash dedup),
@@ -101,7 +122,7 @@ pub(in crate::resources::image) fn decode_dct(
     // see the constant's docs). The expect is on the per-call site; the
     // threshold itself is not a constant truth.
     #[cfg(feature = "nvjpeg")]
-    if let Some(dec) = gpu {
+    if let Some(dec) = gpu.filter(|_| !host_only) {
         let is_eligible = matches!(
             jpeg_variant,
             Some(gpu::JpegVariant::Baseline | gpu::JpegVariant::Progressive)
@@ -125,6 +146,7 @@ pub(in crate::resources::image) fn decode_dct(
     // the VapiJpegDecoder, eliminating Mesa driver contention across Rayon workers.
     #[cfg(feature = "vaapi")]
     if let Some(handle) = vaapi
+        && !host_only
         && matches!(jpeg_variant, Some(gpu::JpegVariant::Baseline))
         && {
             #[expect(
@@ -195,16 +217,28 @@ pub(in crate::resources::image) fn decode_dct(
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
     decoder.set_max_coefficient_bytes(usize::try_from(coefficient_budget).unwrap_or(usize::MAX));
 
-    // An Adobe APP14 transform other than 0 marks a four-component stream as
-    // YCCK. The decoder has no YCCK → CMYK mapping, so request YCCK unchanged
-    // and convert it below.
-    let ycck = components == 4 && {
+    // The decoder resolves the input colour space from the headers; with no
+    // Adobe APP14 segment, `/ColorTransform` may replace it.
+    if components > 1 {
         decoder
             .decode_headers()
             .map_err(|e| log::warn!("image: DCTDecode header error: {e}"))
             .ok()?;
-        decoder.input_colorspace() == Some(ZColorSpace::YCCK)
-    };
+        if decoder.adobe_transform().is_none()
+            && let Some(input) =
+                color_transform.and_then(|transform| forced_input(components, transform))
+        {
+            decoder
+                .set_input_colorspace(input)
+                .map_err(|e| log::warn!("image: DCTDecode: /ColorTransform: {e}"))
+                .ok()?;
+        }
+    }
+
+    // An Adobe APP14 transform other than 0, or a `/ColorTransform` other
+    // than 0, marks a four-component stream as YCCK. The decoder has no
+    // YCCK → CMYK mapping, so request YCCK unchanged and convert it below.
+    let ycck = components == 4 && decoder.input_colorspace() == Some(ZColorSpace::YCCK);
     if ycck {
         decoder.set_options(options.jpeg_set_out_colorspace(ZColorSpace::YCCK));
     }
@@ -275,6 +309,35 @@ pub(in crate::resources::image) fn decode_dct(
         return Some(try_decode_dct_cached_insert(cpu, hash, ctx));
     }
     Some(cpu)
+}
+
+/// The `/ColorTransform` entry of a `DCTDecode` filter's parameters `parms`
+/// (PDF 32000-1 §7.4.8, Table 13): whether the encoder transformed the
+/// colour components, `None` when the entry is absent or not a number.
+/// The dictionary and the entry may be indirect.
+pub(in crate::resources::image) fn color_transform(
+    doc: &pdf::Document,
+    parms: Option<&pdf::Object>,
+) -> Option<bool> {
+    let parms = doc.resolve(parms?).ok()?;
+    let parms = crate::resources::DictView::new(doc, parms.as_dict()?);
+    parms.i64(b"ColorTransform").map(|transform| transform != 0)
+}
+
+/// The input colour space a `/ColorTransform` of `transform` gives a
+/// stream of `components` without an Adobe APP14 segment, where it differs
+/// from the one the decoder resolves: RGB for three untransformed
+/// components, YCCK for four transformed ones.
+const fn forced_input(
+    components: u8,
+    transform: bool,
+) -> Option<zune_core::colorspace::ColorSpace> {
+    use zune_core::colorspace::ColorSpace;
+    match (components, transform) {
+        (3, false) => Some(ColorSpace::RGB),
+        (4, true) => Some(ColorSpace::YCCK),
+        _ => None,
+    }
 }
 
 /// Device-image-cache plumbing for `decode_dct`.  When set, [`decode_dct`]

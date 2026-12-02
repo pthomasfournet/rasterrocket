@@ -210,6 +210,22 @@ unless the entry says otherwise.
   20.4 → 19.8 G user cycles (−2.7 %), corpus-08 and -09 (pages 1–60)
   −0.5 %; page hashes identical.
 
+- **`JpegDecoder::adobe_transform` and `JpegDecoder::set_input_colorspace`
+  (new API): the APP14 transform, and an input colour space chosen by the
+  caller.** `adobe_transform` returns the colour transform of the stream's
+  Adobe APP14 segment once the headers are decoded (`None` without one, or
+  before). `set_input_colorspace`, after the headers, replaces the colour
+  space resolved from them for the decode that follows; it fails before
+  the headers and for a colour space whose component count is not the
+  frame's. A container that carries the transform outside the stream (the
+  PDF `DCTDecode` filter's `/ColorTransform`) decides with the first and
+  applies with the second. Decodes that call neither are unchanged. Tests
+  in `tests/app14.rs`: `adobe_transform_is_reported_once_the_headers_are_decoded`,
+  `an_input_colorspace_set_after_the_headers_replaces_the_resolved_one`
+  (three components without APP0/APP14 taken as RGB give the YCbCr
+  samples unconverted), `four_components_can_be_taken_as_ycck`,
+  `an_input_colorspace_needs_the_headers_and_the_frame_component_count`.
+
 ## Upstream review (9706202c..7fd6c70b)
 
 The 139 upstream commits to the crate after the base were read; the fixes

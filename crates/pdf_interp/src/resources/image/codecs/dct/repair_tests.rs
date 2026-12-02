@@ -29,6 +29,7 @@ fn decode(data: &[u8], pdf_w: u32, pdf_h: u32) -> Option<Samples> {
         pdf_w,
         pdf_h,
         &mut ImageDecodeCtx::cpu(&doc),
+        None,
         #[cfg(feature = "cache")]
         None,
     )

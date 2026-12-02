@@ -386,6 +386,47 @@ where
             None
         };
     }
+    /// The colour transform of the stream's Adobe APP14 segment (0, 1 or 2).
+    ///
+    /// # Returns
+    /// - `Some(transform)`: the headers were decoded and hold an Adobe
+    ///   APP14 segment
+    /// - `None`: the stream has no Adobe APP14 segment, or the headers
+    ///   were not decoded
+    #[must_use]
+    pub fn adobe_transform(&self) -> Option<u8> {
+        if self.headers_decoded {
+            self.adobe_transform
+        } else {
+            None
+        }
+    }
+    /// Replaces the input colour space resolved from the headers, so the
+    /// samples are taken as `colorspace` when they are converted to the
+    /// output colour space.
+    ///
+    /// Takes effect for a decode that follows; the headers must have been
+    /// decoded ([`decode_headers`](Self::decode_headers)).
+    ///
+    /// # Errors
+    /// The headers were not decoded, or `colorspace` has a number of
+    /// components other than the frame's.
+    pub fn set_input_colorspace(&mut self, colorspace: ColorSpace) -> Result<(), DecodeErrors> {
+        if !self.headers_decoded {
+            return Err(DecodeErrors::FormatStatic(
+                "The input colour space is set after the headers are decoded",
+            ));
+        }
+        if colorspace.num_components() != self.components.len() {
+            return Err(DecodeErrors::Format(format!(
+                "Input colour space {colorspace:?} has {} components, the frame {}",
+                colorspace.num_components(),
+                self.components.len()
+            )));
+        }
+        self.input_colorspace = colorspace;
+        Ok(())
+    }
     /// Decides the input colour space from the frame's component count,
     /// the Adobe APP14 transform and the component identifiers, in that
     /// order, whatever the order of the marker segments.
