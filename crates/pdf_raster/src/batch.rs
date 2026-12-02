@@ -159,7 +159,7 @@ fn session_config_for(opts: &RasterOptions) -> SessionConfig {
 pub(crate) fn render_pages(
     path: &std::path::Path,
     opts: &RasterOptions,
-) -> impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)> {
+) -> impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)> + use<> {
     if let Some(e) = validate_opts(opts) {
         return PageIter {
             state: Some(Err(e)),
@@ -178,7 +178,7 @@ pub(crate) fn render_pages(
 pub(crate) fn render_pages_from_bytes(
     bytes: Vec<u8>,
     opts: &RasterOptions,
-) -> impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)> {
+) -> impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)> + use<> {
     if let Some(e) = validate_opts(opts) {
         return PageIter {
             state: Some(Err(e)),

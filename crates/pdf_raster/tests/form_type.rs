@@ -66,3 +66,17 @@ fn a_dynamic_xfa_form() {
         [FormType::XfaFull; 3]
     );
 }
+
+/// The page iterator owns what it renders from: it outlives the options it
+/// was made from and moves to another thread.
+#[test]
+fn the_page_iterator_outlives_its_options() {
+    let pages = {
+        let opts = RasterOptions::new(36.0);
+        raster_pdf_from_bytes(document(""), &opts)
+    };
+    let rendered = std::thread::spawn(move || pages.count())
+        .join()
+        .expect("render thread");
+    assert_eq!(rendered, 1);
+}

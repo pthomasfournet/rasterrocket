@@ -869,7 +869,7 @@ pub struct RenderedPage {
 pub fn raster_pdf(
     path: &Path,
     opts: &RasterOptions,
-) -> impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)> {
+) -> impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)> + use<> {
     batch::render_pages(path, opts)
 }
 
@@ -888,7 +888,7 @@ pub fn raster_pdf(
 pub fn raster_pdf_from_bytes(
     bytes: Vec<u8>,
     opts: &RasterOptions,
-) -> impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)> {
+) -> impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)> + use<> {
     batch::render_pages_from_bytes(bytes, opts)
 }
 
