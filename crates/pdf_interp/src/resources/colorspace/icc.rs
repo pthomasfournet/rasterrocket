@@ -15,7 +15,7 @@
 //! compiles into a 16-bit [`LinearRgb`] through the composite of
 //! [`crate::working_space::wide_composite`], and a gray one, whose colours
 //! are neutral, into the sRGB shaper, a neutral having the same value in
-//! both spaces.  The device → PCS table of a three- or four-channel
+//! both spaces.  The device → PCS table of a one-, three- or four-channel
 //! profile compiles into a grid over the device cube evaluated in floating
 //! point and interpolated in the simplices of its cells (see [`table`]),
 //! which serves both depths.  Any other 3- or 4-channel conversion (an
@@ -323,18 +323,18 @@ impl IccProfile {
         let model = Model::ALL[slot % MODELS];
         let form = [Form::Plain, Form::Absolute, Form::Compensated][slot / MODELS % FORMS];
         let space = WorkingSpace::ALL[slot / (MODELS * FORMS)];
-        // A three- or four-channel device → PCS table is tabulated here:
-        // the converter interpolates such a table multilinearly.
-        if model != Model::Matrix && matches!(self.n, 3 | 4) {
+        // A device → PCS table of one, three or four channels is tabulated
+        // here.
+        if model != Model::Matrix && matches!(self.n, 1 | 3 | 4) {
             let adjustment = match form {
                 Form::Plain => PcsAdjustment::None,
                 Form::Absolute => PcsAdjustment::Absolute(self.absolute?),
                 Form::Compensated => PcsAdjustment::Compensated(self.black(model)),
             };
-            let tabulated = if self.n == 3 {
-                tabulated::<3>(profile, model.intent(), adjustment, space)
-            } else {
-                tabulated::<4>(profile, model.intent(), adjustment, space)
+            let tabulated = match self.n {
+                1 => tabulated::<1>(profile, model.intent(), adjustment, space),
+                3 => tabulated::<3>(profile, model.intent(), adjustment, space),
+                _ => tabulated::<4>(profile, model.intent(), adjustment, space),
             };
             if tabulated.is_some() {
                 return tabulated;
@@ -568,7 +568,8 @@ pub(crate) enum IccConversion {
     /// whatever the media white, so the tint of that white is carried by
     /// the colorants of this shaper instead.
     GrayAbsolute(ProfileConversion),
-    /// Any other profile with `n` of 1, 3 or 4: an 8-bit transform whose
+    /// Any other profile with `n` of 1, 3 or 4, or a tabulated device →
+    /// PCS table of `n` channels: an 8-bit transform whose
     /// source pixel holds `n` channels, and its 16-bit counterpart.
     Transform {
         n: u8,

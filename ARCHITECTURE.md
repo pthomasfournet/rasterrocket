@@ -704,7 +704,9 @@ resources/
   colorspace/
     cal.rs           — CalGray / CalRGB through WhitePoint, Gamma, Matrix
     icc.rs           — ICCBased compiled once per document: matrix/TRC
-                       shaper or moxcms transform, else `/Alternate`
+                       shaper, a gray, RGB or CMYK device → PCS table
+                       tabulated on a grid, or a moxcms transform, else
+                       `/Alternate`
     lab.rs           — Lab through Range and WhitePoint, Bradford-adapted
                        to D65
   icc_shaper.rs      — matrix/TRC ICC input profiles evaluated to sRGB

@@ -334,6 +334,174 @@ fn cal_alternate_converts_through_its_parameters() {
     assert!(gray.iter().all(|&c| c.abs_diff(188) <= 1), "got {gray:?}");
 }
 
+/// A version 2 gray printer profile whose device → PCS model is a pair of
+/// `lut16Type` tables to Lab alone, with no `kTRC`: `AToB0` from `L* = 6`
+/// to 97 and `AToB1` from 9 to 100, each through the input curve `x^0.8`
+/// and a CLUT of nine nodes whose `a*` falls from 2 to 0 and `b*` rises
+/// from −6 to 2; media white `(0.93, 0.965, 0.76)`.
+fn gray_table_profile() -> Vec<u8> {
+    use moxcms::{DataColorSpace, LutDataType, LutStore, LutType, LutWarehouse, Matrix3d, Xyzd};
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "values in [0, 65 535]"
+    )]
+    let level = |v: f64| v.round() as u16;
+    let table = |l0: f64, l1: f64| {
+        let clut: Vec<u16> = (0..9)
+            .flat_map(|i| {
+                let t = f64::from(i) / 8.0;
+                let l = (l1 - l0).mul_add(t, l0);
+                let a = 2.0 * (1.0 - t);
+                let b = 8.0f64.mul_add(t, -6.0);
+                // The legacy Lab encoding of `lut16Type`.
+                [
+                    l / 100.0 * 65_280.0,
+                    (a + 128.0) * 256.0,
+                    (b + 128.0) * 256.0,
+                ]
+                .map(level)
+            })
+            .collect();
+        let input = (0..256)
+            .map(|i| level((f64::from(i) / 255.0).powf(0.8) * 65_535.0))
+            .collect();
+        LutWarehouse::Lut(LutDataType {
+            num_input_channels: 1,
+            num_output_channels: 3,
+            num_clut_grid_points: 9,
+            matrix: Matrix3d::IDENTITY,
+            num_input_table_entries: 256,
+            num_output_table_entries: 2,
+            input_table: LutStore::Store16(input),
+            clut_table: LutStore::Store16(clut),
+            output_table: LutStore::Store16(vec![0, 65_535, 0, 65_535, 0, 65_535]),
+            lut_type: LutType::Lut16,
+        })
+    };
+    let mut profile = ColorProfile::default();
+    profile.pcs = DataColorSpace::Lab;
+    profile.color_space = DataColorSpace::Gray;
+    profile.profile_class = moxcms::ProfileClass::OutputDevice;
+    profile.white_point = Xyzd {
+        x: 0.9642,
+        y: 1.0,
+        z: 0.8249,
+    };
+    profile.media_white_point = Some(Xyzd {
+        x: 0.93,
+        y: 0.965,
+        z: 0.76,
+    });
+    profile.lut_a_to_b_perceptual = Some(table(6.0, 97.0));
+    profile.lut_a_to_b_colorimetric = Some(table(9.0, 100.0));
+    let mut bytes = profile.encode().expect("encodes");
+    bytes[8] = 2;
+    bytes[9] = 0x40;
+    bytes
+}
+
+/// A gray profile whose device → PCS model is a table alone converts
+/// through that table, as Little CMS 2.17 does: `transicc -n -i <profile>
+/// -o '*sRGB'` with `-t0 -b`, `-t1`, `-t1 -b` and `-t3` gives the values
+/// below (clipped to `[0, 255]` here), which the 8-bit conversion meets
+/// within one level and the 16-bit one within a tenth of an 8-bit level,
+/// at 8-bit values and at the 16-bit values 3 213 and 51 464 between them.
+#[test]
+fn a_gray_device_to_pcs_table_converts_as_little_cms() {
+    use RenderingIntent::{AbsoluteColorimetric, Perceptual, RelativeColorimetric};
+    let doc = make_doc_with_stream(&gray_table_profile(), " /N 1");
+    // The 16-bit input levels, the 8-bit ones `257 · v`.
+    let inputs: [u16; 7] = [0, 257, 3213, 64 * 257, 128 * 257, 51_464, 65_535];
+    let cases: [(RenderingIntent, bool, [[f64; 3]; 7]); 4] = [
+        (
+            Perceptual,
+            true,
+            [
+                [-0.1620, -1.2459, 14.6854],
+                [3.5599, 2.7507, 17.9274],
+                [26.8441, 26.1888, 36.3632],
+                [82.4214, 81.5043, 87.7433],
+                [139.9604, 138.8278, 141.7648],
+                [201.7468, 200.4293, 199.5699],
+                [247.6168, 246.1820, 242.3716],
+            ],
+        ),
+        (
+            RelativeColorimetric,
+            false,
+            [
+                [25.1102, 24.8069, 33.5041],
+                [27.2892, 26.9511, 35.6069],
+                [42.0556, 41.5295, 49.7753],
+                [92.4044, 91.5142, 97.5651],
+                [148.9820, 147.8578, 150.7728],
+                [210.5224, 209.2071, 208.3492],
+                [256.3429, 254.9082, 251.0998],
+            ],
+        ),
+        (
+            RelativeColorimetric,
+            true,
+            [
+                [-0.7411, -1.3436, 17.1012],
+                [3.7823, 3.0578, 20.7575],
+                [30.4894, 29.7514, 40.6498],
+                [88.6069, 87.6602, 94.0739],
+                [147.3720, 146.2204, 149.2058],
+                [210.0079, 208.6750, 207.8055],
+                [256.3564, 254.9072, 251.0600],
+            ],
+        ),
+        (
+            AbsoluteColorimetric,
+            false,
+            [
+                [24.9496, 24.2121, 31.8174],
+                [27.1090, 26.3241, 33.8432],
+                [41.7433, 40.6839, 47.4915],
+                [91.6482, 89.9188, 93.5179],
+                [147.7269, 145.4173, 144.7547],
+                [208.7230, 205.8466, 200.1945],
+                [254.1373, 250.8623, 241.3571],
+            ],
+        ),
+    ];
+    for (intent, bpc, want) in cases {
+        let conv = IccConversion::load(&doc, (2, 0), 1, srgb(ColourIntent::new(intent, bpc)))
+            .expect("compiles");
+        assert!(matches!(*conv, IccConversion::Transform { n: 1, .. }));
+        for (&level, want) in inputs.iter().zip(want) {
+            let want = want.map(|v| v.clamp(0.0, 255.0));
+            let unit = f64::from(level) / 65_535.0;
+            let wide = conv.convert::<u16>(&doc, &[unit]).expect("converts");
+            for (got, w) in wide.iter().zip(want) {
+                let got = f64::from(*got) / 257.0;
+                assert!(
+                    (got - w).abs() <= 0.1,
+                    "{intent:?} bpc {bpc} at {level}: {wide:?} for {want:?}"
+                );
+            }
+            if level % 257 == 0 {
+                let narrow = conv.convert::<u8>(&doc, &[unit]).expect("converts");
+                for (got, w) in narrow.iter().zip(want) {
+                    assert!(
+                        (f64::from(*got) - w).abs() <= 1.0,
+                        "{intent:?} bpc {bpc} at {level}: {narrow:?} for {want:?}"
+                    );
+                }
+            }
+        }
+        // A run of image samples converts as each value does.
+        let samples: Vec<u8> = (0..=u8::MAX).collect();
+        let mut run = vec![0u8; 256 * 3];
+        conv.transform_pixels(&samples, &mut run).expect("converts");
+        for (&v, px) in samples.iter().zip(run.as_chunks::<3>().0) {
+            let one = conv.convert::<u8>(&doc, &[f64::from(v) / 255.0]);
+            assert_eq!(Some(*px), one, "{intent:?} bpc {bpc} at {v}");
+        }
+    }
+
 /// A document whose objects 4 and 5 are profile streams of `bytes`, of the
 /// dictionary entries `entries[0]` and `entries[1]`.
 fn twin_streams(bytes: &[u8], entries: [&str; 2]) -> Document {
