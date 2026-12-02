@@ -159,6 +159,10 @@ pub struct DeviceFallback {
     /// The images the first pass decoded, and the device colour
     /// conversions their decodes counted.
     image_memo: SharedImageMemo,
+    /// The page's tint-transform budget, which the first pass's decodes
+    /// drew on: shared, so the two passes together spend what one CPU
+    /// pass would.
+    tint_budget: std::rc::Rc<crate::resources::image::colorspace::TintBudget>,
     device_icc: (u32, u32),
 }
 
@@ -311,6 +315,7 @@ impl PageRenderer<'_> {
             warned_unknown_ops: std::mem::take(&mut self.warned_unknown_ops),
             warned_unknown_ops_capped: self.warned_unknown_ops_capped,
             image_memo: Rc::clone(&self.image_memo),
+            tint_budget: Rc::clone(&self.tint_budget),
             device_icc: (
                 self.diag.device_icc_conversions,
                 self.diag.device_icc_failures,
@@ -324,7 +329,9 @@ impl PageRenderer<'_> {
     /// budget, so the page executes the operators it would execute on the
     /// CPU alone; an operator warned about in the first pass is not warned
     /// about again; an image the first pass decoded is drawn from its
-    /// decode, whose device colour conversions this pass counts.  Call
+    /// decode, whose device colour conversions this pass counts, and the
+    /// images it decodes draw on the tint-transform budget the first pass
+    /// left.  Call
     /// before [`Self::execute`].
     pub fn resume_after_device(&mut self, fallback: DeviceFallback) {
         self.adopt_budget(WorkBudget {
@@ -334,6 +341,7 @@ impl PageRenderer<'_> {
         self.warned_unknown_ops = fallback.warned_unknown_ops;
         self.warned_unknown_ops_capped = fallback.warned_unknown_ops_capped;
         self.image_memo = fallback.image_memo;
+        self.tint_budget = fallback.tint_budget;
         let (conversions, failures) = fallback.device_icc;
         self.diag.device_icc_conversions = conversions;
         self.diag.device_icc_failures = failures;

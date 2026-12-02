@@ -420,7 +420,7 @@ fn a_page_refused_after_an_image_decodes_it_once() {
 fn image_operators_are_recorded() {
     let ops = crate::content::parse(b"/C Do BI /W 1 /H 1 /CS /G /BPC 8 ID P EI");
     assert_eq!(
-        super::device_page_ineligible(false, false, true, &ops),
+        super::device_page_ineligible(false, false, true, ops.iter().cloned()),
         None
     );
 }

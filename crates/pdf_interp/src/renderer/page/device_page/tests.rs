@@ -388,21 +388,24 @@ fn unsupported_paints_refuse_the_recording() {
 fn operators_that_paint_otherwise_are_found_before_recording() {
     let ops = crate::content::parse(b"0 0 10 10 re f BT (a) Tj ET /Im Do /Sh sh");
     assert_eq!(
-        device_page_ineligible(false, false, true, &ops),
+        device_page_ineligible(false, false, true, ops.iter().cloned()),
         Some("shading")
     );
     let ops = crate::content::parse(b"q 0 0 10 10 re f Q");
-    assert_eq!(device_page_ineligible(false, false, true, &ops), None);
     assert_eq!(
-        device_page_ineligible(true, true, false, &ops),
+        device_page_ineligible(false, false, true, ops.iter().cloned()),
+        None
+    );
+    assert_eq!(
+        device_page_ineligible(true, true, false, ops.iter().cloned()),
         Some("overprint simulation")
     );
     assert_eq!(
-        device_page_ineligible(false, true, false, &ops),
+        device_page_ineligible(false, true, false, ops.iter().cloned()),
         Some("page group")
     );
     assert_eq!(
-        device_page_ineligible(false, false, false, &ops),
+        device_page_ineligible(false, false, false, ops.iter().cloned()),
         Some("aliased vector paint")
     );
 }
@@ -432,6 +435,20 @@ fn a_command_list_past_its_byte_limit_refuses_the_recording() {
         record(&doc, 2000, 2000, &hairline),
         DeviceRecording::Refused("command list size")
     ));
+}
+
+/// The CPU pass after a refusal draws on the tint-transform budget the
+/// recording left, so the page curtails tint transforms where a CPU-only
+/// render would.
+#[test]
+fn the_cpu_pass_after_a_refusal_shares_the_tint_budget() {
+    let doc = doc();
+    let mut first = PageRenderer::new(50, 50, &doc, (4, 0));
+    first.record_for_device(true).expect("an RGB page records");
+    let fallback = first.take_device_fallback();
+    let mut second = PageRenderer::new(50, 50, &doc, (4, 0));
+    second.resume_after_device(fallback);
+    assert!(std::rc::Rc::ptr_eq(&first.tint_budget, &second.tint_budget));
 }
 
 /// A page refused late in its recording, after more than half of its
