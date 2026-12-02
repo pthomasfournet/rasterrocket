@@ -298,7 +298,16 @@ fn main() -> ExitCode {
     // (see `print`); other pages render in one pass.
     let (errors, spool_error) = spool.as_mut().map_or_else(
         || {
-            let errors: Vec<_> = pool.install(|| pages.par_iter().filter_map(render_one).collect());
+            // One page per rayon job: the default splitter hands the first
+            // pages to one worker as an unsplit run, so slow pages at the
+            // start of a document are not stolen by idle workers.
+            let errors: Vec<_> = pool.install(|| {
+                pages
+                    .par_iter()
+                    .with_max_len(1)
+                    .filter_map(render_one)
+                    .collect()
+            });
             (errors, None)
         },
         |spool| spool.render_job(&print_pages, &pages, &pool, render_one),
