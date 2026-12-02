@@ -74,6 +74,10 @@ impl GroupSpaceApproximations {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct PageDiagnostics {
+    /// Why the render stopped before executing every operator, `None` when
+    /// it ran to the end; the bitmap of a page with a reason is partial.
+    /// The same value [`super::PageRenderer::budget_status`] reports.
+    pub aborted: Option<RenderAbort>,
     /// `true` when at least one image `XObject` or inline image was blitted.
     pub has_images: bool,
     /// `true` when at least one text-showing operator (`Tj`, `TJ`, `'`, `"`)

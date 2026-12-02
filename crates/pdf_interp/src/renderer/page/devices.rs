@@ -192,6 +192,7 @@ impl PageRenderer<'_> {
     /// cache mid-page.
     #[cfg(feature = "cache")]
     pub fn set_image_cache(&mut self, cache: Option<ImageCache>, doc_id: DocId) {
+        self.require_unstarted("set_image_cache");
         self.cache_state = cache.map(|cache| CacheState {
             cache,
             doc_id,

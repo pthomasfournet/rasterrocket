@@ -266,6 +266,7 @@ impl PageRenderer<'_> {
     /// canvas, paints as a page group, or fills without antialiasing.  The
     /// renderer is unchanged then.
     pub fn record_for_device(&mut self, paths: bool) -> Result<(), &'static str> {
+        self.require_unstarted("record_for_device");
         if self.trace.is_some() {
             return Err("paint trace");
         }
@@ -334,6 +335,7 @@ impl PageRenderer<'_> {
     /// left.  Call
     /// before [`Self::execute`].
     pub fn resume_after_device(&mut self, fallback: DeviceFallback) {
+        self.require_unstarted("resume_after_device");
         self.adopt_budget(WorkBudget {
             ops: self.op_budget,
             ..fallback.budget

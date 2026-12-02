@@ -78,6 +78,7 @@ impl PageRenderer<'_> {
     /// [`set_document_images`](Self::set_document_images), whose store the
     /// state's image memo already holds.
     pub fn adopt_page_state(&mut self, state: PageState) {
+        self.require_unstarted("adopt_page_state");
         let PageState {
             image_memo,
             tint_budget,

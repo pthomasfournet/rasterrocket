@@ -902,6 +902,16 @@ impl<'doc> PageRenderer<'doc> {
         }
     }
 
+    /// Panic when an operator of the page has executed: `setter`
+    /// configures how the page is drawn and must precede
+    /// [`Self::execute`].
+    pub(crate) fn require_unstarted(&self, setter: &str) {
+        assert!(
+            self.ops_executed == 0,
+            "PageRenderer::{setter} must precede execute"
+        );
+    }
+
     /// Resolve indirect fonts through `fonts`, a store shared by every page
     /// of this renderer's document, instead of a store private to the page.
     /// Call before execute.
@@ -910,6 +920,7 @@ impl<'doc> PageRenderer<'doc> {
     /// store already serving another document is ignored, with a warning,
     /// and the page resolves its fonts itself.
     pub fn set_document_fonts(&mut self, fonts: Arc<DocumentFonts>) {
+        self.require_unstarted("set_document_fonts");
         if !fonts.bind(self.resources.doc()) {
             log::warn!(
                 "rasterrocket-interp: the document font store serves another document — \
@@ -928,6 +939,7 @@ impl<'doc> PageRenderer<'doc> {
     /// store already serving another document is ignored, with a warning,
     /// and the page decodes its images itself.
     pub fn set_document_images(&mut self, images: Arc<super::DocumentImages>) {
+        self.require_unstarted("set_document_images");
         if !images.bind(self.resources.doc()) {
             log::warn!(
                 "rasterrocket-interp: the document image store serves another document — \
@@ -944,6 +956,7 @@ impl<'doc> PageRenderer<'doc> {
     /// execute: the page clip is reset to the whole bitmap in the matching
     /// coverage mode.
     pub fn set_antialias(&mut self, text: bool, vector: bool) {
+        self.require_unstarted("set_antialias");
         self.text_antialias = text;
         self.vector_antialias = vector;
         self.font_cache = FontCache::new(Arc::clone(self.font_cache.document_fonts()), text);
@@ -953,6 +966,7 @@ impl<'doc> PageRenderer<'doc> {
     /// Draw optional content as `optional_content` configures it, and
     /// annotations for its purpose.  Call before execute.
     pub fn set_optional_content(&mut self, optional_content: Arc<crate::OptionalContent>) {
+        self.require_unstarted("set_optional_content");
         self.optional_content = std::cell::OnceCell::from(optional_content);
     }
 
@@ -983,10 +997,7 @@ impl<'doc> PageRenderer<'doc> {
         &mut self,
         group: Option<crate::resources::TransparencyGroupParams>,
     ) -> Result<(), raster::BitmapAllocError> {
-        debug_assert_eq!(
-            self.ops_executed, 0,
-            "set_page_group must precede execute: the page canvas is replaced"
-        );
+        self.require_unstarted("set_page_group");
         if group.is_some() != self.page_group.is_some() {
             let kind = self.canvas.kind();
             self.canvas = PageCanvas::try_new(kind, self.width, self.height, group.is_some())?;
@@ -1068,6 +1079,7 @@ impl<'doc> PageRenderer<'doc> {
     /// `true`.  The flag is polled before every operator, including those of
     /// forms, Type 3 glyphs and pattern cells.  Call before execute.
     pub fn set_cancel(&mut self, cancel: Arc<AtomicBool>) {
+        self.require_unstarted("set_cancel");
         self.cancel = Some(cancel);
     }
 
@@ -1397,9 +1409,11 @@ impl<'doc> PageRenderer<'doc> {
             canvas,
             buffers,
             ink_map,
-            diag,
+            mut diag,
+            budget_exceeded,
             ..
         } = self;
+        diag.aborted = budget_exceeded;
         (canvas, buffers, ink_map, diag)
     }
 

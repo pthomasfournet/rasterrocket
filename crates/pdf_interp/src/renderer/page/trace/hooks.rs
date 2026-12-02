@@ -28,6 +28,7 @@ impl PageRenderer<'_> {
     /// [`Self::execute`].  Only the renderer of a page's first window
     /// records: [`Self::adopt_page_state`] stops a later window's trace.
     pub fn set_paint_trace(&mut self) {
+        self.require_unstarted("set_paint_trace");
         let m = &self.initial_ctm;
         let scale = m[0].mul_add(m[3], -(m[1] * m[2])).abs().sqrt();
         self.trace = Some(Box::new(PaintTrace::new(

@@ -681,6 +681,39 @@ fn watchdog_op_budget_fires() {
     );
 }
 
+/// The diagnostics a stopped render finishes with carry the reason it
+/// stopped; those of a render that ran to the end carry none.
+#[test]
+fn finish_reports_why_the_render_stopped() {
+    use crate::content::Operator;
+    use crate::test_helpers::empty_doc;
+
+    let doc = empty_doc();
+    let ops: Vec<Operator> = std::iter::repeat_n(Operator::EndPath, 50).collect();
+    let mut stopped = PageRenderer::new(1, 1, &doc, (1, 0));
+    stopped.set_op_budget_for_test(10);
+    stopped.set_deadline_for_test(None);
+    stopped.execute(&ops);
+    let status = stopped.budget_status().cloned();
+    assert!(status.is_some());
+    assert_eq!(stopped.finish().1.aborted, status);
+
+    let mut whole = PageRenderer::new(1, 1, &doc, (1, 0));
+    whole.execute(&ops);
+    assert_eq!(whole.finish().1.aborted, None);
+}
+
+/// A setter that configures how the page is drawn panics once an operator
+/// of the page has executed.
+#[test]
+#[should_panic(expected = "set_antialias must precede execute")]
+fn a_setter_after_execute_panics() {
+    let doc = crate::test_helpers::empty_doc();
+    let mut renderer = PageRenderer::new(1, 1, &doc, (1, 0));
+    renderer.execute(&[crate::content::Operator::EndPath]);
+    renderer.set_antialias(false, false);
+}
+
 /// A raised cancel flag stops the render before its next operator and
 /// reaches a pattern-cell renderer through the shared budget.
 #[test]

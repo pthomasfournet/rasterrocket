@@ -611,6 +611,7 @@ Collected at zero extra cost during rendering.
 
 | Field | Type | Notes |
 |---|---|---|
+| `aborted` | `Option<RenderAbort>` | Why the render stopped before executing every operator (operator cap, deadline, form nesting, allocation failure, cancellation); `None` when it ran to the end. The bitmap of a page with a reason is partial. A page render through this crate's API returns `Err` in that case, so a returned page has `None`; the field serves callers of the renderer itself. |
 | `has_images` | `bool` | At least one image XObject or inline image was rendered. |
 | `has_vector_text` | `bool` | At least one text-showing operator (`Tj`, `TJ`, `'`, `"`) was executed. `false` on scan-only pages. |
 | `dominant_filter` | `Option<ImageFilter>` | Most common image decode filter on this page (`None` for pure-vector pages). |
