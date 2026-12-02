@@ -1135,7 +1135,6 @@ impl Args {
         self.validate_output_profile_flags()?;
         self.validate_fax_flags()?;
         self.validate_print_flags()?;
-        self.validate_deskew_flags()?;
         self.validate_threshold_flags()?;
         if self.mono && self.gray {
             return Err("--mono and --gray are mutually exclusive".to_owned());
@@ -1546,6 +1545,13 @@ impl Args {
                 .output_icc
                 .as_ref()
                 .is_some_and(|icc| icc.channels() == 1)
+    }
+
+    /// Validate the flags whose meaning depends on the output profile's
+    /// colour space; call once [`Self::output_icc`] holds the parsed
+    /// `--output-profile`.
+    pub(crate) fn validate_profile_dependent_flags(&self) -> Result<(), String> {
+        self.validate_deskew_flags()
     }
 
     /// Refuse `--deskew` with colour output: deskew straightens gray pages.
@@ -1986,6 +1992,25 @@ pub(crate) enum BackendArg {
 }
 
 impl Args {
+    /// Refuse `PDF_RASTER_BACKEND=vaapi` (when `--backend` does not override
+    /// it) in a build without VA-API, as a forced backend the build lacks is
+    /// refused at session open; the library reads the name as unknown and
+    /// would render under `auto`.
+    pub(crate) fn validate_backend_env(&self) -> Result<(), String> {
+        #[cfg(not(feature = "vaapi"))]
+        if self.backend.is_none()
+            && std::env::var("PDF_RASTER_BACKEND")
+                .is_ok_and(|value| value.trim().eq_ignore_ascii_case("vaapi"))
+        {
+            return Err(
+                "PDF_RASTER_BACKEND=vaapi: this rrocket was built without VA-API \
+                 (the vaapi feature); unset PDF_RASTER_BACKEND or choose another backend"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
     /// The backend policy: `--backend` when given, else the one
     /// `PDF_RASTER_BACKEND` names, else [`BackendPolicy::Auto`].
     pub(crate) fn policy(&self) -> BackendPolicy {

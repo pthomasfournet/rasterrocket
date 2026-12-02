@@ -110,7 +110,10 @@ fn main() -> ExitCode {
     if args.odd_only && args.even_only {
         return fail("--odd and --even are mutually exclusive");
     }
-    if let Err(e) = args.validate_format_flags() {
+    if let Err(e) = args
+        .validate_format_flags()
+        .and_then(|()| args.validate_backend_env())
+    {
         return fail(e);
     }
     args.apply_fax_preset();
@@ -125,6 +128,9 @@ fn main() -> ExitCode {
             Ok(icc) => args.output_icc = Some(icc),
             Err(e) => return fail(format_args!("--output-profile cannot be embedded: {e}")),
         }
+    }
+    if let Err(e) = args.validate_profile_dependent_flags() {
+        return fail(e);
     }
     if let Some(warning) = args.untagged_output_warning() {
         note!("rrocket: warning: {warning}");
