@@ -152,6 +152,20 @@ reviewed on 2026-11-14. Left out:
   subsetting, which no crate of the workspace calls.
 - #2459 (release version bumps): not applicable.
 
+Upstream history through `f9e95c6a3` (2026-11-19, read-fonts 0.47.0) was
+reviewed on 2026-12-02. Left out:
+
+- #2471, #2473, `ee7559d53`, `f9e95c6a3` (GSUB glyph closure: stage
+  allowance, pending outputs of repeated lookup records, budget charges)
+  and the read-fonts halves of `12cf8178b` and `e638bf45d` (closure and
+  layout feature walks bounded through shared offsets): not applicable;
+  the closure code serves subsetting, which no crate of the workspace
+  calls. Their other halves change upstream's skera subsetter, which this
+  fork does not carry.
+- `2bdcb5189` (`ClipList::clip`, the COLRv1 clip lookup split out of
+  `Colr::v1_clip_box` for skera): not applicable; the renderer reads no
+  colour glyphs, and the lookup is unchanged.
+
 ## Rebase history
 
 - 2026-11-04: rebased from fontations `cd4aaef57` (read-fonts 0.41.0) onto
