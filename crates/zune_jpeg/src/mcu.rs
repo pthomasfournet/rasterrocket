@@ -22,7 +22,7 @@ use crate::errors::DecodeErrors;
 use crate::marker::Marker;
 use crate::mcu_prog::get_marker;
 use crate::misc::{calculate_padded_width, setup_component_params};
-use crate::worker::{color_convert, upsample};
+use crate::worker::{color_convert, extend_visible_edges, upsample};
 use crate::JpegDecoder;
 
 /// The size of a DC block for a MCU.
@@ -1008,10 +1008,23 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 Ok(())
             };
 
+        let (h_max, v_max) = (self.h_max.max(1), self.v_max.max(1));
+        let height = usize::from(self.info.height);
         let comps = &mut self.components[..];
 
         if self.is_interleaved && self.options.jpeg_get_out_colorspace() != ColorSpace::Luma {
             for comp in comps.iter_mut() {
+                if matches!(
+                    comp.sample_ratio,
+                    SampleRatios::H | SampleRatios::V | SampleRatios::HV
+                ) {
+                    extend_visible_edges(
+                        comp,
+                        (width * comp.horizontal_sample).div_ceil(h_max),
+                        (height * comp.vertical_sample).div_ceil(v_max),
+                        i,
+                    );
+                }
                 upsample(
                     comp,
                     mcu_height,

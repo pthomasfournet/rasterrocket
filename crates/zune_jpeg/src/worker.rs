@@ -431,6 +431,49 @@ fn color_convert_ycbcr(
         rem.copy_from_slice(&temp[0..rem.len()]);
     }
 }
+
+/// Repeats, in the row of MCUs `mcu_row` held in `component.raw_coeff`, the
+/// last visible sample of each row over the padding to its right, and the
+/// last visible row over the rows below it.
+///
+/// The triangle filters read the sample beyond the right or bottom edge of
+/// a component as the edge sample itself.  `visible_width` and
+/// `visible_height` are the component's dimensions in samples,
+/// `ceil(image dimension × sampling factor / maximum sampling factor)`.
+pub(crate) fn extend_visible_edges(
+    component: &mut Components,
+    visible_width: usize,
+    visible_height: usize,
+    mcu_row: usize,
+) {
+    let stride = component.width_stride;
+    if !component.needed || stride == 0 || !component.raw_coeff.len().is_multiple_of(stride) {
+        return;
+    }
+    let visible_width = visible_width.clamp(1, stride);
+    let rows = component.raw_coeff.len() / stride;
+    let valid_rows = visible_height.saturating_sub(mcu_row * rows).min(rows);
+    if valid_rows == 0 {
+        return;
+    }
+    if visible_width < stride {
+        for row in component
+            .raw_coeff
+            .chunks_exact_mut(stride)
+            .take(valid_rows)
+        {
+            let edge = row[visible_width - 1];
+            row[visible_width..].fill(edge);
+        }
+    }
+    let last = (valid_rows - 1) * stride;
+    for row in valid_rows..rows {
+        component
+            .raw_coeff
+            .copy_within(last..last + stride, row * stride);
+    }
+}
+
 pub(crate) fn upsample(
     component: &mut Components,
     mcu_height: usize,

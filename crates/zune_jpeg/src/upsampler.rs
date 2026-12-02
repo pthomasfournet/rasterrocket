@@ -81,6 +81,12 @@
 //! # Horizontal vertical downsampling/chroma quartering.
 //!
 //! Carry out a vertical filter in the first pass, then a horizontal filter in the second pass.
+//! The vertical sums are kept whole through the horizontal pass, and rounded once at the end.
+//!
+//! # Rounding and edges
+//! Outputs are rounded with libjpeg's alternating biases (see `scalar.rs`), and the sample
+//! beyond the last visible one of a row or column is that sample itself, so the filters
+//! reproduce libjpeg's accurate decode sample for sample.
 #![allow(unreachable_code)]
 use zune_core::options::DecoderOptions;
 
@@ -214,6 +220,188 @@ pub fn generic_sampler() -> UpSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn libjpeg_fancy_upsampling_rounding() {
+        let mut horizontal = [0; 6];
+        scalar::upsample_horizontal(&[2, 0, 2], &[], &[], &mut [], &mut horizontal);
+        assert_eq!(horizontal, [2, 2, 0, 1, 1, 2]);
+
+        let mut vertical = [0; 6];
+        scalar::upsample_vertical(&[0, 1, 2], &[2, 0, 0], &[2, 0, 0], &mut [], &mut vertical);
+        assert_eq!(vertical, [0, 1, 1, 1, 1, 2]);
+
+        let mut hv = [0; 12];
+        scalar::upsample_hv(&[2, 0, 2], &[0, 2, 0], &[1, 1, 1], &mut [0; 6], &mut hv);
+        assert_eq!(hv, [2, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 2]);
+    }
+
+    /// A 14 × 10 4:2:0 frame with AC chroma in the partial right and bottom
+    /// MCU.  The hash is FNV-1a of the RGB payload of `djpeg -dct int`
+    /// (libjpeg-turbo 2.1.5).
+    #[test]
+    fn partial_mcu_rgb_matches_libjpeg() {
+        const JPEG: &[u8] = &[
+            0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x0a, 0x00, 0x0e, 0x03, 0x01, 0x22, 0x00,
+            0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xff, 0xc4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xff, 0xc4, 0x00, 0x16, 0x10, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x15, 0xff, 0xda, 0x00, 0x0c,
+            0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x5f, 0x37, 0xdf,
+            0xff, 0xd9,
+        ];
+        for options in [DecoderOptions::new_safe(), DecoderOptions::new_fast()] {
+            let mut decoder = crate::JpegDecoder::new_with_options(
+                zune_core::bytestream::ZCursor::new(JPEG),
+                options,
+            );
+            let pixels = decoder.decode().unwrap();
+            assert_eq!(pixels.len(), 14 * 10 * 3);
+            let hash = pixels.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+            });
+            assert_eq!(hash, 0x17be_0800_0e74_5511);
+        }
+    }
+
+    /// The dispatched filters equal libjpeg's formulas at every width that
+    /// crosses a vector boundary, and write nothing past their output.
+    #[test]
+    fn libjpeg_fancy_upsampling_dispatch_and_boundaries() {
+        for options in [DecoderOptions::new_safe(), DecoderOptions::new_fast()] {
+            for width in (3..140).chain([255, 256, 257, 511, 1024]) {
+                let input: Vec<i16> = (0..width)
+                    .map(|x| i16::try_from((x * 73 + x / 3) % 256).unwrap())
+                    .collect();
+                let near: Vec<i16> = (0..width)
+                    .map(|x| i16::try_from((x * 19 + 255) % 256).unwrap())
+                    .collect();
+                let far: Vec<i16> = (0..width)
+                    .map(|x| i16::try_from((x * 151 + 1) % 256).unwrap())
+                    .collect();
+                for (horizontal, vertical, sampler) in [
+                    (true, false, choose_horizontal_samp_function(&options)),
+                    (false, true, choose_v_samp_function(&options)),
+                    (true, true, choose_hv_samp_function(&options)),
+                ] {
+                    let row_width = width * if horizontal { 2 } else { 1 };
+                    let height = if vertical { 2 } else { 1 };
+                    let length = row_width * height;
+                    let mut output = vec![-1; length + 5];
+                    sampler(
+                        &input,
+                        &near,
+                        &far,
+                        &mut vec![0; width * 2],
+                        &mut output[..length],
+                    );
+                    for y in 0..height {
+                        for x in 0..row_width {
+                            let source = x / if horizontal { 2 } else { 1 };
+                            let adjacent = if x % 2 == 0 {
+                                source.saturating_sub(1)
+                            } else {
+                                (source + 1).min(width - 1)
+                            };
+                            let current = i32::from(input[source]);
+                            let neighbor = if y == 0 { &near } else { &far };
+                            let expected = match (horizontal, vertical) {
+                                (true, true) => {
+                                    let a = 3 * current + i32::from(neighbor[source]);
+                                    let b = 3 * i32::from(input[adjacent])
+                                        + i32::from(neighbor[adjacent]);
+                                    (3 * a + b + if x % 2 == 0 { 8 } else { 7 }) >> 4
+                                }
+                                (true, false) => {
+                                    (3 * current
+                                        + i32::from(input[adjacent])
+                                        + if x % 2 == 0 { 1 } else { 2 })
+                                        >> 2
+                                }
+                                (false, true) => {
+                                    (3 * current
+                                        + i32::from(neighbor[source])
+                                        + if y == 0 { 1 } else { 2 })
+                                        >> 2
+                                }
+                                _ => unreachable!(),
+                            };
+                            assert_eq!(
+                                output[y * row_width + x],
+                                i16::try_from(expected).unwrap(),
+                                "width={width} x={x} y={y} horizontal={horizontal} \
+                                 vertical={vertical}"
+                            );
+                        }
+                    }
+                    assert_eq!(&output[length..], &[-1; 5]);
+                }
+            }
+        }
+    }
+
+    /// A component sampled 2:1 horizontally is box-duplicated when at most
+    /// two samples of it are visible, whatever its padded storage width.
+    #[test]
+    fn narrow_chroma_policy_uses_visible_width() {
+        use zune_core::bytestream::ZCursor;
+
+        use crate::components::SampleRatios;
+        use crate::worker::upsample;
+        use crate::JpegDecoder;
+
+        for (jpeg, vertical) in [
+            (
+                &include_bytes!("../tests/images/fancy_narrow_422_4x3.jpg")[..],
+                1,
+            ),
+            (
+                &include_bytes!("../tests/images/fancy_narrow_420_2x3.jpg")[..],
+                2,
+            ),
+        ] {
+            for width in 1..=6 {
+                for options in [DecoderOptions::new_safe(), DecoderOptions::new_fast()] {
+                    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
+                    decoder.decode_headers().unwrap();
+                    decoder.info.width = width;
+                    crate::misc::setup_component_params(&mut decoder).unwrap();
+                    decoder.set_upsampling();
+                    let component = &mut decoder.components[1];
+                    if width > 4 {
+                        assert_eq!(
+                            component.sample_ratio,
+                            if vertical == 1 {
+                                SampleRatios::H
+                            } else {
+                                SampleRatios::HV
+                            }
+                        );
+                        continue;
+                    }
+                    assert_eq!(component.sample_ratio, SampleRatios::Generic(2, vertical));
+                    component.width_stride = 8;
+                    component.needed = true;
+                    component.raw_coeff = (0_i16..64).collect();
+                    component.setup_upsample_scanline();
+                    upsample(component, 1, 0, &mut [], false).unwrap();
+                    for y in 0..8 * vertical {
+                        for x in 0..16 {
+                            assert_eq!(
+                                component.upsample_dest[y * 16 + x],
+                                component.raw_coeff[(y / vertical) * 8 + x / 2]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[cfg(feature = "portable_simd")]
     mod portable_simd_impl {

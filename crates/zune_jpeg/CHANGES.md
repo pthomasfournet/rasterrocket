@@ -310,8 +310,9 @@ as before unless an entry says otherwise.
   libjpeg-turbo; 288 of the streams, YCCK left out), gray, CMYK and 4:4:4
   frames now match exactly (they differed in 0.4 %, 1.1 % and 1.7 % of
   their samples, by up to 1, 1 and 3 levels); subsampled frames still
-  differ by their chroma up-sampling, whose rounding is unchanged, and
-  their mean error drops by 8 to 15 %. Against `djpeg -dct float` the
+  differed by their chroma up-sampling, whose rounding was unchanged (now
+  exact too, see the up-sampling entry under the review through
+  `d8a24082`), and their mean error dropped by 8 to 15 %. Against `djpeg -dct float` the
   mean error is unchanged within 0.005 levels per image. Scalar, AVX2 and
   NEON decode all 346 streams to identical bytes. Tests: `idct::tests`
   (upstream's), `color_convert::tests` (upstream's exhaustive check,
@@ -422,3 +423,40 @@ The 21 upstream commits to the crate after `7fd6c70b` were read on
   `app14::jfif_overrides_app14_and_app14_overrides_component_ids` (was
   `app14_overrides_jfif_and_component_id_heuristics`, which expected RGB),
   `app14::unexpected_transform_is_ycbcr_or_ycck` (upstream's).
+
+- **Chroma up-sampling as libjpeg's fancy up-sampling (output changes)**
+  (`f53ed46b9`, `b077e9bad`, `a89861edd`). The triangle filters rounded
+  every output with a bias of 2 and the 2-D filter rounded its vertical
+  pass, and the sample past a component's right and bottom edge was the
+  padding the IDCT wrote there. Now, as libjpeg's `h2v1`, `h1v2` and
+  `h2v2` fancy up-samplers: horizontal and vertical outputs alternate the
+  biases 1 and 2 (`>> 2`), the 2-D filter keeps the vertical sums `3c + n`
+  whole and rounds once with 8 and 7 (`>> 4`), and before a row of MCUs is
+  up-sampled each H, V or HV component's last visible sample is repeated
+  over its padding and its last visible row over the rows below
+  (`worker::extend_visible_edges`, called from `post_process`, which all
+  three decode paths reach: single-scan interleaved, multi-scan and
+  progressive). A component sampled 2:1 horizontally with at most two
+  visible samples across is box-duplicated (`SampleRatios::Generic`), as
+  libjpeg decides; vertical-only stays filtered. Scalar, AVX2, AVX-512
+  (ours), NEON and `portable_simd` change together; the AVX2 casts take
+  upstream's `.cast()` form. Upstream's DNL-height branch is not taken
+  (the fork keeps the header height), nor its incremental-decoding tests.
+  Against `djpeg -dct int` (libjpeg-turbo 2.1.5), the 231 subsampled
+  three-component streams among this crate's test images and the images
+  of the fixture PDFs (202 at 4:2:0, 15 at 4:2:2, 12 at 4:4:0, two of mixed
+  factors; 2.46 G samples) went from 3.12 % of samples differing (6
+  streams exact, up to 63 levels) to all exact. `intact_rows` is
+  unchanged (rows are counted before up-sampling). Over the 40 baseline
+  4:2:0 frames of corpus-07 (223 Mpx), one core: 8.70 → 8.70 G
+  instructions, 5.18 → 5.15 G cycles (within noise). corpus-07 rendered at
+  150 dpi: all 162 pages change, in 3.3 % of their samples, by at most 3
+  levels (96 % of them by 1). Tests: `upsampler::tests::
+  libjpeg_fancy_upsampling_rounding`, `partial_mcu_rgb_matches_libjpeg`,
+  `libjpeg_fancy_upsampling_dispatch_and_boundaries`,
+  `narrow_chroma_policy_uses_visible_width` (upstream's, the last two with
+  every path the dispatcher picks), `chroma` (upstream's images
+  `fancy_narrow_*`, references from `djpeg`), and `libjpeg_parity`, which
+  now requires 4:2:0, 4:2:2 and 4:4:0 frames of 43 × 37 in all ten scan
+  layouts, and two of 65 × 65, to match `djpeg -dct int` exactly, with
+  and without SIMD.

@@ -1,9 +1,9 @@
 //! The triangle up-sampling filters on AVX-512 (F and BW), 32 samples at a
 //! time.
 //!
-//! Each output sample is computed as in the AVX2 filters (`avx2.rs`), from
-//! the same three inputs in 16-bit lanes; rows shorter than one step of 32
-//! take the AVX2 filters.
+//! Each output sample is computed as in the scalar filters (`scalar.rs`),
+//! from the same three inputs in 16-bit lanes; rows shorter than one step of
+//! 32 take the AVX2 filters.
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86::*;
@@ -19,23 +19,34 @@ use super::avx2;
 #[target_feature(enable = "avx512f,avx512bw")]
 pub unsafe fn upsample_horizontal_avx512(
     input: &[i16],
-    in_near: &[i16],
-    in_far: &[i16],
-    scratch: &mut [i16],
+    _in_near: &[i16],
+    _in_far: &[i16],
+    _scratch: &mut [i16],
+    output: &mut [i16],
+) {
+    upsample_horizontal_filtered::<2, 1, 2>(input, output);
+}
+
+/// [`avx2::upsample_horizontal_filtered`], 32 input samples at a time.
+#[target_feature(enable = "avx512f,avx512bw")]
+fn upsample_horizontal_filtered<const SHIFT: i32, const EVEN: i16, const ODD: i16>(
+    input: &[i16],
     output: &mut [i16],
 ) {
     assert_eq!(input.len() * 2, output.len());
     let len = input.len();
     if len < 34 {
-        return avx2::upsample_horizontal_avx2(input, in_near, in_far, scratch, output);
+        return avx2::upsample_horizontal_filtered::<SHIFT, EVEN, ODD>(input, output);
     }
 
     // First two samples.
-    output[0] = input[0];
-    output[1] = (input[0] * 3 + input[1] + 2) >> 2;
+    output[0] = (4 * input[0] + EVEN) >> SHIFT;
+    output[1] = (input[0] * 3 + input[1] + ODD) >> SHIFT;
 
     let v_three = _mm512_set1_epi16(3);
-    let v_two = _mm512_set1_epi16(2);
+    let v_even_bias = _mm512_set1_epi16(EVEN);
+    let v_odd_bias = _mm512_set1_epi16(ODD);
+    let v_shift = _mm_cvtsi32_si128(SHIFT);
     // Even and odd outputs interleaved per 128-bit lane by the unpacks; in
     // 64-bit units, the first 32 outputs are lanes 0 and 1 of each, the
     // last 32 lanes 2 and 3.
@@ -52,9 +63,15 @@ pub unsafe fn upsample_horizontal_avx512(
                 _mm512_loadu_si512(input.as_ptr().add(2).cast()),
             )
         };
-        let v_common = _mm512_add_epi16(_mm512_mullo_epi16(v_curr, v_three), v_two);
-        let v_even = _mm512_srai_epi16::<2>(_mm512_add_epi16(v_common, v_prev));
-        let v_odd = _mm512_srai_epi16::<2>(_mm512_add_epi16(v_common, v_next));
+        let v_common = _mm512_mullo_epi16(v_curr, v_three);
+        let v_even = _mm512_sra_epi16(
+            _mm512_add_epi16(_mm512_add_epi16(v_common, v_prev), v_even_bias),
+            v_shift,
+        );
+        let v_odd = _mm512_sra_epi16(
+            _mm512_add_epi16(_mm512_add_epi16(v_common, v_next), v_odd_bias),
+            v_shift,
+        );
         let lo = _mm512_unpacklo_epi16(v_even, v_odd);
         let hi = _mm512_unpackhi_epi16(v_even, v_odd);
         // SAFETY: the output holds 64 samples, the two stores 32 each.
@@ -86,8 +103,8 @@ pub unsafe fn upsample_horizontal_avx512(
     }
 
     // Last two samples.
-    output[output.len() - 2] = (3 * input[len - 1] + input[len - 2] + 2) >> 2;
-    output[output.len() - 1] = input[len - 1];
+    output[output.len() - 2] = (3 * input[len - 1] + input[len - 2] + EVEN) >> SHIFT;
+    output[output.len() - 1] = (4 * input[len - 1] + ODD) >> SHIFT;
 }
 
 /// [`avx2::upsample_vertical_avx2`], 32 samples at a time.
@@ -99,19 +116,31 @@ pub unsafe fn upsample_vertical_avx512(
     input: &[i16],
     in_near: &[i16],
     in_far: &[i16],
-    scratch: &mut [i16],
+    _scratch: &mut [i16],
+    output: &mut [i16],
+) {
+    upsample_vertical_filtered::<true>(input, in_near, in_far, output);
+}
+
+/// [`avx2::upsample_vertical_filtered`], 32 samples at a time.
+#[target_feature(enable = "avx512f,avx512bw")]
+fn upsample_vertical_filtered<const ROUND: bool>(
+    input: &[i16],
+    in_near: &[i16],
+    in_far: &[i16],
     output: &mut [i16],
 ) {
     assert_eq!(input.len() * 2, output.len());
     assert_eq!(in_near.len(), input.len());
     assert_eq!(in_far.len(), input.len());
     if input.len() < 32 {
-        return avx2::upsample_vertical_avx2(input, in_near, in_far, scratch, output);
+        return avx2::upsample_vertical_filtered::<ROUND>(input, in_near, in_far, output);
     }
 
     let middle = output.len() / 2;
     let (out_top, out_bottom) = output.split_at_mut(middle);
     let v_three = _mm512_set1_epi16(3);
+    let v_one = _mm512_set1_epi16(1);
     let v_two = _mm512_set1_epi16(2);
 
     let upsample32 = |input: &[i16; 32],
@@ -127,9 +156,17 @@ pub unsafe fn upsample_vertical_avx512(
                 _mm512_loadu_si512(in_far.as_ptr().cast()),
             )
         };
-        let v_common = _mm512_add_epi16(_mm512_mullo_epi16(v_in, v_three), v_two);
-        let v_top = _mm512_srai_epi16::<2>(_mm512_add_epi16(v_common, v_near));
-        let v_bottom = _mm512_srai_epi16::<2>(_mm512_add_epi16(v_common, v_far));
+        let v_common = _mm512_mullo_epi16(v_in, v_three);
+        let top = _mm512_add_epi16(v_common, v_near);
+        let bottom = _mm512_add_epi16(v_common, v_far);
+        let (v_top, v_bottom) = if ROUND {
+            (
+                _mm512_srai_epi16::<2>(_mm512_add_epi16(top, v_one)),
+                _mm512_srai_epi16::<2>(_mm512_add_epi16(bottom, v_two)),
+            )
+        } else {
+            (top, bottom)
+        };
         // SAFETY: both outputs hold 32 samples.
         unsafe {
             _mm512_storeu_si512(out_top.as_mut_ptr().cast(), v_top);
@@ -176,16 +213,15 @@ pub unsafe fn upsample_hv_avx512(
     assert!(input.len() * 2 <= scratch_space.len());
     let scratch_space = &mut scratch_space[..input.len() * 2];
 
-    upsample_vertical_avx512(input, in_near, in_far, &mut [], scratch_space);
+    upsample_vertical_filtered::<false>(input, in_near, in_far, scratch_space);
 
     let scratch_half = scratch_space.len() / 2;
     let output_half = output.len() / 2;
     let (scratch_top, scratch_bottom) = scratch_space.split_at_mut(scratch_half);
     let (out_top, out_bottom) = output.split_at_mut(output_half);
 
-    let mut t = [0];
-    upsample_horizontal_avx512(scratch_top, &[], &[], &mut t, out_top);
-    upsample_horizontal_avx512(scratch_bottom, &[], &[], &mut t, out_bottom);
+    upsample_horizontal_filtered::<4, 8, 7>(scratch_top, out_top);
+    upsample_horizontal_filtered::<4, 8, 7>(scratch_bottom, out_bottom);
 }
 
 #[cfg(all(test, feature = "std"))]

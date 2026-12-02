@@ -6,6 +6,17 @@
  * You can redistribute it or modify it under terms of the MIT, Apache License or Zlib license
  */
 
+//! The triangle filters with libjpeg's rounding.
+//!
+//! With `c` the input sample nearest an output sample and `n` the next
+//! nearest, the horizontal filter writes `(3c + n + 1) >> 2` to the even
+//! output and `(3c + n + 2) >> 2` to the odd one; the sample beyond either
+//! end of a row is the end sample itself.  The vertical filter writes
+//! `(3c + n + 1) >> 2` to the upper output row and `(3c + n + 2) >> 2` to
+//! the lower.  The combined filter keeps the vertical sums `3c + n` whole,
+//! filters them horizontally with the biases 8 (even) and 7 (odd), and
+//! shifts by 4 once.
+
 pub fn upsample_horizontal(
     input: &[i16],
     _ref: &[i16],
@@ -13,31 +24,24 @@ pub fn upsample_horizontal(
     _scratch: &mut [i16],
     output: &mut [i16],
 ) {
+    upsample_horizontal_filtered::<2, 1, 2>(input, output);
+}
+
+/// The horizontal filter: `(3c + n + EVEN) >> SHIFT` to even outputs,
+/// `(3c + n + ODD) >> SHIFT` to odd ones.
+pub(super) fn upsample_horizontal_filtered<const SHIFT: i32, const EVEN: i16, const ODD: i16>(
+    input: &[i16],
+    output: &mut [i16],
+) {
     assert_eq!(
         input.len() * 2,
         output.len(),
         "Input length is not half the size of the output length"
     );
-    assert!(
-        output.len() > 4 && input.len() > 2,
-        "Too Short of a vector, cannot upsample"
-    );
+    assert!(input.len() > 2, "Too Short of a vector, cannot upsample");
 
-    output[0] = input[0];
-    output[1] = (input[0] * 3 + input[1] + 2) >> 2;
-
-    // This code is written for speed and not readability
-    //
-    // The readable code is
-    //
-    //      for i in 1..input.len() - 1{
-    //         let sample = 3 * input[i] + 2;
-    //         out[i * 2] = (sample + input[i - 1]) >> 2;
-    //         out[i * 2 + 1] = (sample + input[i + 1]) >> 2;
-    //     }
-    //
-    // The output of a pixel is determined by it's surrounding neighbours but we attach more weight to it's nearest
-    // neighbour (input[i]) than to the next nearest neighbour.
+    output[0] = (4 * input[0] + EVEN) >> SHIFT;
+    output[1] = (3 * input[0] + input[1] + ODD) >> SHIFT;
 
     for (output_window, input_window) in output[2..]
         .as_chunks_mut::<2>()
@@ -45,28 +49,34 @@ pub fn upsample_horizontal(
         .iter_mut()
         .zip(input.windows(3))
     {
-        let sample = 3 * input_window[1] + 2;
+        let current = 3 * input_window[1];
 
-        output_window[0] = (sample + input_window[0]) >> 2;
-        output_window[1] = (sample + input_window[2]) >> 2;
+        output_window[0] = (current + input_window[0] + EVEN) >> SHIFT;
+        output_window[1] = (current + input_window[2] + ODD) >> SHIFT;
     }
-    // Get lengths
-    let out_len = output.len() - 2;
-    let input_len = input.len() - 2;
 
-    // slice the output vector
-    let f_out = &mut output[out_len..];
-    let i_last = &input[input_len..];
-
-    // write out manually..
-    f_out[0] = (3 * i_last[1] + i_last[0] + 2) >> 2;
-    f_out[1] = i_last[1];
+    let last = input.len() - 1;
+    let end = output.len() - 2;
+    output[end] = (3 * input[last] + input[last - 1] + EVEN) >> SHIFT;
+    output[end + 1] = (4 * input[last] + ODD) >> SHIFT;
 }
+
 pub fn upsample_vertical(
     input: &[i16],
     in_near: &[i16],
     in_far: &[i16],
     _scratch_space: &mut [i16],
+    output: &mut [i16],
+) {
+    upsample_vertical_filtered::<true>(input, in_near, in_far, output);
+}
+
+/// The vertical filter into two rows of `output`: rounded and shifted when
+/// `ROUND`, else the whole sums `3c + n`.
+pub(super) fn upsample_vertical_filtered<const ROUND: bool>(
+    input: &[i16],
+    in_near: &[i16],
+    in_far: &[i16],
     output: &mut [i16],
 ) {
     assert_eq!(input.len() * 2, output.len());
@@ -77,13 +87,14 @@ pub fn upsample_vertical(
 
     let (out_top, out_bottom) = output.split_at_mut(middle);
 
-    // for the first row, closest row is in_near
-    for ((near, far), x) in input.iter().zip(in_near.iter()).zip(out_top) {
-        *x = (((3 * near) + 2) + far) >> 2;
+    // The upper row's next nearest row is `in_near`, the lower row's `in_far`.
+    for ((current, near), x) in input.iter().zip(in_near).zip(out_top) {
+        let sum = 3 * current + near;
+        *x = if ROUND { (sum + 1) >> 2 } else { sum };
     }
-    // for the second row, the closest row to input is in_far
-    for ((near, far), x) in input.iter().zip(in_far.iter()).zip(out_bottom) {
-        *x = (((3 * near) + 2) + far) >> 2;
+    for ((current, far), x) in input.iter().zip(in_far).zip(out_bottom) {
+        let sum = 3 * current + far;
+        *x = if ROUND { (sum + 2) >> 2 } else { sum };
     }
 }
 
@@ -99,32 +110,18 @@ pub fn upsample_hv(
     assert!(input.len() * 2 <= scratch_space.len());
     let scratch_space = &mut scratch_space[..input.len() * 2];
 
-    let mut t = [0];
-    upsample_vertical(input, in_near, in_far, &mut t, scratch_space);
-    // horizontal upsampling must be done separate for every line
-    // Otherwise it introduces artifacts that may cause the edge colors
-    // to appear on the other line.
+    upsample_vertical_filtered::<false>(input, in_near, in_far, scratch_space);
 
-    // Since this is called for two scanlines/widths currently
-    // splitting the inputs and outputs into half ensures we only handle
-    // one scanline per iteration
+    // Each of the two rows is filtered horizontally on its own.
     let scratch_half = scratch_space.len() / 2;
-
     let output_half = output.len() / 2;
 
-    upsample_horizontal(
+    upsample_horizontal_filtered::<4, 8, 7>(
         &scratch_space[..scratch_half],
-        &[],
-        &[],
-        &mut t,
         &mut output[..output_half],
     );
-
-    upsample_horizontal(
+    upsample_horizontal_filtered::<4, 8, 7>(
         &scratch_space[scratch_half..],
-        &[],
-        &[],
-        &mut t,
         &mut output[output_half..],
     );
 }
