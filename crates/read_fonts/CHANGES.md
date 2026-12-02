@@ -22,7 +22,9 @@ release). It is not published and changes are not sent upstream.
   `cargo release`, so its version stays that of the upstream base. A
   `[lints.clippy]` table allows `collapsible_match`, `derivable_impls` and
   `while_let_loop`, whose findings are in upstream code this fork does not
-  change.
+  change. A `[lints.cargo]` table allows `unused_dependencies` (Cargo
+  1.100), which flags `once_cell`: the crate uses it only without the
+  `std` feature, which every build of the workspace enables.
 
 - Fixed-width byte groups are read with `slice::as_chunks` (stable since
   Rust 1.88) instead of `chunks_exact` with a constant size, as clippy

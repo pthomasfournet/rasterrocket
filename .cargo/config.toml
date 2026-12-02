@@ -28,3 +28,15 @@ SCCACHE_CACHE_MULTIARCH = "1"
 # Single codegen unit per crate in test builds.  The test binary for
 # pdf_interp grows to ~96 MiB with the default split; one CGU halves that.
 codegen-units = 1
+
+[registry]
+# Dependency cooldown: the resolver does not pick a crates.io version
+# published less than seven days ago unless Cargo.lock already holds it, so
+# a compromised release has time to be found and yanked before an update
+# takes it.  `cargo update --precise <version>` with
+# `--config resolver.incompatible-publish-age='"allow"'` takes a newer one
+# deliberately (an urgent fix).
+global-min-publish-age = "7 days"
+
+[resolver]
+incompatible-publish-age = "deny"

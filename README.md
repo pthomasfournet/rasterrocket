@@ -875,7 +875,9 @@ rasterrocket parses untrusted PDF and comic-archive input. Its hardening posture
   default); the optional `nvjpeg` / `nvjpeg2k` GPU paths
   call NVIDIA's libraries and the optional `vaapi` path calls libva. `cargo audit` covers the registry dependency tree;
   the vendored forks are checked weekly against upstream commits, releases
-  and RustSec advisories (`scripts/check_vendored.py`).
+  and RustSec advisories (`scripts/check_vendored.py`). Dependency updates
+  take no crates.io release younger than seven days (Cargo's minimum
+  publish age, `.cargo/config.toml`).
 - **Encrypted input.** Documents protected by the Standard security
   handler (RC4 40–128-bit, AES-128, AES-256; revisions 2–6; user or owner
   password, or none) are decrypted in process behind an opt-in, default-deny

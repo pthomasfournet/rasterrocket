@@ -71,6 +71,11 @@ release = false
 
 # Upstream code is linted with clippy's defaults, minus findings in code we
 # have not changed.
+# `once_cell` is used only without the `std` feature, which every build of
+# this workspace enables.
+[lints.cargo]
+unused_dependencies = "allow"
+
 [lints.clippy]
 collapsible_match = "allow"
 derivable_impls = "allow"
