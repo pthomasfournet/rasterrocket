@@ -179,13 +179,23 @@ impl std::fmt::Debug for OutputProfile {
 /// tetrahedra weighed at the sample's full 16-bit precision.  The
 /// converter's defaults resolve linear light to 2⁻¹³ and reduce a sample to
 /// 8 bits for the interpolation.
-const fn conversion_options(intent: moxcms::RenderingIntent) -> TransformOptions {
+/// Fields this function does not name keep the converter's defaults, so a
+/// feature of the converter enabled elsewhere in the build cannot make the
+/// literal incomplete.
+// `allow`, not `expect`: the update is needed exactly when such a feature
+// is enabled, and the lint then does not fire.
+#[allow(
+    clippy::needless_update,
+    reason = "fields added by converter features enabled elsewhere in the build"
+)]
+fn conversion_options(intent: moxcms::RenderingIntent) -> TransformOptions {
     TransformOptions {
         rendering_intent: intent,
         allow_use_cicp_transfer: false,
         prefer_fixed_point: false,
         interpolation_method: moxcms::InterpolationMethod::Tetrahedral,
         barycentric_weight_scale: moxcms::BarycentricWeightScale::High,
+        ..TransformOptions::default()
     }
 }
 
