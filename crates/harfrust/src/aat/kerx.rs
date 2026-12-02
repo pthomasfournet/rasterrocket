@@ -1002,9 +1002,9 @@ mod tests {
 
         for terminated in [false, true] {
             let mut kerx = original[..values_offset].to_vec();
-            // One glyph has a budget of 65536 operations. Reusing its history
+            // One glyph has a budget of 524288 operations. Reusing its history
             // must not make a longer action list exempt from that budget.
-            for _ in 0..65537 {
+            for _ in 0..524_289 {
                 kerx.extend_from_slice(&1i16.to_be_bytes());
             }
             if terminated {
@@ -1061,7 +1061,7 @@ mod tests {
         assert!(plan.apply_kerx);
 
         // A run of marks has no second glyph for any of them. One search
-        // establishes that; it is charged one unit per skipped glyph.
+        // establishes that; it is charged 1/32 of a unit per skipped glyph.
         const MARKS: usize = 4096;
         let mut buffer = Buffer::new();
         buffer.push_codepoints(&[1; MARKS]);
@@ -1072,7 +1072,7 @@ mod tests {
             glyph.mask = plan.kern_mask;
             glyph.set_glyph_props(GlyphPropsFlags::MARK.bits());
         }
-        buffer.max_ops = MARKS as i32;
+        buffer.max_ops = (MARKS / 32) as i32;
         crate::aat::layout::position(
             &plan,
             shaper.layout(),
