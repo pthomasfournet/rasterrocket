@@ -1,9 +1,11 @@
 //! What a session retains between pages is bounded: compiled ICC
-//! conversions are shared by every profile object of equal content.
+//! conversions are shared by every profile object of equal content, and
+//! the document's parsed fonts are held under a byte budget, a font past
+//! it parsed again on its next use.
 //!
 //! The heap is measured by a counting allocator: the bytes live after
 //! every page has rendered and its output been dropped, less those live
-//! after the session opened.  The measurements run in one test, so no
+//! after the session opened.  Both measurements run in one test, so no
 //! other test of this binary allocates meanwhile.
 
 #[expect(
@@ -124,6 +126,16 @@ fn retained(pdf: Vec<u8>, count: u32) -> isize {
 /// of one content.
 const PROFILE_PAGES: u32 = 12;
 
+/// The bytes of resolved fonts a session holds, the interpreter's
+/// `DOCUMENT_FONT_BUDGET`.
+const FONT_BUDGET: isize = 128 * MIB;
+
+/// Distinct fonts, one page each.
+const FONT_PAGES: u32 = 12;
+
+/// Zeros appended to each font program.
+const FONT_PADDING: usize = 16 << 20;
+
 /// The stream body of a printer's table-based CMYK profile, compressed.
 fn profile_body() -> Vec<u8> {
     deflate(include_bytes!(
@@ -158,6 +170,41 @@ fn profile_document(pages: u32) -> Vec<u8> {
     })
 }
 
+/// A document of [`FONT_PAGES`] pages, each showing text in a TrueType
+/// font of its own, every program padded by [`FONT_PADDING`] zeros.
+fn font_document() -> Vec<u8> {
+    let mut program = include_bytes!("../../font_test_data/test_data/ttf/ahem.ttf").to_vec();
+    let length = program.len() + FONT_PADDING;
+    program.resize(length, 0);
+    let program = deflate(&program);
+    document(FONT_PAGES, 5, |at| {
+        vec![
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] \
+                 /Resources << /Font << /F1 {} 0 R >> >> /Contents {} 0 R >>",
+                at + 2,
+                at + 1
+            )
+            .into_bytes(),
+            stream_object("", b"BT /F1 40 Tf 10 30 Td (AB) Tj ET"),
+            format!(
+                "<< /Type /Font /Subtype /TrueType /BaseFont /Fixture /FirstChar 65 \
+                 /LastChar 66 /Widths [1000 1000] /FontDescriptor {} 0 R >>",
+                at + 3
+            )
+            .into_bytes(),
+            format!(
+                "<< /Type /FontDescriptor /FontName /Fixture /Flags 32 \
+                 /FontBBox [0 -200 1000 800] /ItalicAngle 0 /Ascent 800 /Descent -200 \
+                 /CapHeight 700 /StemV 80 /FontFile2 {} 0 R >>",
+                at + 4
+            )
+            .into_bytes(),
+            stream_object(&format!("/Length1 {length} /Filter /FlateDecode"), &program),
+        ]
+    })
+}
+
 /// `bytes` in MiB, for display.
 #[expect(
     clippy::cast_precision_loss,
@@ -168,7 +215,7 @@ fn mib(bytes: isize) -> f64 {
 }
 
 #[test]
-fn a_session_retains_bounded_profiles() {
+fn a_session_retains_bounded_profiles_and_fonts() {
     // Every copy of the profile shares the conversion the first compiled:
     // a page more retains no more than the parser's copy of its profile
     // stream's body (2.5 MiB more per page when each compiled its own).
@@ -188,5 +235,20 @@ fn a_session_retains_bounded_profiles() {
         per_page < body + MIB / 16,
         "each equal profile object retains {:.2} MiB",
         mib(per_page)
+    );
+
+    // Past the budget, the fonts least recently drawn are dropped (all
+    // twelve, 193 MiB, were held before).
+    let fonts = retained(font_document(), FONT_PAGES);
+    eprintln!(
+        "{FONT_PAGES} fonts of {} MiB: {:.1} MiB retained",
+        FONT_PADDING >> 20,
+        mib(fonts)
+    );
+    let font = isize::try_from(FONT_PADDING).expect("the padding fits");
+    assert!(
+        fonts < FONT_BUDGET + 2 * font,
+        "{FONT_PAGES} fonts retain {:.1} MiB",
+        mib(fonts)
     );
 }

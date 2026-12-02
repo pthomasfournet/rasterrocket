@@ -17,7 +17,10 @@
 //! parsed program), its code → glyph table, its fallback resolver and the
 //! identifier of its face at each matrix — is
 //! kept in a [`DocumentFonts`] shared by every page of the document, with the
-//! glyph bitmaps of those faces.
+//! glyph bitmaps of those faces.  The store holds fonts up to
+//! [`DOCUMENT_FONT_BUDGET`] bytes, dropping those least recently selected
+//! past it; a font dropped is resolved again from its dictionary on its
+//! next selection, under new face identifiers.
 
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -31,7 +34,7 @@ use font::{
     key::{FaceId, FaceIds},
     program::FontProgram,
 };
-use pdf::ObjectId;
+use pdf::{BudgetCache, ObjectId};
 
 use super::document_binding::DocumentBinding;
 use super::fallback::{FallbackGlyph, FallbackResolver};
@@ -52,6 +55,10 @@ use vertical::{VerticalFallback, glyph_transform};
 
 /// Stroked-face identifiers a document holds at most.
 const MAX_STROKED_FACES: usize = 4096;
+
+/// Bytes of resolved fonts a [`DocumentFonts`] holds: past this, the fonts
+/// least recently selected are dropped.
+pub const DOCUMENT_FONT_BUDGET: usize = 128 << 20;
 
 /// Key of a face slot: the font dictionary's identity paired with the 2×2
 /// Trm matrix bit pattern.
@@ -177,8 +184,9 @@ type ResolvedProgram = (Arc<FontProgram>, bool);
 /// so a store serves one document only: the first document whose renderer
 /// it is given to (see
 /// [`PageRenderer::set_document_fonts`](crate::renderer::PageRenderer::set_document_fonts)).
+/// They are held up to [`DOCUMENT_FONT_BUDGET`] bytes.
 pub struct DocumentFonts {
-    fonts: Mutex<HashMap<ObjectId, Arc<SharedFont>>>,
+    fonts: BudgetCache<ObjectId, SharedFont>,
     /// The document the store serves.
     document: DocumentBinding,
     /// The installed fonts substitutes and fallbacks are drawn from.
@@ -210,8 +218,13 @@ impl DocumentFonts {
     /// set, the standard font directories.
     #[must_use]
     pub fn new(font_dirs: &[PathBuf], system_fonts: bool) -> Self {
+        Self::with_budget(font_dirs, system_fonts, DOCUMENT_FONT_BUDGET)
+    }
+
+    /// [`Self::new`] holding fonts up to `budget` bytes.
+    fn with_budget(font_dirs: &[PathBuf], system_fonts: bool, budget: usize) -> Self {
         Self {
-            fonts: Mutex::default(),
+            fonts: BudgetCache::new(budget),
             document: DocumentBinding::default(),
             library: FontLibrary::shared(font_dirs, system_fonts),
             face_ids: Arc::default(),
@@ -245,11 +258,25 @@ impl DocumentFonts {
             .or_insert_with(|| self.face_ids.next())
     }
 
-    /// The entry of the font dictionary `id`, created empty on first use.
-    /// Its fields are filled outside the store's lock.
+    /// The entry of the font dictionary `id`, created empty on first use
+    /// and after it was dropped.  Its fields are filled outside the store's
+    /// lock; [`Self::weigh`] counts them.
     fn font(&self, id: ObjectId) -> Arc<SharedFont> {
-        let mut fonts = self.fonts.lock().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(fonts.entry(id).or_default())
+        let font = self.fonts.get(id);
+        self.weigh(id, &font);
+        font
+    }
+
+    /// Count the entry `font` of the font dictionary `id` at its present
+    /// size, dropping the fonts least recently selected past the budget.
+    fn weigh(&self, id: ObjectId, font: &Arc<SharedFont>) {
+        self.fonts.weigh(id, font, font.bytes());
+    }
+
+    /// Bytes of the resolved fonts the store holds, as last weighed.
+    #[must_use]
+    pub fn font_bytes(&self) -> usize {
+        self.fonts.bytes()
     }
 
     /// The entry of the font `key` selects: that of its dictionary when it
@@ -291,6 +318,34 @@ enum FaceSlot {
 }
 
 impl SharedFont {
+    /// Bytes the entry holds: the font program, the per-code tables of the
+    /// descriptor and the resolved code table, which dominate it.
+    fn bytes(&self) -> usize {
+        let descriptor = self.descriptor.get().map_or(0, |d| {
+            size_of::<FontDescriptor>()
+                + d.program.as_ref().map_or(0, |p| p.data().len())
+                + size_of_val(d.widths.as_slice())
+                + size_of_val(&*d.differences)
+                + d.differences
+                    .iter()
+                    .flatten()
+                    .map(|n| n.len())
+                    .sum::<usize>()
+        });
+        let table = self
+            .code_to_gid
+            .get()
+            .and_then(Option::as_ref)
+            .map_or(0, |t| size_of_val(t.code_to_gid.as_slice()));
+        let face_ids = self
+            .face_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+            * size_of::<(([u64; 4], FaceSlot), FaceId)>();
+        size_of::<Self>() + descriptor + table + face_ids
+    }
+
     /// The identifier of face `slot` at the matrix `trm`, drawn from `ids`
     /// on first use.
     fn face_id(&self, trm: [u64; 4], slot: FaceSlot, ids: &FaceIds) -> FaceId {
@@ -362,9 +417,15 @@ impl FontCache {
                             .unwrap_or_else(|| fallback_font(resources.doc())),
                     )
                 };
-                shared.entry(&key).map_or_else(resolve, |font| {
-                    Arc::clone(font.descriptor.get_or_init(resolve))
-                })
+                match &key {
+                    ResourceKey::Object(id) => {
+                        let font = shared.font(*id);
+                        let descriptor = Arc::clone(font.descriptor.get_or_init(resolve));
+                        shared.weigh(*id, &font);
+                        descriptor
+                    }
+                    ResourceKey::Direct { .. } => resolve(),
+                }
             })
             .clone();
         ActiveFont { key, descriptor }
@@ -536,6 +597,9 @@ impl FontCache {
             Some(shared) => shared.fallback.get_or_init(resolve).clone(),
             None => resolve(),
         };
+        if let (ResourceKey::Object(id), Some(shared)) = (key, &shared) {
+            self.shared.weigh(*id, shared);
+        }
         Some(PageFace {
             face,
             substitute,
@@ -825,6 +889,41 @@ mod tests {
         assert!(
             face.fallback_glyph(0x48, 0x48).is_none(),
             "H is the substitute's"
+        );
+    }
+
+    /// Past the budget, the store drops the font least recently selected,
+    /// which is resolved afresh on its next selection; the fonts held are
+    /// counted at their program's size.
+    #[test]
+    fn fonts_past_the_budget_are_dropped_least_recent_first() {
+        let mut padded = ahem();
+        padded.resize(padded.len() + (1 << 20), 0);
+        let size = padded.len();
+        let desc = Arc::new(simple(
+            PdfFontKind::TrueType,
+            Some(padded),
+            diffs(&[]),
+            BaseEncoding::Standard,
+        ));
+        let store = DocumentFonts::with_budget(&[], false, 3 * size);
+        let select = |n: u32| {
+            let font = store.font((n, 0));
+            let _ = font.descriptor.get_or_init(|| Arc::clone(&desc));
+            store.weigh((n, 0), &font);
+            font
+        };
+        let first = select(1);
+        assert!(store.font_bytes() >= size, "the program is counted");
+        let _ = select(2);
+        assert!(Arc::ptr_eq(&first, &select(1)), "1 is held");
+        let _ = select(3);
+        assert_eq!(store.fonts.len(), 2, "2, the oldest, is dropped");
+        assert!(store.font_bytes() < 3 * size);
+        assert!(Arc::ptr_eq(&first, &select(1)), "1 was selected after 2");
+        assert!(
+            store.font((2, 0)).descriptor.get().is_none(),
+            "2 is made afresh"
         );
     }
 

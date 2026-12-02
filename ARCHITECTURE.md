@@ -472,7 +472,7 @@ cached as `Arc<Object>`.
   content share one value. Every value is weighed (`Derived::heap_bytes`)
   at each request, and past `DERIVED_BUDGET` (64 MiB) the values least
   recently requested are dropped, to be derived again on their next
-  request (`BudgetCache`).
+  request (`BudgetCache`, which the interpreter's font store uses too).
   The interpreter uses it to parse each `JBIG2Globals` stream once per
   document rather than once per image, and to compile each ICC profile
   content once per document, however many streams carry it.
@@ -918,7 +918,10 @@ its edges are rounded as the whole page's are.
   reaches the bitmap's margin runs directly instead.
 - **Sharing.** Descriptors, parsed programs, code → glyph tables and glyph
   bitmaps of indirect font dictionaries live in a `DocumentFonts` store
-  shared by every page of a document. Installed substitute and fallback
+  shared by every page of a document, which holds fonts up to
+  `DOCUMENT_FONT_BUDGET` (128 MiB) bytes and drops those least recently
+  selected past it; a dropped font is resolved again on its next
+  selection. Installed substitute and fallback
   programs are shared by every document of a font library, compiled-in
   substitutes process-wide.
 
@@ -1742,8 +1745,9 @@ driver is still fully live; the TLS destructors find nothing to destroy.
 **Font engine**
 Each page renderer owns its `FontEngine`. What depends only on an indirect font
 dictionary (descriptor, parsed program, code → glyph table, face IDs) lives in
-the session's `DocumentFonts` store, a `Mutex`-guarded map of entries whose
-fields are `OnceLock`s, so it is resolved once per document; one `GlyphCache` per document
+the session's `DocumentFonts` store, a byte-budgeted map (`pdf::BudgetCache`,
+least recently selected dropped first) of entries whose fields are
+`OnceLock`s, so it is resolved once per document while held; one `GlyphCache` per document
 holds the glyph bitmaps of every page through `quick_cache::sync::Cache`
 (sharded, no write lock on read hits).
 
