@@ -7,8 +7,8 @@ Fast PDF to image conversion, as a Rust library and CLI (`rrocket`): it rasteriz
 To render PDF pages for OCR, the library returns 8-bit grayscale pixel buffers for direct consumption by Tesseract or any other downstream consumer, with no intermediate files. Pages can also be rendered as RGB, RGBA or CMYK, at 8 or 16 bits per sample, and converted to an ICC output profile.
 
 ```toml
-# Cargo.toml — library (git dependency; see note below)
-rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket" }
+# Cargo.toml — library (git dependency on a release tag; see notes below)
+rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.5.0" }
 ```
 
 ```bash
@@ -38,6 +38,14 @@ is `--max-page-mib` / `SessionConfig::max_page_bytes`; see the
 > — that is the only supported path, and the only one that gets you
 > comic-archive input, `raster_pdf_from_bytes`, `encode_for_gcv`, and every
 > fix since 1.0.1.
+
+**Versioning.** Releases follow semantic versioning in form, but there is no
+written API stability promise yet: a minor release (2.x.0) may change or
+remove public API, and its release notes in [ROADMAP.md](ROADMAP.md#release-history)
+list every such change. Pin the dependency to a release tag, as above, and
+read the notes before moving to the next one; an unpinned git dependency
+follows `master` and can break on any commit. Patch releases (2.x.y) fix
+bugs without API changes.
 
 ## What's new in v2.5.0
 

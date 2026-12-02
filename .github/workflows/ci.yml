@@ -605,6 +605,17 @@ jobs:
           cargo metadata --format-version 1 --no-deps | jq -e '
             (.workspace_default_members | sort) as $default
             | [.workspace_members[] | select(test("pdf_bridge") | not)] | sort == $default'
+      # The documented git dependency pins the release tag of the
+      # workspace version, which the release commit bumps (release.toml).
+      - name: The documented git dependency names the current release tag
+        run: |
+          version=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name == "rasterrocket") | .version')
+          stale=$(grep -rnF 'git = "https://github.com/pthomasfournet/rasterrocket"' README.md docs crates/*/README.md | grep -vF "tag = \"v$version\"" || true)
+          if [[ -n $stale ]]; then
+            echo "these git dependencies do not pin tag v$version:" >&2
+            echo "$stale" >&2
+            exit 1
+          fi
       - name: Install typos
         uses: taiki-e/install-action@v2
         with:

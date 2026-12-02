@@ -4,6 +4,7 @@
 # only once CI has passed on the release commit:
 #   cargo release version minor --execute --no-confirm   (or patch)
 #   cargo +nightly metadata --offline --manifest-path fuzz/Cargo.toml
+#   sed -i 's/tag = "v[0-9.]*"/tag = "vX.Y.Z"/' README.md docs/getting-started.md crates/pdf_raster/README.md
 #   cargo release commit --execute --no-confirm
 #   git push origin HEAD:master                 # the release commit alone
 #   gh run watch <run-id> --exit-status         # CI on the release commit

@@ -80,34 +80,38 @@ Radeon GPUs.
 
 ## Installation
 
-Add `rasterrocket` to your `Cargo.toml` as a git dependency:
+Add `rasterrocket` to your `Cargo.toml` as a git dependency on a release tag:
 
 ```toml
 [dependencies]
-rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket" }
+rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.5.0" }
 ```
 
+A minor release may change public API (there is no written stability promise
+yet); the release notes in [ROADMAP.md](../ROADMAP.md#release-history) list
+every change. Move the tag deliberately, after reading them; a dependency
+without a tag follows `master`.
 
 > **Not distributed via crates.io.** `rasterrocket` and `rasterrocket-cli` were
 > published there once at 1.0.1 and then abandoned; those versions are frozen,
 > unmaintained, and missing everything added since. Use the git dependency
-> above, not a version pin.
+> above, not a crates.io version.
 
 For GPU acceleration — NVIDIA (CUDA 13) + Vulkan (cross-vendor) + VA-API (Linux iGPU/dGPU):
 
 ```toml
 [dependencies]
 # CUDA GPU features (NVIDIA only; full feature set including the image cache):
-rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", features = ["nvjpeg", "nvjpeg2k", "gpu-icc", "gpu-deskew", "cache"] }
+rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.5.0", features = ["nvjpeg", "nvjpeg2k", "gpu-icc", "gpu-deskew", "cache"] }
 
 # Vulkan compute (cross-vendor — NVIDIA, AMD, Intel (untested), Apple via MoltenVK):
-rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", features = ["vulkan"] }
+rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.5.0", features = ["vulkan"] }
 
 # VA-API (AMD iGPU on Linux, Intel untested — libva required):
-rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", features = ["vaapi"] }
+rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.5.0", features = ["vaapi"] }
 ```
 
-For reproducible builds pin the dependency to a release tag (`tag = "v2.5.0"`) or a commit (`rev = "..."`). Do not use `cargo add rasterrocket` without `--git`: it would resolve to the abandoned crates.io release.
+A commit (`rev = "..."`) pins as firmly as a tag. Do not use `cargo add rasterrocket` without `--git`: it would resolve to the abandoned crates.io release.
 
 ## Quickstart
 

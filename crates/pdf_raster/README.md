@@ -87,7 +87,8 @@ faces for non-CJK scripts, ~0.75 MB; `default-features = false` omits them),
 are listed in the [API reference](../../docs/api-reference.md#feature-flags).
 
 Distributed from GitHub only; depend on it with
-`rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket" }`.
+`rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.5.0" }`
+(a minor release may change public API; its release notes list the changes).
 The crates.io release (1.0.1) is abandoned and receives no updates. Full
 documentation: [Getting Started](../../docs/getting-started.md) and the
 [API reference](../../docs/api-reference.md).
