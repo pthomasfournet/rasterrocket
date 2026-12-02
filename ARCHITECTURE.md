@@ -60,7 +60,8 @@ rasterrocket-color
   │           AV1 decoder for AVIF page images
   │
   └── bench  (benchmark binaries: bench (fill throughput vs vello_cpu), contest_v11,
-              os_bench, paint_trace, page_gpu_bench; not linked by rasterrocket-cli)
+              os_bench, ocr_stages, paint_trace, page_gpu_bench; not linked
+              by rasterrocket-cli)
 
 Crates with no workspace dependency:
 

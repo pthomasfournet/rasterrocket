@@ -22,6 +22,10 @@ name = "paint_trace"
 path = "src/paint_trace/main.rs"
 
 [[bin]]
+name = "ocr_stages"
+path = "src/ocr_stages/main.rs"
+
+[[bin]]
 name = "page_gpu_bench"
 path = "src/page_gpu/main.rs"
 
