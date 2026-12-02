@@ -309,18 +309,26 @@ fn device_index<B: SessionDevice>(selector: &str) -> Option<usize> {
     Some(index)
 }
 
-/// The value `cache` holds for `key`, computed by `make` and retained on
-/// first use.  The lock is held across `make`, so concurrent first callers
-/// compute it once; a poisoned lock is taken over, since every entry is
-/// pushed whole.
-fn memo<K: PartialEq, T: Clone>(cache: &Mutex<Vec<(K, T)>>, key: K, make: impl FnOnce() -> T) -> T {
+/// The outcome `cache` holds for `key`, else the one `make` computes,
+/// retained unless it is an unavailable API, so an API that becomes
+/// available later in the process is tried then; a selector's resolution
+/// against the devices present is retained.  The lock is held across
+/// `make`, so concurrent first callers compute it once; a poisoned lock is
+/// taken over, since every entry is pushed whole.
+fn memo<K: PartialEq, T: Clone>(
+    cache: &Mutex<Vec<(K, Result<T, InitError>)>>,
+    key: K,
+    make: impl FnOnce() -> Result<T, InitError>,
+) -> Result<T, InitError> {
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((_, value)) = cache.iter().find(|(k, _)| *k == key) {
-        return value.clone();
+    if let Some((_, outcome)) = cache.iter().find(|(k, _)| *k == key) {
+        return outcome.clone();
     }
-    let value = make();
-    cache.push((key, value.clone()));
-    value
+    let outcome = make();
+    if !matches!(outcome, Err(InitError::Unavailable(_))) {
+        cache.push((key, outcome.clone()));
+    }
+    outcome
 }
 
 fn construct<B: SessionDevice>(selector: Option<&str>) -> Result<Arc<B>, InitError> {

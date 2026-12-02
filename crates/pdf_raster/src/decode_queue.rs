@@ -1,14 +1,13 @@
 //! Construction helpers that build [`gpu::DecodeQueue`] instances for each
 //! supported hardware JPEG decoder backend.
 //!
-//! These functions follow the same `BackendPolicy` semantics as the TLS-based
-//! `ensure_*` helpers in `gpu_init`: soft failures are logged and silently
-//! ignored on `Auto`; hard failures on `Force*` policies are returned as `Err`.
+//! A queue is built only under the policy that forces its decoder; a
+//! failure there is returned as `Err`.
 //!
 //! Construction is serialised through [`crate::gpu_init::DECODER_INIT_LOCK`]
 //! because `nvjpegCreateEx` and `vaInitialize` are not safe to call concurrently.
 
-use std::sync::{Mutex, Once, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::{BackendPolicy, DEFAULT_VAAPI_DEVICE, gpu_init::DECODER_INIT_LOCK};
 
@@ -16,10 +15,6 @@ use crate::{BackendPolicy, DEFAULT_VAAPI_DEVICE, gpu_init::DECODER_INIT_LOCK};
 /// `Ok` holds the chosen node path; `Err` the message naming every node
 /// and why it was rejected.
 static PROBED_NODE: OnceLock<Result<String, String>> = OnceLock::new();
-
-/// Makes the CPU-fallback warning under `Auto` fire once per process;
-/// later sessions log the same condition at `debug`.
-static AUTO_FALLBACK_WARNED: Once = Once::new();
 
 /// Render-node paths already logged by [`log_chosen_node_once`].
 static LOGGED_NODES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -78,24 +73,19 @@ fn identity(node: &gpu::vaapi::RenderNode) -> String {
 /// supports baseline JPEG decode.  Opens a `VapiJpegDecoder` there, wraps
 /// it in a [`gpu::DecodeQueue`], and returns it ready for use.
 ///
-/// Returns `Ok(None)` without touching VA-API under `CpuOnly`, `ForceCuda`
-/// and `ForceVulkan`, and (after logging) when no usable node exists and
-/// `policy` is `Auto`.  Returns `Err(msg)` when `policy` is `ForceVaapi`
-/// and initialisation fails, so the caller can surface it as
-/// [`crate::RasterError::BackendUnavailable`]; the message lists the
+/// Returns `Ok(None)` without touching VA-API under every policy but
+/// `ForceVaapi`: under `Auto` no image reaches the decoder (the JPEG
+/// dispatch threshold of the interpreter is `u32::MAX`), so neither a
+/// render node nor a worker thread is opened.  Returns `Err(msg)` when
+/// initialisation fails under `ForceVaapi`, so the caller can surface it
+/// as [`crate::RasterError::BackendUnavailable`]; the message lists the
 /// render nodes present.
 #[cfg(feature = "vaapi")]
 pub(crate) fn build_vaapi_queue(
     drm_node: &str,
     policy: BackendPolicy,
 ) -> Result<Option<gpu::DecodeQueue<gpu::vaapi::VapiJpegDecoder>>, String> {
-    if matches!(
-        policy,
-        BackendPolicy::CpuOnly
-            | BackendPolicy::ForceCuda
-            | BackendPolicy::ForceVulkan
-            | BackendPolicy::ForceD3d12
-    ) {
+    if !matches!(policy, BackendPolicy::ForceVaapi) {
         return Ok(None);
     }
 
@@ -119,24 +109,5 @@ pub(crate) fn build_vaapi_queue(
     };
     drop(guard);
 
-    match result {
-        Ok(dec) => Ok(Some(gpu::DecodeQueue::new(dec, "vaapi-jpeg-worker"))),
-        Err(msg) => {
-            if matches!(policy, BackendPolicy::ForceVaapi) {
-                Err(msg)
-            } else {
-                let mut warned = false;
-                AUTO_FALLBACK_WARNED.call_once(|| {
-                    warned = true;
-                    log::warn!(
-                        "rasterrocket: VA-API JPEG unavailable; JPEG images will be decoded on CPU: {msg}"
-                    );
-                });
-                if !warned {
-                    log::debug!("rasterrocket: VA-API JPEG unavailable: {msg}");
-                }
-                Ok(None)
-            }
-        }
-    }
+    result.map(|dec| Some(gpu::DecodeQueue::new(dec, "vaapi-jpeg-worker")))
 }

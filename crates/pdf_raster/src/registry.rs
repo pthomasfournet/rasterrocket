@@ -3,17 +3,53 @@
 //! A registry maps a key to the object built for it, held weakly, or to
 //! the error its construction returned.  An object is shared by every
 //! holder while one exists and dropped with the last of them; a later
-//! caller builds it anew.  A failure is retained and returned to every
-//! later caller with its key.
+//! caller builds it anew.  A failure is returned to the callers with its
+//! key for [`RETRY_AFTER`], after which the next caller builds again, so a
+//! transient failure does not disable the device for the life of the
+//! process while a persistent one costs one attempt per interval.
 
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
-/// Objects held weakly, and construction failures, by key.  A linear
-/// scan suffices: a process names a handful of keys at most.
-pub(crate) type Registry<K, T, E> = Mutex<Vec<(K, Result<Weak<T>, E>)>>;
+/// How long a construction failure is returned without a new attempt.
+pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// An object held weakly, or a construction failure and when it occurred.
+pub(crate) type Entry<T, E> = Result<Weak<T>, (E, Instant)>;
+
+/// Entries by key.  A linear scan suffices: a process names a handful of
+/// keys at most.
+pub(crate) type Registry<K, T, E> = Mutex<Vec<(K, Entry<T, E>)>>;
+
+/// The entry `make`'s outcome leaves in a registry.
+#[cfg(any(feature = "gpu-icc", feature = "cache", device_pages))]
+fn entry<T, E: Clone>(object: &Result<Arc<T>, E>) -> Entry<T, E> {
+    match object {
+        Ok(object) => Ok(Arc::downgrade(object)),
+        Err(e) => Err((e.clone(), Instant::now())),
+    }
+}
+
+/// The object or the retained failure of the entry at `at`, else `None`
+/// after removing the entry (its object dropped, or its failure older than
+/// [`RETRY_AFTER`]).
+#[cfg(any(feature = "gpu-icc", feature = "cache", device_pages))]
+fn lookup<K, T, E: Clone>(
+    entries: &mut Vec<(K, Entry<T, E>)>,
+    at: usize,
+) -> Option<Result<Arc<T>, E>> {
+    let found = match &entries[at].1 {
+        Ok(object) => object.upgrade().map(Ok),
+        Err((e, when)) => (when.elapsed() < RETRY_AFTER).then(|| Err(e.clone())),
+    };
+    if found.is_none() {
+        drop(entries.swap_remove(at));
+    }
+    found
+}
 
 /// The live object `registry` holds for `key`, or the failure retained
-/// for it, or else the object `make` builds now, registered under `key`.
+/// for it (for [`RETRY_AFTER`]), or else the object `make` builds now, registered under `key`.
 /// The lock is held across `make`, so concurrent first callers build one
 /// object; a poisoned lock is taken over, since every entry is pushed
 /// whole.
@@ -24,22 +60,13 @@ pub(crate) fn shared<K: PartialEq, T, E: Clone>(
     make: impl FnOnce() -> Result<Arc<T>, E>,
 ) -> Result<Arc<T>, E> {
     let mut entries = registry.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(at) = entries.iter().position(|(k, _)| *k == key) {
-        match &entries[at].1 {
-            Ok(object) => {
-                if let Some(object) = object.upgrade() {
-                    return Ok(object);
-                }
-                drop(entries.swap_remove(at));
-            }
-            Err(e) => return Err(e.clone()),
-        }
+    if let Some(at) = entries.iter().position(|(k, _)| *k == key)
+        && let Some(found) = lookup(&mut entries, at)
+    {
+        return found;
     }
     let object = make();
-    entries.push((
-        key,
-        object.as_ref().map(Arc::downgrade).map_err(Clone::clone),
-    ));
+    entries.push((key, entry(&object)));
     object
 }
 
@@ -63,18 +90,12 @@ pub(crate) fn shared_by_identity<K: PartialEq, T, E: Clone, I: PartialEq>(
     make: impl FnOnce() -> Result<Arc<T>, E>,
 ) -> Result<Arc<T>, E> {
     let mut entries = registry.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(at) = entries.iter().position(|(k, _)| *k == key) {
-        match &entries[at].1 {
-            Ok(object) => {
-                if let Some(object) = object.upgrade() {
-                    return Ok(object);
-                }
-                drop(entries.swap_remove(at));
-            }
-            Err(e) => return Err(e.clone()),
-        }
+    if let Some(at) = entries.iter().position(|(k, _)| *k == key)
+        && let Some(found) = lookup(&mut entries, at)
+    {
+        return found;
     }
-    let live = |entries: &[(K, Result<Weak<T>, E>)], id: &I| {
+    let live = |entries: &[(K, Entry<T, E>)], id: &I| {
         entries.iter().find_map(|(_, entry)| {
             entry
                 .as_ref()
@@ -87,18 +108,16 @@ pub(crate) fn shared_by_identity<K: PartialEq, T, E: Clone, I: PartialEq>(
         || make().map(|made| live(&entries, &identity(&made)).unwrap_or(made)),
         Ok,
     );
-    entries.push((
-        key,
-        object.as_ref().map(Arc::downgrade).map_err(Clone::clone),
-    ));
+    entries.push((key, entry(&object)));
     object
 }
 
 #[cfg(all(test, device_pages))]
 mod tests {
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
-    use super::{Registry, shared_by_identity};
+    use super::{RETRY_AFTER, Registry, shared_by_identity};
 
     /// An object standing for resource `.0`, the `.1`th built.
     #[derive(Debug, PartialEq, Eq)]
@@ -151,6 +170,40 @@ mod tests {
         assert!(Arc::ptr_eq(&auto, &named));
         let other = get(&registry, Some("2"), Some(2), 2, &mut built);
         assert_eq!(*other, Resource(2, 3));
+    }
+
+    /// A failure is returned without a new attempt until it is
+    /// [`RETRY_AFTER`] old; the next caller then builds again.
+    #[test]
+    fn a_failure_is_retried_after_the_interval() {
+        let registry: Registry<Option<&'static str>, Resource, String> = Mutex::new(Vec::new());
+        let mut attempts = 0;
+        let mut open = |fail: bool| {
+            shared_by_identity(
+                &registry,
+                None,
+                None,
+                |r: &Resource| r.0,
+                || {
+                    attempts += 1;
+                    if fail {
+                        Err("absent".to_owned())
+                    } else {
+                        Ok(Arc::new(Resource(0, attempts)))
+                    }
+                },
+            )
+        };
+        assert_eq!(open(true), Err("absent".to_owned()));
+        assert_eq!(open(false), Err("absent".to_owned()), "retained");
+        let entries = registry.lock().unwrap().len();
+        assert_eq!(entries, 1);
+        if let Err((_, when)) = &mut registry.lock().unwrap()[0].1 {
+            *when = Instant::now()
+                .checked_sub(RETRY_AFTER)
+                .expect("the clock is past the interval");
+        }
+        assert_eq!(*open(false).expect("built again"), Resource(0, 2));
     }
 
     /// Once every holder has dropped it, the resource is built anew.

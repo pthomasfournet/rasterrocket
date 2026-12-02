@@ -675,7 +675,10 @@ fn with_disk_tier<B: gpu::cache::CacheBackend>(
     }
 }
 
-/// A device image cache on `ctx`, under the default VRAM budget.
+/// A device image cache on `ctx`, under three quarters of the free VRAM at
+/// most [`gpu::cache::VramBudget::HARD_CAP_BYTES`]
+/// ([`gpu::cache::VramBudget::auto_detect`]), or the default cap when the
+/// query fails.
 ///
 /// The cache owns a stream of its own, so uploads issued by any page
 /// worker queue independently of that worker's stream; each blit waits
@@ -688,11 +691,11 @@ fn new_cuda_image_cache(ctx: &gpu::GpuCtx) -> gpu::cache::DeviceImageCache {
         );
         ctx.stream()
     });
-    gpu::cache::DeviceImageCache::new(
-        stream,
-        gpu::cache::VramBudget::DEFAULT,
-        gpu::cache::HostBudget::DEFAULT,
-    )
+    let vram = gpu::cache::VramBudget::auto_detect(&stream).unwrap_or_else(|e| {
+        log::warn!("rasterrocket: CUDA VRAM budget query failed ({e}); using the default cap");
+        gpu::cache::VramBudget::DEFAULT
+    });
+    gpu::cache::DeviceImageCache::new(stream, vram, gpu::cache::HostBudget::DEFAULT)
 }
 
 /// A device image cache on `backend` (Vulkan, Direct3D 12), under the
@@ -723,8 +726,10 @@ fn new_device_image_cache<B: gpu::cache::CacheBackend<Device = Arc<B>>>(
 /// ([`crate::registry`]); a later session builds it again, unless a
 /// [`crate::DeviceHold`] holds it.
 ///
-/// A failure is retained and not re-attempted: `ForceCuda` returns its
-/// message verbatim, `ForceVaapi` falls back to the CPU.
+/// A failure is returned to the sessions opened in the next
+/// [`crate::registry::RETRY_AFTER`] without a new attempt, then attempted
+/// again: `ForceCuda` returns its message verbatim, `ForceVaapi` falls back
+/// to the CPU.
 #[cfg(any(feature = "gpu-icc", feature = "cache"))]
 static GPU_CTX: crate::registry::Registry<(), gpu::GpuCtx, String> =
     std::sync::Mutex::new(Vec::new());
