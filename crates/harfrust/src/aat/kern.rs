@@ -84,6 +84,14 @@ pub fn apply(
             continue;
         }
 
+        // Only simple, in-stream kerning may run alongside GPOS.
+        if c.plan.apply_gpos
+            && (subtable.is_cross_stream()
+                || matches!(&subtable_cache.kind, Some(SubtableKind::Format1(_))))
+        {
+            continue;
+        }
+
         c.first_set = Some(&subtable_cache.first_set);
         c.first_digest = subtable_cache.first_digest.clone();
         c.second_set = Some(&subtable_cache.second_set);
