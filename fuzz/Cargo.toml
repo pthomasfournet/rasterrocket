@@ -14,11 +14,6 @@ cargo-fuzz = true
 # this package.
 [workspace]
 
-# The local zune-jpeg fork also decodes the JPEG strips the tiff crate
-# reads, as in the main workspace.
-[patch.crates-io]
-zune-jpeg = { path = "../crates/zune_jpeg" }
-
 [lib]
 path = "src/lib.rs"
 test = false

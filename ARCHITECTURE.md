@@ -1458,8 +1458,9 @@ bits, and `ImageData::as_cpu` expands them to bytes only on first request.
 
 Local forks vendored in the same way (base in `UPSTREAM.toml`, every change
 in `CHANGES.md`). `zune-jpeg` decodes `DCTDecode` images, the JPEG pages of
-comic archives and, through a `[patch.crates-io]` entry, the JPEG strips the
-`tiff` crate reads. The fork decodes sequential frames coded in several
+comic archives and the JPEG-compressed strips and tiles of comic TIFF pages,
+which the comic crate decodes itself (the `tiff` crate is built without its
+`jpeg` feature, so no registry `zune-jpeg` enters the build). The fork decodes sequential frames coded in several
 scans and arithmetic-coded frames (SOF9, SOF10; the `arith` feature, on by
 default), reads and skips a DNL segment, and adds
 `JpegDecoder::intact_rows` (the rows decoded from intact scan data; the
@@ -1556,7 +1557,8 @@ iteration continues.
 archive/   zip.rs (.cbz), sevenz.rs (.cb7), tar.rs (.cbt), rar.rs (.cbr: RAR 1.3–7,
            decode only)
 decode/    jpeg.rs (zune-jpeg fork), png.rs, webp.rs, tiff.rs (every page of a
-           multi-page file, one per image file directory), jxl.rs (first frame),
+           multi-page file, one per image file directory; tiff/jpeg.rs: the
+           JPEG-compressed strips and tiles, by the zune-jpeg fork), jxl.rs (first frame),
            avif/ (container.rs: the HEIF item structure read here; AV1 pictures
            by the rav1d fork; color.rs: planes to 8-bit gray or RGB)
 turn.rs    the session's Rotation applied to each page image

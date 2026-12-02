@@ -2149,7 +2149,6 @@ dependencies = [
  "half",
  "quick-error",
  "weezl 0.1.12",
- "zune-jpeg",
 ]
 
 [[package]]

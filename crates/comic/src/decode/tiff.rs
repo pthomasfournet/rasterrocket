@@ -8,7 +8,10 @@
 //! (`NewSubfileType` bits 0 and 2) is no page.  The crate returns `WhiteIsZero`
 //! samples inverted to `BlackIsZero`, gray samples of fewer than eight bits
 //! packed most significant first with each row padded to a byte, and a planar
-//! image (`PlanarConfiguration` 2) one plane after another.
+//! image (`PlanarConfiguration` 2) one plane after another.  The crate
+//! decodes no JPEG-compressed image; [`jpeg`] decodes those.
+
+mod jpeg;
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -122,19 +125,22 @@ pub(super) fn decode(
     if page == FIRST_DIRECTORY {
         decode_first(
             Decoder::new(std::io::Cursor::new(bytes)).map_err(codec)?,
+            bytes,
             target,
         )
     } else {
         decode_first(
             Decoder::new(Rebased::new(bytes, page as u64)?).map_err(codec)?,
+            bytes,
             target,
         )
     }
 }
 
-/// Decode the current (first) image of `dec`.
+/// Decode the current (first) image of `dec`, a decoder reading `file`.
 fn decode_first<R: Read + Seek>(
     mut dec: Decoder<R>,
+    file: &[u8],
     target: Target,
 ) -> Result<CodecPixels, DecodeError> {
     let (w, h) = dec.dimensions().map_err(codec)?;
@@ -143,10 +149,18 @@ fn decode_first<R: Read + Seek>(
     }
     guard_dimensions(w, h, target)?;
     let color = dec.colortype().map_err(codec)?;
+    let compression = dec
+        .find_tag_unsigned::<u16>(Tag::Compression)
+        .map_err(codec)?;
+    if compression == Some(jpeg::COMPRESSION) {
+        let (color, samples) = jpeg::decode(&mut dec, file, (w, h), color, target)?;
+        let (channels, bits) = layout(color)?;
+        return eight_bit(w, h, color, channels, bits, samples);
+    }
     let planar = dec.get_tag_u32(Tag::PlanarConfiguration).ok() == Some(PLANAR);
 
     let mut img = DecodingResult::U8(Vec::new());
-    let layout = dec.read_image_to_buffer(&mut img).map_err(codec)?;
+    let buffer = dec.read_image_to_buffer(&mut img).map_err(codec)?;
     let samples = match img {
         DecodingResult::U8(v) => Samples::U8(v),
         DecodingResult::U16(v) if target.deep() => Samples::U16(v),
@@ -158,33 +172,17 @@ fn decode_first<R: Read + Seek>(
             ));
         }
     };
-    // A gray image with extra samples (alpha among them) is `Multiband`.
-    let (channels, bits) = match color {
-        ColorType::Gray(bits) => (1, bits),
-        ColorType::Multiband {
-            bit_depth,
-            num_samples,
-        } => (usize::from(num_samples), bit_depth),
-        ColorType::RGB(bits) => (3, bits),
-        ColorType::RGBA(bits) => (4, bits),
-        other => {
-            return Err(DecodeError::Codec(format!(
-                "tiff: unsupported color type {other:?}"
-            )));
-        }
-    };
+    let (channels, bits) = layout(color)?;
     let planar = planar && channels > 1;
-    let complete = layout.complete_len / usize::from(bits.div_ceil(8));
-    let unsupported = || {
-        DecodeError::Codec(format!(
-            "tiff: unsupported color type {color:?} at {bits} bits per sample"
-        ))
-    };
-    let mut u8s = match samples {
-        Samples::U8(v) => chunky(v, channels, planar, complete)?,
+    let complete = buffer.complete_len / usize::from(bits.div_ceil(8));
+    match samples {
+        Samples::U8(v) => {
+            let v = chunky(v, channels, planar, complete)?;
+            eight_bit(w, h, color, channels, bits, v)
+        }
         Samples::U16(v) => {
             let mut v = chunky(v, channels, planar, complete)?;
-            return match (color, bits) {
+            match (color, bits) {
                 (ColorType::Gray(_), 16) => gray16_from_tight(w, h, v),
                 (ColorType::Multiband { .. }, 16) => {
                     keep_leading_samples(&mut v, channels, 1);
@@ -195,25 +193,60 @@ fn decode_first<R: Read + Seek>(
                     keep_leading_samples(&mut v, 4, 3);
                     rgb16_from_tight(w, h, v)
                 }
-                _ => Err(unsupported()),
-            };
+                _ => Err(unsupported(color, bits)),
+            }
         }
-    };
+    }
+}
+
+/// The samples per pixel and the bits per sample of `color`.  A gray image
+/// with extra samples (alpha among them) is `Multiband`.
+fn layout(color: ColorType) -> Result<(usize, u8), DecodeError> {
+    match color {
+        ColorType::Gray(bits) => Ok((1, bits)),
+        ColorType::Multiband {
+            bit_depth,
+            num_samples,
+        } => Ok((usize::from(num_samples), bit_depth)),
+        ColorType::RGB(bits) => Ok((3, bits)),
+        ColorType::RGBA(bits) => Ok((4, bits)),
+        other => Err(DecodeError::Codec(format!(
+            "tiff: unsupported color type {other:?}"
+        ))),
+    }
+}
+
+fn unsupported(color: ColorType, bits: u8) -> DecodeError {
+    DecodeError::Codec(format!(
+        "tiff: unsupported color type {color:?} at {bits} bits per sample"
+    ))
+}
+
+/// The bitmap of `w` × `h` chunky 8-bit `samples` of colour type `color`,
+/// `channels` per pixel, each of `bits` bits.
+fn eight_bit(
+    w: u32,
+    h: u32,
+    color: ColorType,
+    channels: usize,
+    bits: u8,
+    mut samples: Vec<u8>,
+) -> Result<CodecPixels, DecodeError> {
     match (color, bits) {
         (ColorType::Gray(_), 1 | 2 | 4) => {
-            gray_from_tight(w, h, unpack_gray_bits(&u8s, w, h, bits)?)
+            gray_from_tight(w, h, unpack_gray_bits(&samples, w, h, bits)?)
         }
-        (ColorType::Gray(_), _) => gray_from_tight(w, h, u8s),
+        (ColorType::Gray(_), _) => gray_from_tight(w, h, samples),
         (ColorType::Multiband { .. }, 8 | 16) => {
-            keep_leading_samples(&mut u8s, channels, 1);
-            gray_from_tight(w, h, u8s)
+            keep_leading_samples(&mut samples, channels, 1);
+            gray_from_tight(w, h, samples)
         }
-        (ColorType::RGB(_), 8 | 16) => rgb_from_tight(w, h, u8s),
+        (ColorType::RGB(_), 8 | 16) => rgb_from_tight(w, h, samples),
         (ColorType::RGBA(_), 8 | 16) => {
-            keep_leading_samples(&mut u8s, 4, 3);
-            rgb_from_tight(w, h, u8s)
+            keep_leading_samples(&mut samples, 4, 3);
+            rgb_from_tight(w, h, samples)
         }
-        _ => Err(unsupported()),
+        _ => Err(unsupported(color, bits)),
     }
 }
 
