@@ -3,7 +3,9 @@ name: Instruction counts
 # Weekly comparison of the instructions rrocket retires on a fixed set of
 # synthetic documents, between master and a baseline (the latest release tag
 # unless one is given).  Instruction counts under callgrind are exact, so a
-# hosted runner gives a usable signal where wall-clock time would not.  The
+# hosted runner gives a usable signal where wall-clock time would not.  A
+# document that either build fails to render fails the job; a regression
+# fails it only past `fail_above`, given by hand.  The
 # table is written to the job summary and uploaded; benchmark tables are
 # published on the project wiki by hand.
 
@@ -77,17 +79,25 @@ jobs:
       - name: Count instructions
         env:
           FAIL_ABOVE: ${{ inputs.fail_above }}
+        # The script exits 2 when a render fails and 1 on a regression past
+        # FAIL_ABOVE; the table goes to the summary either way.
         run: |
           limit=()
           [[ -n "$FAIL_ABOVE" ]] && limit=(--fail-above "$FAIL_ABOVE")
+          status=0
           python3 -I tests/bench/instructions.py \
             "$RUNNER_TEMP/rrocket-base" "$RUNNER_TEMP/rrocket-head" \
-            --tool callgrind --markdown "$RUNNER_TEMP/instructions.md" "${limit[@]}"
+            --tool callgrind --markdown "$RUNNER_TEMP/instructions.md" "${limit[@]}" || status=$?
           {
             echo "Baseline \`$BASE_REF\`, head \`$(git rev-parse --short HEAD)\`"
             echo
-            cat "$RUNNER_TEMP/instructions.md"
+            if [[ -f "$RUNNER_TEMP/instructions.md" ]]; then
+              cat "$RUNNER_TEMP/instructions.md"
+            else
+              echo "No table: the comparison exited with status $status."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
       - name: Upload table
         if: always()

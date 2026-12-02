@@ -120,6 +120,12 @@ jobs:
       - name: Check bench binaries
         run: cargo check -p bench --bins
 
+      # The measuring tools' own logic: the OS benchmark's process and
+      # library runners and its summary statistics, and paint_trace's
+      # trace, diff and PNM readers.
+      - name: Test the bench crate
+        run: bash scripts/ci_test_ran.sh cargo test -p bench
+
       - name: Test rasterrocket-font (font programs, glyph rasteriser)
         run: cargo test -p rasterrocket-font
 
