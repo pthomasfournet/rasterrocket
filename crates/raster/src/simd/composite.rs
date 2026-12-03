@@ -300,13 +300,9 @@ fn avx512_colour(src: [u8; 3]) -> [std::arch::x86_64::__m512i; 3] {
 }
 
 /// Store [`avx512_colour`] of `src` into `lanes`.
-///
-/// # Safety
-///
-/// Caller must ensure `avx512bw` is available.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512bw")]
-unsafe fn avx512_lanes(src: [u8; 3], lanes: &mut Lanes) {
+fn avx512_lanes(src: [u8; 3], lanes: &mut Lanes) {
     use std::arch::x86_64::_mm512_storeu_si512;
 
     for (v, out) in avx512_colour(src).into_iter().zip(&mut lanes.0) {
@@ -315,15 +311,11 @@ unsafe fn avx512_lanes(src: [u8; 3], lanes: &mut Lanes) {
     }
 }
 
-/// The AVX-512 tier of `paint`, its colour loaded from its lanes.
-///
-/// # Safety
-///
-/// Caller must ensure `avx512bw` and `avx512vl` are available and that
-/// `paint` holds the lanes of [`avx512_lanes`].
+/// The AVX-512 tier of `paint`, its colour loaded from its lanes, which
+/// [`avx512_lanes`] built.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512bw,avx512vl")]
-unsafe fn composite_avx512_paint(dst: &mut [u8], paint: &SolidRgb8Over, shape: &[u8]) {
+fn composite_avx512_paint(dst: &mut [u8], paint: &SolidRgb8Over, shape: &[u8]) {
     use std::arch::x86_64::_mm512_loadu_si512;
 
     // SAFETY: each third of the lanes is 64 bytes.
@@ -332,20 +324,14 @@ unsafe fn composite_avx512_paint(dst: &mut [u8], paint: &SolidRgb8Over, shape: &
         .0
         .each_ref()
         .map(|third| unsafe { _mm512_loadu_si512(third.as_ptr().cast()) });
-    // SAFETY: the caller guarantees the features.
-    unsafe { composite_avx512(dst, colour, (paint.src, paint.a_input), shape) };
+    composite_avx512(dst, colour, (paint.src, paint.a_input), shape);
 }
 
 /// The AVX-512 tier of `src` at `a_input`, its colour built in registers.
-///
-/// # Safety
-///
-/// Caller must ensure `avx512bw` and `avx512vl` are available.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512bw,avx512vl")]
-unsafe fn composite_avx512_colour(dst: &mut [u8], src: [u8; 3], a_input: u8, shape: &[u8]) {
-    // SAFETY: the caller guarantees the features.
-    unsafe { composite_avx512(dst, avx512_colour(src), (src, a_input), shape) };
+fn composite_avx512_colour(dst: &mut [u8], src: [u8; 3], a_input: u8, shape: &[u8]) {
+    composite_avx512(dst, avx512_colour(src), (src, a_input), shape);
 }
 
 /// AVX-512 tier: whole 32-pixel blocks, then the remainder of 2–31 pixels as
@@ -354,14 +340,10 @@ unsafe fn composite_avx512_colour(dst: &mut [u8], src: [u8; 3], a_input: u8, sha
 ///
 /// `src_of` is [`avx512_colour`] of `paint.0`, the source colour, and
 /// `paint.1` the opacity.
-///
-/// # Safety
-///
-/// Caller must ensure `avx512bw` and `avx512vl` are available.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512bw,avx512vl")]
 #[inline]
-unsafe fn composite_avx512(
+fn composite_avx512(
     dst: &mut [u8],
     src_of: [std::arch::x86_64::__m512i; 3],
     paint: ([u8; 3], u8),
@@ -534,14 +516,10 @@ const OVERLAP_MIN_PX: usize = 3;
 ///
 /// `src_of` is [`avx2_colour`] of `paint.0`, the source colour, and
 /// `paint.1` the opacity.
-///
-/// # Safety
-///
-/// Caller must ensure `avx2` is available.
 #[cfg(all(target_arch = "x86_64", feature = "simd-avx2"))]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn composite_avx2(
+fn composite_avx2(
     dst: &mut [u8],
     src_of: [[std::arch::x86_64::__m256i; 2]; 3],
     paint: ([u8; 3], u8),
@@ -661,13 +639,9 @@ fn avx2_colour(src: [u8; 3]) -> [[std::arch::x86_64::__m256i; 2]; 3] {
 
 /// Store [`avx2_colour`] of `src` into `lanes`, `[g][..16]` the low
 /// widening of third `g` and `[g][16..]` its high one.
-///
-/// # Safety
-///
-/// Caller must ensure `avx2` is available.
 #[cfg(all(target_arch = "x86_64", feature = "simd-avx2"))]
 #[target_feature(enable = "avx2")]
-unsafe fn avx2_lanes(src: [u8; 3], lanes: &mut Lanes) {
+fn avx2_lanes(src: [u8; 3], lanes: &mut Lanes) {
     use std::arch::x86_64::_mm256_storeu_si256;
 
     for (third, out) in avx2_colour(src).into_iter().zip(&mut lanes.0) {
@@ -678,15 +652,11 @@ unsafe fn avx2_lanes(src: [u8; 3], lanes: &mut Lanes) {
     }
 }
 
-/// The AVX2 tier of `paint`, its colour loaded from its lanes.
-///
-/// # Safety
-///
-/// Caller must ensure `avx2` is available and that `paint` holds the lanes
-/// of [`avx2_lanes`].
+/// The AVX2 tier of `paint`, its colour loaded from its lanes, which
+/// [`avx2_lanes`] built.
 #[cfg(all(target_arch = "x86_64", feature = "simd-avx2"))]
 #[target_feature(enable = "avx2")]
-unsafe fn composite_avx2_paint(dst: &mut [u8], paint: &SolidRgb8Over, shape: &[u8]) {
+fn composite_avx2_paint(dst: &mut [u8], paint: &SolidRgb8Over, shape: &[u8]) {
     use std::arch::x86_64::_mm256_loadu_si256;
 
     // SAFETY: each half of a third of the lanes is 32 bytes.
@@ -696,20 +666,14 @@ unsafe fn composite_avx2_paint(dst: &mut [u8], paint: &SolidRgb8Over, shape: &[u
             _mm256_loadu_si256(third[16..].as_ptr().cast()),
         ]
     });
-    // SAFETY: the caller guarantees the feature.
-    unsafe { composite_avx2(dst, colour, (paint.src, paint.a_input), shape) };
+    composite_avx2(dst, colour, (paint.src, paint.a_input), shape);
 }
 
 /// The AVX2 tier of `src` at `a_input`, its colour built in registers.
-///
-/// # Safety
-///
-/// Caller must ensure `avx2` is available.
 #[cfg(all(target_arch = "x86_64", feature = "simd-avx2"))]
 #[target_feature(enable = "avx2")]
-unsafe fn composite_avx2_colour(dst: &mut [u8], src: [u8; 3], a_input: u8, shape: &[u8]) {
-    // SAFETY: the caller guarantees the feature.
-    unsafe { composite_avx2(dst, avx2_colour(src), (src, a_input), shape) };
+fn composite_avx2_colour(dst: &mut [u8], src: [u8; 3], a_input: u8, shape: &[u8]) {
+    composite_avx2(dst, avx2_colour(src), (src, a_input), shape);
 }
 
 // ── Tier selection ────────────────────────────────────────────────────────────

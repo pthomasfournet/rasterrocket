@@ -34,93 +34,81 @@ pub(super) fn unpack_mono_row_scalar(packed: &[u8], width: usize, out: &mut [u8]
 /// Expand two packed bytes into 16 output bytes via SSE2.
 ///
 /// `b0` and `b1` are consecutive packed bytes (b0 first in the bit stream).
-/// Writes 16 bytes into `out`.
-///
-/// # Safety
-///
-/// Caller must ensure SSE2 is available and `out` has room for ≥ 16 bytes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
-unsafe fn expand_two_bytes_sse2(b0: u8, b1: u8, out: &mut [u8]) {
+fn expand_two_bytes_sse2(b0: u8, b1: u8, out: &mut [u8; 16]) {
     use std::arch::x86_64::{
         __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_set_epi8, _mm_set1_epi8, _mm_setzero_si128,
         _mm_storeu_si128, _mm_xor_si128,
     };
-    debug_assert!(out.len() >= 16);
 
-    // SAFETY (entire block): all SIMD intrinsics here are either pure register
-    // operations (no memory access) or write to `out`, which has ≥ 16 bytes.
-    // The `sse2` feature is guaranteed by the `#[target_feature]` attribute.
-    unsafe {
-        // Bit-isolation masks for the 8 bit positions, MSB first.
-        // _mm_set_epi8 fills from lane 15 (arg 0) down to lane 0 (arg 15).
-        // Lane 15 → bit 7 (0x80), lane 14 → bit 6 (0x40), …, lane 8 → bit 0 (0x01) for b0.
-        // Lane 7  → bit 7 (0x80), …, lane 0 → bit 0 (0x01) for b1.
-        #[expect(
-            clippy::cast_possible_wrap,
-            reason = "reinterpreting byte patterns as i8 for SIMD; bit patterns preserved"
-        )]
-        let mask: __m128i = _mm_set_epi8(
-            0x01u8 as i8,
-            0x02u8 as i8,
-            0x04u8 as i8,
-            0x08u8 as i8,
-            0x10u8 as i8,
-            0x20u8 as i8,
-            0x40u8 as i8,
-            0x80u8 as i8,
-            0x01u8 as i8,
-            0x02u8 as i8,
-            0x04u8 as i8,
-            0x08u8 as i8,
-            0x10u8 as i8,
-            0x20u8 as i8,
-            0x40u8 as i8,
-            0x80u8 as i8,
-        );
+    // Bit-isolation masks for the 8 bit positions, MSB first.
+    // _mm_set_epi8 fills from lane 15 (arg 0) down to lane 0 (arg 15).
+    // Lane 15 → bit 7 (0x80), lane 14 → bit 6 (0x40), …, lane 8 → bit 0 (0x01) for b0.
+    // Lane 7  → bit 7 (0x80), …, lane 0 → bit 0 (0x01) for b1.
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "reinterpreting byte patterns as i8 for SIMD; bit patterns preserved"
+    )]
+    let mask: __m128i = _mm_set_epi8(
+        0x01u8 as i8,
+        0x02u8 as i8,
+        0x04u8 as i8,
+        0x08u8 as i8,
+        0x10u8 as i8,
+        0x20u8 as i8,
+        0x40u8 as i8,
+        0x80u8 as i8,
+        0x01u8 as i8,
+        0x02u8 as i8,
+        0x04u8 as i8,
+        0x08u8 as i8,
+        0x10u8 as i8,
+        0x20u8 as i8,
+        0x40u8 as i8,
+        0x80u8 as i8,
+    );
 
-        // Broadcast b0 into the lower 8 lanes, b1 into the upper 8 lanes.
-        #[expect(
-            clippy::cast_possible_wrap,
-            reason = "reinterpreting byte as i8 for SIMD"
-        )]
-        let src: __m128i = _mm_set_epi8(
-            b1 as i8, b1 as i8, b1 as i8, b1 as i8, b1 as i8, b1 as i8, b1 as i8, b1 as i8,
-            b0 as i8, b0 as i8, b0 as i8, b0 as i8, b0 as i8, b0 as i8, b0 as i8, b0 as i8,
-        );
+    // Broadcast b0 into the lower 8 lanes, b1 into the upper 8 lanes.
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "reinterpreting byte as i8 for SIMD"
+    )]
+    let src: __m128i = _mm_set_epi8(
+        b1 as i8, b1 as i8, b1 as i8, b1 as i8, b1 as i8, b1 as i8, b1 as i8, b1 as i8, b0 as i8,
+        b0 as i8, b0 as i8, b0 as i8, b0 as i8, b0 as i8, b0 as i8, b0 as i8,
+    );
 
-        let zero = _mm_setzero_si128();
-        let all_ones = _mm_set1_epi8(-1i8); // 0xFF in every lane
+    let zero = _mm_setzero_si128();
+    let all_ones = _mm_set1_epi8(-1i8); // 0xFF in every lane
 
-        // Isolate each bit.
-        let isolated = _mm_and_si128(src, mask);
+    // Isolate each bit.
+    let isolated = _mm_and_si128(src, mask);
 
-        // Where isolated == 0 the bit was clear; otherwise it was set.
-        // cmpeq gives 0xFF where equal (bit clear), 0x00 where not equal (bit set).
-        let eq_zero = _mm_cmpeq_epi8(isolated, zero);
+    // Where isolated == 0 the bit was clear; otherwise it was set.
+    // cmpeq gives 0xFF where equal (bit clear), 0x00 where not equal (bit set).
+    let eq_zero = _mm_cmpeq_epi8(isolated, zero);
 
-        // XOR with 0xFF: flip so 0xFF = bit set, 0x00 = bit clear.
-        let result = _mm_xor_si128(eq_zero, all_ones);
+    // XOR with 0xFF: flip so 0xFF = bit set, 0x00 = bit clear.
+    let result = _mm_xor_si128(eq_zero, all_ones);
 
-        // SAFETY: out.len() ≥ 16 (checked above); unaligned store is always valid.
-        _mm_storeu_si128(out.as_mut_ptr().cast(), result);
-    }
+    // SAFETY: `out` is 16 bytes; an unaligned store has no alignment
+    // requirement.
+    unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), result) };
 }
 
 /// SSE2 row unpacker: processes pairs of packed bytes (16 pixels) at a time.
-///
-/// # Safety
-///
-/// Caller must ensure SSE2 is available.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
-unsafe fn unpack_mono_row_sse2(packed: &[u8], width: usize, out: &mut [u8]) {
+fn unpack_mono_row_sse2(packed: &[u8], width: usize, out: &mut [u8]) {
     let mut px = 0usize;
-    while px + 16 <= width {
-        let b0 = packed[px / 8];
-        let b1 = packed[px / 8 + 1];
-        // SAFETY: px + 16 ≤ width ≤ out.len(); out[px..] has ≥ 16 bytes.
-        unsafe { expand_two_bytes_sse2(b0, b1, &mut out[px..]) };
+    for (block, pair) in out[..width]
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(packed.as_chunks::<2>().0)
+    {
+        expand_two_bytes_sse2(pair[0], pair[1], block);
         px += 16;
     }
     // px is always a multiple of 16, so px/8 is a clean byte boundary.
@@ -144,17 +132,10 @@ unsafe fn unpack_mono_row_sse2(packed: &[u8], width: usize, out: &mut [u8]) {
 /// Expand two packed bytes into 16 output bytes via NEON.
 ///
 /// `b0` and `b1` are consecutive packed bytes (b0 first in the bit stream).
-/// Writes 16 bytes into `out`.
-///
-/// # Safety
-///
-/// Caller must ensure NEON is available (mandatory on all ARMv8-A targets)
-/// and `out` has room for ≥ 16 bytes.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn expand_two_bytes_neon(b0: u8, b1: u8, out: &mut [u8]) {
+fn expand_two_bytes_neon(b0: u8, b1: u8, out: &mut [u8; 16]) {
     use std::arch::aarch64::{uint8x16_t, vcombine_u8, vdup_n_u8, vld1q_u8, vst1q_u8, vtstq_u8};
-    debug_assert!(out.len() >= 16);
 
     // Bit-position masks, MSB first: lane 0 → bit 7 (0x80) … lane 7 → bit 0 (0x01).
     // Repeated for b1 in lanes 8..15.
@@ -172,25 +153,22 @@ unsafe fn expand_two_bytes_neon(b0: u8, b1: u8, out: &mut [u8]) {
     // vtstq_u8(src, mask): lane i = 0xFF if (src[i] & mask[i]) != 0, else 0x00.
     let result: uint8x16_t = vtstq_u8(src, mask);
 
-    // SAFETY: out.len() ≥ 16 (checked above); pointer is valid; vst1q_u8 requires
-    // only 1-byte alignment.
+    // SAFETY: `out` is 16 bytes; vst1q_u8 requires only 1-byte alignment.
     unsafe { vst1q_u8(out.as_mut_ptr(), result) };
 }
 
 /// NEON row unpacker: processes pairs of packed bytes (16 pixels) at a time.
-///
-/// # Safety
-///
-/// Caller must ensure NEON is available (mandatory on all ARMv8-A targets).
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn unpack_mono_row_neon(packed: &[u8], width: usize, out: &mut [u8]) {
+fn unpack_mono_row_neon(packed: &[u8], width: usize, out: &mut [u8]) {
     let mut px = 0usize;
-    while px + 16 <= width {
-        let b0 = packed[px / 8];
-        let b1 = packed[px / 8 + 1];
-        // SAFETY: px + 16 ≤ width ≤ out.len(); out[px..] has ≥ 16 bytes.
-        unsafe { expand_two_bytes_neon(b0, b1, &mut out[px..]) };
+    for (block, pair) in out[..width]
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(packed.as_chunks::<2>().0)
+    {
+        expand_two_bytes_neon(pair[0], pair[1], block);
         px += 16;
     }
     // px is always a multiple of 16, so px/8 is a clean byte boundary.

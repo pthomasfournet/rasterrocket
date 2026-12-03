@@ -198,10 +198,6 @@ fn convert_row_scalar(src_row: &[u8], dst_row: &mut [u8]) {
 /// into the round-half-up addend. All intermediates fit their lanes:
 /// coefficients < 2¹⁵ as i16, per-pair dot products ≤ 32768·255 +
 /// 16384 < 2³¹ as i32.
-///
-/// # Safety
-///
-/// Caller must ensure the CPU supports SSSE3 and SSE4.1.
 #[cfg(target_arch = "x86_64")]
 #[expect(
     unsafe_code,
@@ -216,7 +212,7 @@ fn convert_row_scalar(src_row: &[u8], dst_row: &mut [u8]) {
     reason = "shuffle-mask tables and the block loop form one coherent kernel"
 )]
 #[target_feature(enable = "ssse3", enable = "sse4.1")]
-unsafe fn convert_row_sse41(src_row: &[u8], dst_row: &mut [u8]) {
+fn convert_row_sse41(src_row: &[u8], dst_row: &mut [u8]) {
     use color::convert::{GRAY_BIAS as LUMA_BIAS, GRAY_SHIFT as LUMA_SHIFT, GRAY_WEIGHTS};
     use std::arch::x86_64::{
         __m128i, _mm_add_epi32, _mm_loadu_si128, _mm_madd_epi16, _mm_or_si128, _mm_packus_epi16,
@@ -351,10 +347,6 @@ unsafe fn convert_row_sse41(src_row: &[u8], dst_row: &mut [u8]) {
 /// arithmetic run on both blocks at once, and the packed result holds
 /// lane 0's 16 grays followed by lane 1's: the 32 pixels in order.  The
 /// remainder of fewer than 32 pixels goes to the SSE4.1 kernel.
-///
-/// # Safety
-///
-/// Caller must ensure the CPU supports AVX2.
 #[cfg(target_arch = "x86_64")]
 #[expect(
     unsafe_code,
@@ -365,7 +357,7 @@ unsafe fn convert_row_sse41(src_row: &[u8], dst_row: &mut [u8]) {
     reason = "r/g/b are the domain names for the colour channels"
 )]
 #[target_feature(enable = "avx2")]
-unsafe fn convert_row_avx2(src_row: &[u8], dst_row: &mut [u8]) {
+fn convert_row_avx2(src_row: &[u8], dst_row: &mut [u8]) {
     use color::convert::{GRAY_BIAS as LUMA_BIAS, GRAY_SHIFT as LUMA_SHIFT, GRAY_WEIGHTS};
     use std::arch::x86_64::{
         __m256i, _mm_loadu_si128, _mm256_add_epi32, _mm256_madd_epi16, _mm256_or_si256,
@@ -473,13 +465,11 @@ unsafe fn convert_row_avx2(src_row: &[u8], dst_row: &mut [u8]) {
     }
 
     let done = blocks * 32;
-    // SAFETY: AVX2 implies SSSE3 and SSE4.1.
-    unsafe {
-        convert_row_sse41(
-            &src_row[done * 3..px_count * 3],
-            &mut dst_row[done..px_count],
-        );
-    }
+    // AVX2 implies SSSE3 and SSE4.1.
+    convert_row_sse41(
+        &src_row[done * 3..px_count * 3],
+        &mut dst_row[done..px_count],
+    );
 }
 
 /// Reduce each pixel of a finished RGB page in `space` to its gray, the

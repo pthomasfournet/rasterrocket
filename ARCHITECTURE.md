@@ -357,6 +357,12 @@ the canvases stay cached and the AVX2 stores are faster, and where the
 cache size is unknown the tier is not used.
 The 8-bit kernels are reached through the sample's byte view; 16-bit
 canvases take the generic scalar code.
+A kernel whose soundness rests on the CPU's features alone (the composite
+and glyph-unpack tiers here, the CMYK→RGB blocks, the gray conversion of
+finished pages) is a safe `#[target_feature]` function: the call after the
+dispatcher's runtime feature test is its only `unsafe`.  The deskew row
+kernels stay `unsafe fn`, since their gather offsets are in bounds only
+for the row parameters built for their source.
 
 ### 3.3 `rasterrocket-font`
 
