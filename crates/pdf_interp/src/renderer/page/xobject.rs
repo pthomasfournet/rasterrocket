@@ -1,5 +1,6 @@
 //! `Do`: image and form `XObjects`, and the transparency groups of forms.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use raster::pipe::ChannelMask;
@@ -10,6 +11,7 @@ use super::super::gstate::{ctm_multiply, ctm_transform};
 use super::canvas::PageCanvas;
 use super::form_memo::{FormKey, KeptForm};
 use super::pixel_rect::PixelRect;
+use super::target::LazyBackdrop;
 use super::{GroupContext, MAX_FORM_DEPTH, PageRenderer};
 use crate::content::{Operator, Operators};
 use crate::resources::FormXObject;
@@ -441,8 +443,15 @@ impl PageRenderer<'_> {
         // its objects knock out one another when it is a knockout group,
         // whatever the enclosing group is.
         let mut switched = None;
+        let mut held = None;
         let parent_group = group.as_mut().zip(target.as_ref()).map(|(g, target)| {
             switched = self.enter_form_group(g, target);
+            let backdrop = if switched.is_none() && !g.isolated() {
+                held = Some(self.hold_parent_as_backdrop(g));
+                held.clone()
+            } else {
+                g.take_backdrop().map(|b| Rc::new(LazyBackdrop::made(b)))
+            };
             let (x0, y0, x1, y1) = g.region();
             let gs = self.gstate.current_mut();
             gs.fill_alpha = 255;
@@ -454,7 +463,7 @@ impl PageRenderer<'_> {
                 .clip_to_rect(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1));
             let space = form.transparency.and_then(|tg| tg.space);
             let context = GroupContext {
-                backdrop: g.take_backdrop().map(Arc::new),
+                backdrop,
                 knockout: form.transparency.is_some_and(|tg| tg.knockout),
                 gray: self.group_gray(target, space, self.target.group.gray.as_ref()),
             };
@@ -464,6 +473,12 @@ impl PageRenderer<'_> {
         // Parse and execute the form's content stream.  Its `Q`s cannot
         // pop the state saved above.
         self.execute_form_content(form, source);
+
+        // The parent's canvas held by the group's backdrop returns to the
+        // group, to be exchanged with the group's content.
+        if let (Some(g), Some(held)) = (group.as_mut(), held) {
+            Self::release_parent(g, &held);
+        }
 
         // Swap the group bitmap back and composite it as one object of the
         // parent group, using the parent's opacity/blend (captured before

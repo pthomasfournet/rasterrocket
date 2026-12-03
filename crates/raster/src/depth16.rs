@@ -387,7 +387,7 @@ fn a_transparency_group_agrees_with_8_bits() {
             y_max: 7,
             isolated: true,
         };
-        let mut group = begin_group(&parent, None, &clip, params, Bitmap::new(w, h, 1, true));
+        let mut group = begin_group(&parent, &clip, params, Bitmap::new(w, h, 1, true));
         let colour = vec![paint; P::NCOMPS];
         fill::<P>(
             &mut group.bitmap,

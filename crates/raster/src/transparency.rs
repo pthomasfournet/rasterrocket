@@ -17,13 +17,17 @@
 //! # Isolated vs. non-isolated groups
 //!
 //! Every group bitmap starts transparent and accumulates the group's own
-//! colour and alpha.  A non-isolated group also keeps a copy of the backdrop
-//! under it ([`GroupBitmap::backdrop`]), which blend modes applied inside
-//! the group consult through [`crate::pipe::GroupBackdrop`]; compositing
-//! the group back is the same for both kinds (ISO 32000-2 §11.4.7).  When the
-//! parent is itself a non-isolated group, the backdrop is the parent's
-//! content composited over the parent's own backdrop, so it reaches back to
-//! the nearest isolated ancestor or the page (§11.4.8).
+//! colour and alpha.  A non-isolated group also has the backdrop under it,
+//! which blend modes applied inside the group consult through
+//! [`crate::pipe::GroupBackdrop`]; compositing the group back is the same
+//! for both kinds (ISO 32000-2 §11.4.7).  The backdrop is a function of the
+//! parent's pixels under the region, which no paint changes while the group
+//! is open, so [`Backdrop::copy`] gives the same backdrop whenever it is
+//! called before the group is composited: [`begin_group`] leaves it to the
+//! caller, which copies it only for a reader.  When the parent is itself a
+//! non-isolated group, the backdrop is the parent's content composited over
+//! the parent's own backdrop, so it reaches back to the nearest isolated
+//! ancestor or the page (§11.4.8).
 
 use crate::bitmap::Bitmap;
 use crate::clip::Clip;
@@ -66,8 +70,10 @@ pub struct GroupBitmap<P: Pixel> {
     pub saved_clip: Clip,
     /// Compositing parameters; the bounding box is clamped to the parent.
     pub params: GroupParams,
-    /// For a non-isolated group: the parent's pixels under the region when
-    /// the group was opened, composited over the parent's own backdrop.
+    /// For a non-isolated group opened by [`begin_group_converted`]: the
+    /// parent's pixels under the region when the group was opened,
+    /// composited over the parent's own backdrop and converted to the
+    /// group's colour space.  `None` for any other group.
     pub backdrop: Option<Backdrop<P::Sample>>,
 }
 
@@ -89,12 +95,18 @@ pub struct Backdrop<S: Sample = u8> {
 impl<S: Sample> Backdrop<S> {
     /// Copy the region `x0..x1 × y0..y1` (half-open) of `parent`, each
     /// pixel composited over `under`, the parent's own backdrop, where that
-    /// covers it.
+    /// covers it: the backdrop of a non-isolated group of that region
+    /// ([`GroupBitmap::region`]) opened over `parent`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the region does not lie within `parent`.
+    #[must_use]
     #[expect(
         clippy::cast_possible_wrap,
         reason = "the region lies within the parent, whose dimensions are below 2^31"
     )]
-    fn copy<P: Pixel<Sample = S>>(
+    pub fn copy<P: Pixel<Sample = S>>(
         parent: &Bitmap<P>,
         under: Option<&Self>,
         (x0, y0, x1, y1): (u32, u32, u32, u32),
@@ -200,10 +212,9 @@ impl<P: Pixel> GroupBitmap<P> {
 /// parent's dimensions with an alpha plane — a fresh one, or one returned
 /// by [`paint_group`] or [`discard_group`].
 ///
-/// - `parent` is the current destination bitmap.  For a non-isolated group its
-///   pixels inside the region are kept as the group's backdrop, composited
-///   over `parent_backdrop`, the backdrop of `parent` when it is itself a
-///   non-isolated group.
+/// - `parent` is the current destination bitmap.  A non-isolated group's
+///   backdrop is not copied: [`Backdrop::copy`] makes it from `parent` and
+///   the parent's own backdrop, both unchanged while the group is open.
 /// - The returned [`GroupBitmap`] becomes the new render target until
 ///   [`paint_group`] or [`discard_group`] is called.  It has the parent's
 ///   dimensions, so painting into it uses the parent's device coordinates.
@@ -220,14 +231,11 @@ impl<P: Pixel> GroupBitmap<P> {
 #[must_use]
 pub fn begin_group<P: Pixel>(
     parent: &Bitmap<P>,
-    parent_backdrop: Option<&Backdrop<P::Sample>>,
     clip: &Clip,
     params: GroupParams,
     bitmap: Bitmap<P>,
 ) -> GroupBitmap<P> {
-    open_group(parent, clip, params, bitmap, |region| {
-        Backdrop::copy(parent, parent_backdrop, region)
-    })
+    open_group(parent, clip, params, bitmap, None::<fn(_) -> _>)
 }
 
 /// [`begin_group`] on `bitmap`, of pixels `Q` that hold the colours of
@@ -252,19 +260,21 @@ pub fn begin_group_converted<P: Pixel, Q: Pixel<Sample = P::Sample>>(
     bitmap: Bitmap<Q>,
     convert: impl FnMut(&[P::Sample], &mut [P::Sample]),
 ) -> GroupBitmap<Q> {
-    open_group(parent, clip, params, bitmap, |region| {
+    let backdrop = |region| {
         Backdrop::copy(parent, parent_backdrop, region).converted(P::NCOMPS, Q::NCOMPS, convert)
-    })
+    };
+    open_group(parent, clip, params, bitmap, Some(backdrop))
 }
 
 /// Open a group on `bitmap` over `parent` (see [`begin_group`]), its
-/// backdrop, when it is not isolated, made by `backdrop` from its region.
+/// backdrop, when it is not isolated and `backdrop` is given, made by
+/// `backdrop` from its region.
 fn open_group<P: Pixel, Q: Pixel<Sample = P::Sample>>(
     parent: &Bitmap<P>,
     clip: &Clip,
     mut params: GroupParams,
     bitmap: Bitmap<Q>,
-    backdrop: impl FnOnce((u32, u32, u32, u32)) -> Backdrop<P::Sample>,
+    backdrop: Option<impl FnOnce((u32, u32, u32, u32)) -> Backdrop<P::Sample>>,
 ) -> GroupBitmap<Q> {
     debug_assert!(
         params.x_min <= params.x_max,
@@ -296,7 +306,7 @@ fn open_group<P: Pixel, Q: Pixel<Sample = P::Sample>>(
         backdrop: None,
     };
     if !group.params.isolated {
-        group.backdrop = Some(backdrop(group.region()));
+        group.backdrop = backdrop.map(|b| b(group.region()));
     }
     group
 }
@@ -416,7 +426,6 @@ mod tests {
         let params = default_params(0, 0, 7, 7);
         let group = begin_group::<Rgb8>(
             &parent,
-            None,
             &clip,
             params,
             Bitmap::new(parent.width, parent.height, 1, true),
@@ -432,10 +441,10 @@ mod tests {
         );
     }
 
-    /// A non-isolated group starts transparent too, keeping the parent's
-    /// pixels under its region as its backdrop.
+    /// A non-isolated group starts transparent too; its backdrop is the
+    /// parent's pixels under its region.
     #[test]
-    fn non_isolated_group_keeps_the_backdrop_aside() {
+    fn non_isolated_group_backdrop_is_the_parent_under_its_region() {
         let mut parent: Bitmap<Rgb8> = Bitmap::new(4, 4, 4, true);
         if let Some(a) = parent.alpha_plane_mut() {
             a.fill(128);
@@ -446,7 +455,6 @@ mod tests {
         params.isolated = false;
         let group = begin_group::<Rgb8>(
             &parent,
-            None,
             &clip,
             params,
             Bitmap::new(parent.width, parent.height, 1, true),
@@ -460,7 +468,8 @@ mod tests {
                 .all(|&a| a == 0),
             "the group's own alpha starts at zero"
         );
-        let backdrop = group.backdrop.as_ref().expect("backdrop kept");
+        assert!(group.backdrop.is_none(), "begin_group copies no backdrop");
+        let backdrop = Backdrop::copy(&parent, None, group.region());
         let pipe_backdrop = backdrop.as_pipe_backdrop();
         assert_eq!(
             pipe_backdrop.pixel(1, 2, 3),
@@ -468,18 +477,6 @@ mod tests {
         );
         assert_eq!(pipe_backdrop.pixel(2, 2, 3), Some((&[0u8, 0, 0][..], 128)));
         assert_eq!(pipe_backdrop.pixel(0, 0, 3), None, "outside the region");
-        assert!(
-            begin_group::<Rgb8>(
-                &parent,
-                None,
-                &clip,
-                default_params(0, 0, 3, 3),
-                Bitmap::new(parent.width, parent.height, 1, true)
-            )
-            .backdrop
-            .is_none(),
-            "an isolated group has no backdrop"
-        );
     }
 
     /// A non-isolated group nested in another takes as backdrop its
@@ -502,13 +499,8 @@ mod tests {
         let clip = make_clip(4, 1);
         let mut params = default_params(0, 0, 3, 0);
         params.isolated = false;
-        let outer = begin_group::<Rgb8>(
-            &page,
-            None,
-            &clip,
-            params.clone(),
-            Bitmap::new(4, 1, 1, true),
-        );
+        let outer = begin_group::<Rgb8>(&page, &clip, params.clone(), Bitmap::new(4, 1, 1, true));
+        let outer_backdrop = Backdrop::copy(&page, None, outer.region());
         let mut outer_bitmap = outer.bitmap;
         // The outer group paints opaque white at x = 1 and half-alpha
         // black at x = 2.
@@ -516,14 +508,8 @@ mod tests {
         let alpha = outer_bitmap.alpha_plane_mut().expect("alpha plane");
         alpha[1] = 255;
         alpha[2] = 128;
-        let inner = begin_group::<Rgb8>(
-            &outer_bitmap,
-            outer.backdrop.as_ref(),
-            &clip,
-            params,
-            Bitmap::new(4, 1, 1, true),
-        );
-        let backdrop = inner.backdrop.expect("backdrop kept");
+        let inner = begin_group::<Rgb8>(&outer_bitmap, &clip, params, Bitmap::new(4, 1, 1, true));
+        let backdrop = Backdrop::copy(&outer_bitmap, Some(&outer_backdrop), inner.region());
         let backdrop = backdrop.as_pipe_backdrop();
         assert_eq!(
             backdrop.pixel(0, 0, 3),
@@ -552,7 +538,6 @@ mod tests {
         let params = default_params(1, 1, 2, 2); // 2×2 group at (1,1)
         let mut group = begin_group::<Rgb8>(
             &parent,
-            None,
             &clip,
             params,
             Bitmap::new(parent.width, parent.height, 1, true),
@@ -596,7 +581,6 @@ mod tests {
         let pipe = simple_pipe();
         let mut group = begin_group::<Rgb8>(
             &parent,
-            None,
             &clip,
             default_params(5, 6, 7, 7),
             Bitmap::new(parent.width, parent.height, 1, true),
@@ -627,7 +611,6 @@ mod tests {
         let params = default_params(0, 0, 3, 3);
         let mut group = begin_group::<Rgb8>(
             &parent,
-            None,
             &clip,
             params,
             Bitmap::new(parent.width, parent.height, 1, true),
@@ -663,7 +646,6 @@ mod tests {
         let clip = Clip::new(2.0, 1.0, 6.0, 5.0, false);
         let group = begin_group::<Rgb8>(
             &parent,
-            None,
             &clip,
             default_params(0, 0, 4, 7),
             Bitmap::new(8, 8, 1, true),
@@ -682,7 +664,6 @@ mod tests {
         let params = default_params(0, 0, 0, 0); // 1×1 group
         let group = begin_group::<Rgb8>(
             &parent,
-            None,
             &clip,
             params,
             Bitmap::new(parent.width, parent.height, 1, true),
@@ -705,7 +686,6 @@ mod tests {
         let params = default_params(0, 0, i32::MAX, i32::MAX);
         let group = begin_group::<Rgb8>(
             &parent,
-            None,
             &clip,
             params,
             Bitmap::new(parent.width, parent.height, 1, true),
@@ -778,7 +758,6 @@ mod tests {
                 let clip = make_clip(w, h);
                 let mut group = begin_group::<Rgb8>(
                     &got,
-                    None,
                     &clip,
                     default_params(0, 0, 8, 3),
                     Bitmap::new(w, h, 1, true),

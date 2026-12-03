@@ -421,47 +421,23 @@ impl PageCanvas {
 
     /// Open a transparency group over this canvas on `bitmap`, a
     /// transparent canvas of the same kind and size (see
-    /// [`raster::transparency::begin_group`]).
+    /// [`raster::transparency::begin_group`]); a non-isolated group's
+    /// backdrop is left to a [`LazyBackdrop`](super::target::LazyBackdrop).
     ///
     /// # Panics
     ///
     /// Panics if `bitmap` is of another kind.
     pub(super) fn begin_group(
         &self,
-        backdrop: Option<&CanvasBackdrop>,
         clip: &Clip,
         params: GroupParams,
         bitmap: Self,
     ) -> CanvasGroup {
         match (self, bitmap) {
-            (Self::Rgb(p), Self::Rgb(b)) => CanvasGroup::Rgb(begin_group(
-                p,
-                backdrop.and_then(u8::backdrop),
-                clip,
-                params,
-                b,
-            )),
-            (Self::Rgb16(p), Self::Rgb16(b)) => CanvasGroup::Rgb16(begin_group(
-                p,
-                backdrop.and_then(u16::backdrop),
-                clip,
-                params,
-                b,
-            )),
-            (Self::Ink(p), Self::Ink(b)) => CanvasGroup::Ink(begin_group(
-                p,
-                backdrop.and_then(u8::backdrop),
-                clip,
-                params,
-                b,
-            )),
-            (Self::Ink16(p), Self::Ink16(b)) => CanvasGroup::Ink16(begin_group(
-                p,
-                backdrop.and_then(u16::backdrop),
-                clip,
-                params,
-                b,
-            )),
+            (Self::Rgb(p), Self::Rgb(b)) => CanvasGroup::Rgb(begin_group(p, clip, params, b)),
+            (Self::Rgb16(p), Self::Rgb16(b)) => CanvasGroup::Rgb16(begin_group(p, clip, params, b)),
+            (Self::Ink(p), Self::Ink(b)) => CanvasGroup::Ink(begin_group(p, clip, params, b)),
+            (Self::Ink16(p), Self::Ink16(b)) => CanvasGroup::Ink16(begin_group(p, clip, params, b)),
             _ => panic!("begin_group: the group canvas differs in kind from its parent"),
         }
     }
@@ -527,7 +503,18 @@ impl CanvasGroup {
         }
     }
 
-    /// Take the backdrop of a non-isolated group.
+    /// Whether the group is isolated.
+    pub(super) const fn isolated(&self) -> bool {
+        match self {
+            Self::Rgb(g) => g.params.isolated,
+            Self::Rgb16(g) => g.params.isolated,
+            Self::Ink(g) => g.params.isolated,
+            Self::Ink16(g) => g.params.isolated,
+        }
+    }
+
+    /// Take the backdrop of a non-isolated group opened by
+    /// [`PageCanvas::begin_converted_group`], made when it was opened.
     pub(super) fn take_backdrop(&mut self) -> Option<CanvasBackdrop> {
         match self {
             Self::Rgb(g) => g.backdrop.take().map(u8::into_backdrop),

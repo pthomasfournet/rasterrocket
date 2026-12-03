@@ -292,7 +292,7 @@ impl PageRenderer<'_> {
         overprint: Option<ChannelMask>,
     ) -> Option<Arc<CanvasBackdrop>> {
         (blend_mode != BlendMode::Normal || overprint.is_some())
-            .then(|| self.target.group.backdrop.clone())
+            .then(|| self.target.group.backdrop.as_ref().map(|b| b.get()))
             .flatten()
     }
 

@@ -281,8 +281,12 @@ only within the group's region (its `/BBox` ∩ clip ∩ page); the renderer kee
 a pool of transparent bitmaps, one per nesting level, and `paint_group`
 composites and clears that region only, so per-group cost scales with the
 region. Every group accumulates its own colour and alpha from transparent; a
-non-isolated group also keeps a copy of the backdrop under it, which blend
-modes inside the group consult (ISO 32000-2 §11.4.7). In a knockout group
+non-isolated group also has the backdrop under it, which blend modes and
+overprinting paints inside the group consult (ISO 32000-2 §11.4.7). The
+parent is not painted while the group is open, so the backdrop
+(`renderer/page/target.rs`, `LazyBackdrop`) holds the parent's canvas and is
+copied (`Backdrop::copy`) only on its first read; a group whose content reads
+none copies nothing. In a knockout group
 (`/K true`, §11.4.6.2) the interpreter paints each object onto its region
 cleared to transparent and merges the result with the group as it was,
 interpolating by the object's shape (`renderer/page/knockout.rs`), so every

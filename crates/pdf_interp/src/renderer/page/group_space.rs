@@ -63,7 +63,7 @@ use super::canvas::{CanvasGroup, CanvasKind, PageCanvas};
 use super::depth::CanvasSample;
 use super::pixel_rect::PixelRect;
 use super::space_convert::{self, CanvasSpace, InkColour, SpaceConversion};
-use super::target::PaintTarget;
+use super::target::{LazyBackdrop, PaintTarget};
 use super::{PageRenderer, SharedInkMap, ink_map, page_ink_map};
 use crate::renderer::color::PROCESS_CHANNELS;
 use crate::resources::{ColorSpace, GroupSpace, RgbGroupSpace};
@@ -172,12 +172,7 @@ impl<'doc> PageRenderer<'doc> {
                 return self.begin_group_in(&target, &clip, params);
             }
             let bitmap = self.group_bitmap()?;
-            Some(self.target.canvas.begin_group(
-                self.target.group.backdrop.as_deref(),
-                &clip,
-                params,
-                bitmap,
-            ))
+            Some(self.target.canvas.begin_group(&clip, params, bitmap))
         });
         (group, target)
     }
@@ -196,6 +191,26 @@ impl<'doc> PageRenderer<'doc> {
             None
         } else {
             Some(self.enter_group_in(group, target))
+        }
+    }
+
+    /// The backdrop of `group`, a non-isolated group entered in the space of
+    /// its parent, whose bitmap is the parent's canvas: that canvas moves
+    /// into the backdrop, which copies from it when first read, until
+    /// [`Self::release_parent`] gives it back.
+    pub(super) fn hold_parent_as_backdrop(&self, group: &mut CanvasGroup) -> Rc<LazyBackdrop> {
+        Rc::new(LazyBackdrop::pending(
+            group.take_bitmap(),
+            self.target.group.backdrop.clone(),
+            group.region(),
+        ))
+    }
+
+    /// Give `group` back the parent's canvas `backdrop` holds (see
+    /// [`Self::hold_parent_as_backdrop`]).
+    pub(super) fn release_parent(group: &mut CanvasGroup, backdrop: &LazyBackdrop) {
+        if let Some(parent) = backdrop.release() {
+            group.put_bitmap(parent);
         }
     }
 
@@ -432,8 +447,9 @@ impl<'doc> PageRenderer<'doc> {
             spots: &spots,
             ink: &colour,
         };
+        let under = self.target.group.backdrop.as_ref().map(|b| b.get());
         Some(self.target.canvas.begin_converted_group(
-            self.target.group.backdrop.as_deref(),
+            under.as_deref(),
             clip,
             params,
             bitmap,
