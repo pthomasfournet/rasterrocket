@@ -4,19 +4,18 @@
 //!
 //! Lightness and luminance are relative to the D50 white of the PCS; a
 //! black is neutral, `k · D50`, and given by its luminance `k`.  A profile
-//! with device ↔ PCS tables is evaluated through them directly
-//! ([`ProfileLut`]), the luminance of a matrix/TRC profile's device value
-//! from its colorants and tone curves; any other converts through
-//! `moxcms`.
+//! is evaluated through its device ↔ PCS table for the intent, else its
+//! matrix/TRC model ([`DeviceModel`]); a profile with neither has no black
+//! point.
 
 use moxcms::{
     ColorProfile, DataColorSpace, Layout, ProfileClass, ProfileVersion, RenderingIntent,
-    ToneReprCurve, TransformOptions, Xyzd,
+    ToneReprCurve, Xyzd,
 };
 
 use super::D50;
-use super::lut::{Direction, ProfileLut};
-use crate::resources::icc_shaper::eval_trc;
+use super::lut::Direction;
+use super::model::DeviceModel;
 
 /// The luminance `Y` of the perceptual reference medium's black
 /// (ICC.1:2022 §6.3.4.4), the black of a version 4 profile's perceptual
@@ -68,7 +67,7 @@ pub(crate) fn is_v4(profile: &ColorProfile) -> bool {
 pub(crate) fn round_trip_ramp(
     dest: &ColorProfile,
     intent: RenderingIntent,
-) -> Result<Vec<(f64, f64)>, moxcms::CmsError> {
+) -> Result<Vec<(f64, f64)>, String> {
     let l_in: Vec<f64> = (0..256).map(|i| f64::from(i) * 100.0 / 255.0).collect();
     let mut l_out = round_trip(dest, intent, &l_in)?;
     for i in (1..l_out.len() - 1).rev() {
@@ -84,54 +83,28 @@ fn round_trip(
     profile: &ColorProfile,
     intent: RenderingIntent,
     l_in: &[f64],
-) -> Result<Vec<f64>, moxcms::CmsError> {
-    let (layout, channels) = layout_of(profile);
-    if let (Some(to_device), Some(to_pcs)) = (
-        ProfileLut::new(profile, intent, Direction::ToDevice, channels),
-        ProfileLut::new(
-            profile,
-            RenderingIntent::RelativeColorimetric,
-            Direction::ToPcs,
-            channels,
-        ),
-    ) {
-        let mut device = [0.0; 4];
-        let device = &mut device[..channels];
-        return Ok(l_in
-            .iter()
-            .map(|&l| {
-                let y = lab_l_to_y(l);
-                to_device.to_device([D50[0] * y, y, D50[2] * y], device);
-                y_to_lab_l(to_pcs.to_pcs(device)[1])
-            })
-            .collect());
-    }
-    let pcs = as_version_2(&pcs_lightness())?;
-    let to_device =
-        pcs.create_transform_f64(Layout::Rgb, profile, layout, lightness_options(intent))?;
-    let to_pcs = profile.create_transform_f64(
-        layout,
-        &pcs,
-        Layout::Rgb,
-        lightness_options(RenderingIntent::RelativeColorimetric),
-    )?;
-    let xyz: Vec<f64> = l_in
-        .iter()
-        .flat_map(|&l| {
+) -> Result<Vec<f64>, String> {
+    let channels = layout_of(profile).1;
+    let to_device = DeviceModel::new(profile, intent, Direction::ToDevice, channels)
+        .ok_or("the profile has no PCS-to-device model of the intent")?;
+    let to_pcs = DeviceModel::new(
+        profile,
+        RenderingIntent::RelativeColorimetric,
+        Direction::ToPcs,
+        channels,
+    )
+    .ok_or("the profile has no device-to-PCS model")?;
+    let mut device = [0.0; 4];
+    let device = &mut device[..channels];
+    l_in.iter()
+        .map(|&l| {
             let y = lab_l_to_y(l);
-            [D50[0] * y, y, D50[2] * y].map(lightness_encode)
+            if !to_device.to_device([D50[0] * y, y, D50[2] * y], device) {
+                return Err("a tone curve does not invert".to_owned());
+            }
+            Ok(y_to_lab_l(to_pcs.to_pcs(device)[1]))
         })
-        .collect();
-    let mut device = vec![0.0; l_in.len() * channels];
-    to_device.transform(&xyz, &mut device)?;
-    let mut back = vec![0.0; xyz.len()];
-    to_pcs.transform(&device, &mut back)?;
-    Ok(back
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|px| 100.0 * px[1])
-        .collect())
+        .collect()
 }
 
 /// The layout and channel count of `profile`'s device values.
@@ -143,74 +116,19 @@ pub(crate) const fn layout_of(profile: &ColorProfile) -> (Layout, usize) {
     }
 }
 
-/// The options of a conversion to or from [`pcs_lightness`] under
-/// `intent`.
-fn lightness_options(rendering_intent: RenderingIntent) -> TransformOptions {
-    TransformOptions {
-        rendering_intent,
-        allow_use_cicp_transfer: false,
-        ..TransformOptions::default()
-    }
-}
-
 /// The PCS luminance `Y`, relative to the D50 white, of the device value
-/// `device` of `profile` under `intent`.
+/// `device` of `profile` under `intent`: through its device → PCS table
+/// for the intent, else its matrix/TRC model, whose luminance is `TRC(v)`
+/// for a gray profile and `Σ Yᵢ · TRCᵢ(vᵢ)` over the channels of an RGB
+/// one, `Yᵢ` the `Y` of colorant `i`.
 fn device_y(
     profile: &ColorProfile,
     intent: RenderingIntent,
     device: &[f64],
-) -> Result<f64, moxcms::CmsError> {
-    if let Some(lut) = ProfileLut::new(profile, intent, Direction::ToPcs, device.len()) {
-        return Ok(lut.to_pcs(device)[1]);
-    }
-    if let Some(y) = matrix_y(profile, device) {
-        return Ok(y);
-    }
-    converter_y(profile, intent, device)
-}
-
-/// The PCS luminance `Y` of the device value `device` of `profile`'s
-/// matrix/TRC model: `TRC(v)` for a gray profile, whose PCS is
-/// `TRC(v) · D50`; `Σ Yᵢ · TRCᵢ(vᵢ)` over the channels of an RGB one, `Yᵢ`
-/// the `Y` of colorant `i`.  `None` for a profile whose PCS is not XYZ,
-/// whose device space is neither, which lacks a tone curve, or whose curve
-/// does not evaluate.
-fn matrix_y(profile: &ColorProfile, device: &[f64]) -> Option<f64> {
-    if profile.pcs != DataColorSpace::Xyz {
-        return None;
-    }
-    match (profile.color_space, device) {
-        (DataColorSpace::Gray, &[v]) => eval_trc(profile.gray_trc.as_ref()?, v),
-        (DataColorSpace::Rgb, &[r, g, b]) => {
-            let channels = [
-                (&profile.red_trc, profile.red_colorant.y, r),
-                (&profile.green_trc, profile.green_colorant.y, g),
-                (&profile.blue_trc, profile.blue_colorant.y, b),
-            ];
-            channels.iter().try_fold(0.0, |y, (trc, colorant, v)| {
-                Some(colorant.mul_add(eval_trc(trc.as_ref()?, *v)?, y))
-            })
-        }
-        _ => None,
-    }
-}
-
-/// The PCS luminance `Y` of the device value `device` of `profile` under
-/// `intent`, through the converter's transform to [`pcs_lightness`].
-fn converter_y(
-    profile: &ColorProfile,
-    intent: RenderingIntent,
-    device: &[f64],
-) -> Result<f64, moxcms::CmsError> {
-    let xform = profile.create_transform_f64(
-        layout_of(profile).0,
-        &pcs_lightness(),
-        Layout::Rgb,
-        lightness_options(intent),
-    )?;
-    let mut pcs = [0.0; 3];
-    xform.transform(device, &mut pcs)?;
-    Ok(lab_l_to_y(100.0 * pcs[1]))
+) -> Result<f64, String> {
+    DeviceModel::new(profile, intent, Direction::ToPcs, device.len())
+        .map(|model| model.to_pcs(device)[1])
+        .ok_or_else(|| "the profile has no device-to-PCS model".to_owned())
 }
 
 /// The relative luminance of CIE lightness `l` (CIE 15:2004 §8.2.1).
@@ -241,7 +159,7 @@ pub(crate) fn y_to_lab_l(y: f64) -> f64 {
 pub(crate) fn darkest_colorant_y(
     dest: &ColorProfile,
     intent: RenderingIntent,
-) -> Result<f64, moxcms::CmsError> {
+) -> Result<f64, String> {
     match dest.color_space {
         DataColorSpace::Cmyk => Ok(lab_l_to_y(round_trip_ramp(dest, intent)?[0].1)),
         DataColorSpace::Gray => device_y(dest, intent, &[0.0]),
@@ -293,12 +211,6 @@ pub(crate) fn pcs_lightness() -> ColorProfile {
 /// Entries of the tone curve of [`pcs_lightness`].
 const LIGHTNESS_TABLE_LEN: u16 = 4096;
 
-/// The [`pcs_lightness`] device value of a PCS component `v` relative to
-/// its axis.
-fn lightness_encode(v: f64) -> f64 {
-    y_to_lab_l(v) / 100.0
-}
-
 /// The luminance of `profile`'s black point as the source of a conversion
 /// under `intent` (ISO 18619 §6, as Little CMS detects it), at most
 /// [`MAX_BLACK_Y`], else 0:
@@ -315,10 +227,7 @@ fn lightness_encode(v: f64) -> f64 {
 /// # Errors
 ///
 /// The profile's conversions could not be built or run.
-pub(crate) fn source_black(
-    profile: &ColorProfile,
-    intent: RenderingIntent,
-) -> Result<f64, moxcms::CmsError> {
+pub(crate) fn source_black(profile: &ColorProfile, intent: RenderingIntent) -> Result<f64, String> {
     let tables = profile.lut_a_to_b_perceptual.is_some()
         || profile.lut_a_to_b_colorimetric.is_some()
         || profile.lut_a_to_b_saturation.is_some();
@@ -435,49 +344,40 @@ mod tests {
         }
     }
 
-    /// The luminance of a matrix/TRC profile's device value, computed from
-    /// its colorants and tone curves, is the converter's within the
-    /// resolution of the converter's lightness encoding (which gives
-    /// `1.2e-5` for the origin), for gray and RGB profiles whose black is
-    /// the origin and ones whose curves lift it.
+    /// The luminance of a matrix/TRC profile's device value is the sum of
+    /// its colorants' luminances weighed by the channels' tone curves: a
+    /// curve lifted to `k` puts the black at `Σ Yᵢ · kᵢ`, a gray one at `k`.
     #[test]
-    fn a_matrix_profile_s_luminance_is_the_converter_s() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/icc/printer-gray-v4.icc"
-        );
-        let gray = ColorProfile::new_from_slice(&std::fs::read(path).unwrap()).unwrap();
+    fn a_lifted_matrix_profile_s_black_is_its_lift() {
         let mut lifted = ColorProfile::new_srgb();
         lifted.cicp = None;
+        let lifts = [0.02, 0.03, 0.01];
         for (trc, k) in [
-            (&mut lifted.red_trc, 0.02),
-            (&mut lifted.green_trc, 0.03),
-            (&mut lifted.blue_trc, 0.01),
-        ] {
+            &mut lifted.red_trc,
+            &mut lifted.green_trc,
+            &mut lifted.blue_trc,
+        ]
+        .into_iter()
+        .zip(lifts)
+        {
             *trc = Some(lifted_srgb_curve(k));
         }
-        let mut lifted_gray = ColorProfile::new_gray_with_gamma(2.2);
-        lifted_gray.gray_trc = Some(lifted_srgb_curve(0.05));
-        let profiles = [
-            ("sRGB", ColorProfile::new_srgb()),
-            ("Adobe RGB", ColorProfile::new_adobe_rgb()),
-            ("lifted sRGB", lifted),
-            ("gray 2.2", ColorProfile::new_gray_with_gamma(2.2)),
-            ("lifted gray", lifted_gray),
-            ("printer gray", gray),
-        ];
-        for (name, profile) in &profiles {
-            let n = layout_of(profile).1;
-            for v in [0.0, 0.01, 0.1, 0.5, 1.0] {
-                let device = vec![v; n];
-                let intent = RenderingIntent::RelativeColorimetric;
-                let direct = matrix_y(profile, &device).expect("a matrix profile");
-                let converted = converter_y(profile, intent, &device).unwrap();
-                assert!(
-                    (direct - converted).abs() <= 2.5e-5,
-                    "{name} at {v}: {direct} against {converted}"
-                );
-            }
-        }
+        let want = lifted.red_colorant.y.mul_add(
+            lifts[0],
+            lifted
+                .green_colorant
+                .y
+                .mul_add(lifts[1], lifted.blue_colorant.y * lifts[2]),
+        );
+        let intent = RenderingIntent::RelativeColorimetric;
+        let y = device_y(&lifted, intent, &[0.0; 3]).unwrap();
+        assert!((y - want).abs() < 1e-6, "{y} against {want}");
+        let white = device_y(&lifted, intent, &[1.0; 3]).unwrap();
+        assert!((white - 1.0).abs() < 1e-4, "white {white}");
+        let mut gray = ColorProfile::new_gray_with_gamma(2.2);
+        gray.gray_trc = Some(lifted_srgb_curve(0.05));
+        let y = device_y(&gray, intent, &[0.0]).unwrap();
+        assert!((y - 0.05).abs() < 1e-6, "gray {y}");
+        assert_eq!(source_black(&gray, intent).unwrap(), y);
     }
 }

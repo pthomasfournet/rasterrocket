@@ -1,3 +1,5 @@
+use moxcms::{Layout, TransformOptions};
+
 use super::*;
 
 /// The bytes of moxcms's sRGB profile.

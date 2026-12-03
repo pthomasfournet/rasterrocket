@@ -18,6 +18,7 @@ pub(crate) mod black;
 pub(crate) mod grid;
 pub(crate) mod guard;
 pub(crate) mod lut;
+pub(crate) mod model;
 
 /// The D50 illuminant of the PCS.
 pub(crate) const D50: [f64; 3] = [0.964_2, 1.0, 0.824_9];
@@ -61,11 +62,6 @@ pub(crate) const fn curve_heap_bytes(curve: &moxcms::ToneReprCurve) -> usize {
         moxcms::ToneReprCurve::Parametric(v) => size_of_val(v.as_slice()),
     }
 }
-
-/// An estimate of the bytes a converter transform holds on the heap, whose
-/// tables are not visible: a grid of 17⁴ nodes of three `f32` values, the
-/// largest an 8-bit four-channel transform interpolates.
-pub(crate) const TRANSFORM_BYTES: usize = 17 * 17 * 17 * 17 * 3 * 4;
 
 /// Bytes the parsed `profile` holds on the heap in its tone curves and
 /// device ↔ PCS tables, which dominate it; its text tags are not counted.

@@ -263,7 +263,7 @@ impl Encoding {
 /// every 16-bit level, reaches `lin`, interpolated between the enclosing
 /// levels; the first level at or above `lin` when they are equal, and the
 /// end levels beyond the table's range.
-fn invert16(table: &[f32], lin: f32) -> u16 {
+pub(crate) fn invert16(table: &[f32], lin: f32) -> u16 {
     let above = table.partition_point(|&v| v < lin);
     let Some(&hi) = table.get(above) else {
         return u16::MAX;

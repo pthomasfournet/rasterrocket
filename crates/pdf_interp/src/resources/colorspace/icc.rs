@@ -42,9 +42,9 @@ use moxcms::{ColorProfile, Transform8BitExecutor, Transform16BitExecutor};
 use pdf::{ContentKey, Derived, Document, ObjectId};
 
 use super::ColorSpace;
+use crate::pcs::model::colorant_matrix;
 use crate::resources::icc_shaper::{
-    ChannelMap, IDENTITY_MAPS, Mat3, ProfileConversion, fetch_profile_bytes, mapped_trc,
-    mat_inverse,
+    ChannelMap, IDENTITY_MAPS, ProfileConversion, fetch_profile_bytes, mapped_trc, mat_inverse,
 };
 use crate::working_space::{LinearRgb, wide_composite};
 use crate::{ColourIntent, ColourTarget, RenderingIntent, WorkingSpace};
@@ -448,18 +448,6 @@ fn compensation_maps(profile: &ColorProfile, k: f64) -> Option<[ChannelMap; 3]> 
         let o = row[2].mul_add(d50[2], row[0].mul_add(d50[0], row[1] * d50[1]));
         [scale, -k * o * scale]
     }))
-}
-
-/// The colorant matrix of the RGB matrix/TRC `profile`, its colorants as
-/// columns.
-fn colorant_matrix(profile: &ColorProfile) -> Mat3 {
-    let column = |c: &moxcms::Xyzd| [c.x, c.y, c.z];
-    let cols = [
-        column(&profile.red_colorant),
-        column(&profile.green_colorant),
-        column(&profile.blue_colorant),
-    ];
-    [0, 1, 2].map(|r| [cols[0][r], cols[1][r], cols[2][r]])
 }
 
 /// The ICC-absolute conversion to `space` of the gray matrix/TRC

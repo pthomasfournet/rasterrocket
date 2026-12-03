@@ -2,13 +2,14 @@
 //! profile.
 //!
 //! An [`OutputProfile`] is an RGB, gray or CMYK profile of the output,
-//! display or colour-space class whose PCS is XYZ or Lab; matrix/TRC and
-//! table (`BToA`) destinations alike are converted through `moxcms`.  A
-//! conversion is compiled once per rendering intent and black-point
-//! compensation, on first use, and shared by every page of the profile.
-//! It runs on 16-bit samples at both depths: an 8-bit sample is widened
-//! exactly (`257 · v`) and the result rounded back to 8 bits, which keeps
-//! the 8-bit result within rounding of the 16-bit one.  The source of
+//! display or colour-space class whose PCS is XYZ or Lab.  A conversion
+//! evaluates a matrix/TRC destination's model exactly and tabulates a
+//! table (`BToA`) destination on a grid (see `convert`); it is compiled
+//! once per rendering intent and black-point compensation, on first use,
+//! and shared by every page of the profile.  It runs on 16-bit samples at
+//! both depths: an 8-bit sample is widened exactly (`257 · v`) and the
+//! result rounded back to 8 bits, which keeps the 8-bit result within
+//! rounding of the 16-bit one.  The source of
 //! every conversion is the working space the page was composited in
 //! ([`WorkingSpace`]), with the intent's adjustments folded in (see
 //! `source`); a conversion is compiled per working space.
@@ -25,6 +26,7 @@
 //! conversion of the page's working space under the paint's intent,
 //! tabulated by [`OutputProfile::separation_table`].
 
+mod convert;
 mod link;
 mod preserve;
 mod proof;
@@ -37,16 +39,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use color::{Gray8, Gray16, Pixel, Rgb8, Rgb16, Sample};
-use moxcms::{
-    CmsError, ColorProfile, DataColorSpace, Layout, ProfileClass, TransformExecutor,
-    TransformOptions,
-};
+use moxcms::{ColorProfile, DataColorSpace, ProfileClass};
 use raster::Bitmap;
 
 use crate::pcs::grid::GridTable;
 use crate::renderer::{CanvasBuffers, FinishedCanvas};
-use crate::separation::{PROFILE_GRID, PressSeparation, ProfileSeparation, Separation};
+use crate::separation::{PressSeparation, ProfileSeparation, Separation};
 use crate::{PreserveBlack, RenderingIntent, WorkingSpace};
+use convert::Conversion;
 
 /// The colour space of an output profile's device values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,7 +131,7 @@ impl std::fmt::Display for OutputProfileError {
 impl std::error::Error for OutputProfileError {}
 
 /// A compiled conversion of 16-bit samples.
-type Executor = Arc<dyn TransformExecutor<u16> + Send + Sync>;
+type Executor = Arc<Conversion>;
 
 /// The conversions of one intent, compensation and working space, in the
 /// order of [`slot`].
@@ -174,31 +174,6 @@ impl std::fmt::Debug for OutputProfile {
     }
 }
 
-/// The options of every conversion to an output profile under `intent`:
-/// evaluated in floating point, the destination's tables interpolated in
-/// tetrahedra weighed at the sample's full 16-bit precision.  The
-/// converter's defaults resolve linear light to 2⁻¹³ and reduce a sample to
-/// 8 bits for the interpolation.
-/// Fields this function does not name keep the converter's defaults, so a
-/// feature of the converter enabled elsewhere in the build cannot make the
-/// literal incomplete.
-// `allow`, not `expect`: the update is needed exactly when such a feature
-// is enabled, and the lint then does not fire.
-#[allow(
-    clippy::needless_update,
-    reason = "fields added by converter features enabled elsewhere in the build"
-)]
-fn conversion_options(intent: moxcms::RenderingIntent) -> TransformOptions {
-    TransformOptions {
-        rendering_intent: intent,
-        allow_use_cicp_transfer: false,
-        prefer_fixed_point: false,
-        interpolation_method: moxcms::InterpolationMethod::Tetrahedral,
-        barycentric_weight_scale: moxcms::BarycentricWeightScale::High,
-        ..TransformOptions::default()
-    }
-}
-
 /// The index of the conversion of `intent`, with compensation when `bpc`,
 /// from `space`.
 fn slot(intent: RenderingIntent, bpc: bool, space: WorkingSpace) -> usize {
@@ -206,16 +181,15 @@ fn slot(intent: RenderingIntent, bpc: bool, space: WorkingSpace) -> usize {
 }
 
 impl OutputProfile {
-    /// Bytes the profile holds on the heap: its bytes, parsed tables,
-    /// the separations and links tabulated so far, and an estimate per
-    /// compiled conversion (see [`crate::pcs::TRANSFORM_BYTES`]).
+    /// Bytes the profile holds on the heap: its bytes, parsed tables, and
+    /// the conversions, separations and links compiled so far.
     pub(crate) fn heap_bytes(&self) -> usize {
         let conversions = self
             .conversions
             .iter()
-            .filter(|c| c.get().is_some_and(Result::is_ok))
-            .count()
-            * crate::pcs::TRANSFORM_BYTES;
+            .filter_map(|c| c.get()?.as_ref().ok())
+            .map(|c| c.heap_bytes())
+            .sum::<usize>();
         let separations = self
             .separations
             .iter()
@@ -311,10 +285,8 @@ impl OutputProfile {
         self.conversions[slot(intent, bpc, space)]
             .get_or_init(|| {
                 self.compile(space, intent, bpc)
-                    .map_err(|e| OutputProfileError::Transform {
-                        intent,
-                        reason: e.to_string(),
-                    })
+                    .map(Arc::new)
+                    .map_err(|reason| OutputProfileError::Transform { intent, reason })
             })
             .clone()
     }
@@ -325,20 +297,15 @@ impl OutputProfile {
         space: WorkingSpace,
         intent: RenderingIntent,
         bpc: bool,
-    ) -> Result<Executor, CmsError> {
+    ) -> Result<Conversion, String> {
         let intent = intent.cms();
         let black = source::black_lift(&self.profile, intent, bpc)?;
-        let source = source::source_profile(space, &self.profile, intent, black)?;
-        let layout = match self.space {
-            OutputSpace::Rgb => Layout::Rgb,
-            OutputSpace::Gray => Layout::Gray,
-            OutputSpace::Cmyk => Layout::Rgba,
-        };
-        source.create_transform_16bit(
-            Layout::Rgb,
+        let source = source::source_profile(space, &self.profile, intent, black);
+        Conversion::new(
+            &source,
             &self.profile,
-            layout,
-            conversion_options(intent),
+            intent,
+            usize::from(self.space.channels()),
         )
     }
 
@@ -366,15 +333,14 @@ impl OutputProfile {
     /// of the profile under `intent`, with black-point compensation when
     /// `bpc`, tabulated on first use: `PROFILE_GRID`³ nodes, each the
     /// profile's PCS → CMYK table evaluated in floating point at the node's
-    /// PCS value (see `separate`); a profile whose table that evaluation
-    /// does not read separates through the converter's 16-bit transform.
+    /// PCS value (see `separate`).
     ///
     /// # Errors
     ///
     /// [`OutputProfileError::Mismatch`] for a profile that is not CMYK;
-    /// [`OutputProfileError::Transform`] or
-    /// [`OutputProfileError::Conversion`] when the conversion cannot be
-    /// built or run, kept and returned again on every later call.
+    /// [`OutputProfileError::Transform`] when the profile has no black
+    /// point or PCS → CMYK table of the intent that evaluates, kept and
+    /// returned again on every later call.
     pub fn separation_table(
         &self,
         space: WorkingSpace,
@@ -387,15 +353,16 @@ impl OutputProfile {
         self.separations[slot(intent, bpc, space)]
             .get_or_init(|| {
                 let cms = intent.cms();
-                let exact = source::black_lift(&self.profile, cms, bpc)
-                    .and_then(|black| source::source_profile(space, &self.profile, cms, black))
-                    .ok()
-                    .and_then(|source| separate::tabulate(&source, &self.profile, cms, space));
-                if let Some(table) = exact {
-                    return Ok(Arc::new(table));
-                }
-                let xform = self.executor(space, intent, bpc)?;
-                tabulate(&*xform, space).map(Arc::new)
+                let black = source::black_lift(&self.profile, cms, bpc)
+                    .map_err(|reason| OutputProfileError::Transform { intent, reason })?;
+                let source = source::source_profile(space, &self.profile, cms, black);
+                separate::tabulate(&source, &self.profile, cms, space)
+                    .map(Arc::new)
+                    .ok_or_else(|| OutputProfileError::Transform {
+                        intent,
+                        reason: "the profile has no PCS-to-CMYK table of the intent it reads"
+                            .to_owned(),
+                    })
             })
             .clone()
     }
@@ -443,6 +410,84 @@ impl OutputProfile {
             table.map(Arc::new)
         })
         .clone()
+    }
+
+    /// The 16-bit working-space pixels `src` of `space` converted to the
+    /// profile's device values in `dst` under `intent` and `bpc`.
+    #[cfg(test)]
+    pub(crate) fn convert16(
+        &self,
+        space: WorkingSpace,
+        (intent, bpc): (RenderingIntent, bool),
+        src: &[u16],
+        dst: &mut [u16],
+    ) -> Result<(), OutputProfileError> {
+        self.executor(space, intent, bpc)?
+            .convert(src, dst)
+            .map_err(OutputProfileError::Conversion)
+    }
+
+    /// The device values of the working-space value `px` of `space` under
+    /// `intent` and `bpc`, each in `[0, 1]`, evaluated exactly in `f64` for
+    /// a matrix/TRC profile: the source's PCS value, the destination's
+    /// inverse colorant matrix, and each tone curve inverted by bisection
+    /// to the least input reaching the value.  `None` for a profile with
+    /// tables.
+    #[cfg(test)]
+    pub(crate) fn reference(
+        &self,
+        space: WorkingSpace,
+        (intent, bpc): (RenderingIntent, bool),
+        px: [f64; 3],
+    ) -> Option<Vec<f64>> {
+        use crate::resources::icc_shaper::{eval_trc, mat_inverse};
+        if self.profile.lut_b_to_a_perceptual.is_some()
+            || self.profile.lut_b_to_a_colorimetric.is_some()
+            || self.profile.lut_b_to_a_saturation.is_some()
+        {
+            return None;
+        }
+        let cms = intent.cms();
+        let black = source::black_lift(&self.profile, cms, bpc).ok()?;
+        let source = source::source_profile(space, &self.profile, cms, black);
+        let trcs = [&source.red_trc, &source.green_trc, &source.blue_trc];
+        let mut lin = [0.0; 3];
+        for ((l, trc), v) in lin.iter_mut().zip(trcs).zip(px) {
+            *l = eval_trc(trc.as_ref()?, v)?;
+        }
+        let m = crate::pcs::model::colorant_matrix(&source);
+        let xyz = m.map(|row| row[2].mul_add(lin[2], row[0].mul_add(lin[0], row[1] * lin[1])));
+        let model = crate::pcs::model::MatrixModel::new(&self.profile)?;
+        let target: Vec<f64> = match model.colorants() {
+            Some(d) => mat_inverse(d)?
+                .map(|row| row[2].mul_add(xyz[2], row[0].mul_add(xyz[0], row[1] * xyz[1])))
+                .to_vec(),
+            None => vec![xyz[1]],
+        };
+        model
+            .curves()
+            .iter()
+            .zip(target)
+            .map(|(curve, y)| {
+                let f = |x: f64| eval_trc(curve, x);
+                if y <= f(0.0)? {
+                    return Some(0.0);
+                }
+                if y >= f(1.0)? {
+                    return Some(1.0);
+                }
+                let (mut lo, mut hi) = (0.0f64, 1.0f64);
+                for _ in 0..60 {
+                    let mid = f64::midpoint(lo, hi);
+                    if f(mid)? < y {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                Some(hi)
+            })
+            .collect()
     }
 
     /// `canvas`, a canvas of the working space `space`, converted to the
@@ -515,29 +560,22 @@ impl OutputProfile {
     }
 }
 
-/// The [`ProfileSeparation`] of `xform`, a conversion of 16-bit
-/// working-space values of `space` to CMYK: its value at every node, a row of nodes converted at a time.
-fn tabulate(
-    xform: &(dyn TransformExecutor<u16> + Send + Sync),
-    space: WorkingSpace,
-) -> Result<ProfileSeparation, OutputProfileError> {
-    let mut nodes = Vec::with_capacity(PROFILE_GRID.pow(3));
-    let mut src = Vec::with_capacity(PROFILE_GRID * 3);
-    let mut dst = vec![0u16; PROFILE_GRID * 4];
-    for r in 0..PROFILE_GRID {
-        for g in 0..PROFILE_GRID {
-            src.clear();
-            src.extend(
-                (0..PROFILE_GRID).flat_map(|b| [r, g, b].map(ProfileSeparation::node_value)),
-            );
-            xform
-                .transform(&src, &mut dst)
-                .map_err(|e| OutputProfileError::Conversion(e.to_string()))?;
-            nodes.extend(dst.as_chunks::<4>().0.iter().copied());
-        }
+/// A conversion of a run of 16-bit pixels.
+trait RowConversion {
+    /// Convert the pixels of `src` into `dst`.
+    fn convert_row(&self, src: &[u16], dst: &mut [u16]) -> Result<(), String>;
+}
+
+impl RowConversion for Conversion {
+    fn convert_row(&self, src: &[u16], dst: &mut [u16]) -> Result<(), String> {
+        self.convert(src, dst)
     }
-    ProfileSeparation::from_nodes(nodes, space)
-        .ok_or_else(|| OutputProfileError::Conversion("an incomplete grid".to_owned()))
+}
+
+impl<const N: usize> RowConversion for GridTable<N> {
+    fn convert_row(&self, src: &[u16], dst: &mut [u16]) -> Result<(), String> {
+        moxcms::TransformExecutor::<u16>::transform(self, src, dst).map_err(|e| e.to_string())
+    }
 }
 
 /// A row converter: the 16-bit working rows of a conversion.
@@ -552,7 +590,7 @@ impl Rows {
     /// through 16-bit samples.
     fn convert<T: Sample>(
         &mut self,
-        xform: &(dyn TransformExecutor<u16> + Send + Sync),
+        xform: &impl RowConversion,
         src: &[T],
         dst: &mut [T],
     ) -> Result<(), OutputProfileError> {
@@ -561,8 +599,8 @@ impl Rows {
         self.dst.clear();
         self.dst.resize(dst.len(), 0);
         xform
-            .transform(&self.src, &mut self.dst)
-            .map_err(|e| OutputProfileError::Conversion(e.to_string()))?;
+            .convert_row(&self.src, &mut self.dst)
+            .map_err(OutputProfileError::Conversion)?;
         for (d, &v) in dst.iter_mut().zip(&self.dst) {
             *d = T::from_sample(v);
         }
@@ -573,7 +611,7 @@ impl Rows {
 /// Convert every row of `bitmap` in place through `xform`, of equal source
 /// and destination channels; a pixel of alpha 0 is left 0.
 fn convert_in_place<P: Pixel>(
-    xform: &(dyn TransformExecutor<u16> + Send + Sync),
+    xform: &impl RowConversion,
     bitmap: &mut Bitmap<P>,
 ) -> Result<(), OutputProfileError> {
     let live = bitmap.width as usize * P::NCOMPS;
@@ -595,7 +633,7 @@ fn convert_in_place<P: Pixel>(
 /// `src` converted through `xform` into a bitmap of pixels `D` built in
 /// `storage`, `src`'s alpha plane copied; a pixel of alpha 0 is 0.
 fn convert_to<S: Pixel, D: Pixel<Sample = S::Sample>>(
-    xform: &(dyn TransformExecutor<u16> + Send + Sync),
+    xform: &impl RowConversion,
     src: &Bitmap<S>,
     storage: raster::BitmapBuffers<S::Sample>,
 ) -> Result<Bitmap<D>, OutputProfileError> {

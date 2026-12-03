@@ -17,7 +17,17 @@
 //! profiles built here (sRGB, Adobe RGB, a gamma 2.2 gray, ones whose
 //! curves lift their black and ones whose paper white is tinted), and the
 //! profiles of the directory named by `RR_ACCURACY_ICC_DIR`, if set.
-//! `RR_ACCURACY_VERBOSE` prints every case.
+//! `RR_ACCURACY_VERBOSE` prints every case, `RR_ACCURACY_SAMPLES` every
+//! sample of an output conversion beyond the bound.
+//!
+//! An output conversion to a matrix/TRC profile is also evaluated exactly
+//! in `f64` (`OutputProfile::reference`); a sample beyond the bound at
+//! which the conversion is within it of the exact value and `transicc`
+//! is farther is counted as reference-limited, not as a failure:
+//! `transicc` inverts tone curves through sampled reverse curves, and
+//! reads the working space from a file holding its colorants in
+//! s15Fixed16, so it departs from the exact value where a destination
+//! curve is steep or flat, mostly near black.
 //!
 //! Needs `transicc` (Debian/Ubuntu `liblcms2-utils`):
 //! `cargo test -p rasterrocket-interp --lib -- pcs::accuracy --include-ignored --nocapture`.
@@ -74,11 +84,12 @@ fn transicc(args: &[&str], input: &str) -> Vec<Vec<f64>> {
         .collect()
 }
 
-/// A directory of this run's own under the build's target directory.
-fn scratch() -> PathBuf {
+/// A directory of this run's and test's own under the build's target
+/// directory: the tests run in parallel and write profiles of equal names.
+fn scratch(test: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/accuracy")
-        .join(format!("{}", std::process::id()));
+        .join(format!("{}-{test}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("scratch directory");
     dir
 }
@@ -107,6 +118,9 @@ struct Stats {
     n: usize,
     /// Differences beyond the bound.
     over: usize,
+    /// Differences beyond the bound at which the reference is beyond it
+    /// of an exact evaluation, and the conversion within it.
+    limited: usize,
 }
 
 impl Stats {
@@ -119,11 +133,21 @@ impl Stats {
         }
     }
 
+    /// A difference `d` beyond the bound at which the reference, not the
+    /// conversion, departs from the exact value.
+    fn add_limited(&mut self, d: f64) {
+        self.max = self.max.max(d);
+        self.sum += d;
+        self.n += 1;
+        self.limited += 1;
+    }
+
     fn merge(&mut self, o: Self) {
         self.max = self.max.max(o.max);
         self.sum += o.sum;
         self.n += o.n;
         self.over += o.over;
+        self.limited += o.limited;
     }
 
     #[expect(clippy::cast_precision_loss, reason = "a sample count")]
@@ -393,22 +417,18 @@ struct Report {
 
 impl Report {
     fn record(&mut self, what: &str, depth: u8, stats: Stats, reported: bool) {
-        let bound = if depth == 8 {
-            MAX_LEVELS_8
-        } else {
-            MAX_LEVELS_16
-        };
         let row = format!(
-            "| {what} | {depth} | {:.3} | {:.4} | {}{} |",
+            "| {what} | {depth} | {:.3} | {:.4} | {} | {}{} |",
             stats.max,
             stats.mean(),
             stats.over,
+            stats.limited,
             if reported { " (reported)" } else { "" }
         );
         if std::env::var_os("RR_ACCURACY_VERBOSE").is_some() {
             eprintln!("{row}");
         }
-        if !reported && stats.max > bound {
+        if !reported && stats.over > 0 {
             self.failures.push(row.clone());
         }
         self.rows.push(row);
@@ -416,15 +436,17 @@ impl Report {
 
     fn finish(self, title: &str, summary: &[(String, Stats, Stats)]) {
         eprintln!("\n{title}: max / mean difference in levels (8-bit of 255, 16-bit of 65 535)");
-        eprintln!("| profile | max 8 | mean 8 | max 16 | mean 16 |");
-        eprintln!("|---|---|---|---|---|");
+        eprintln!("| profile | max 8 | mean 8 | max 16 | mean 16 | reference-limited 8 / 16 |");
+        eprintln!("|---|---|---|---|---|---|");
         for (name, s8, s16) in summary {
             eprintln!(
-                "| {name} | {:.3} | {:.4} | {:.2} | {:.3} |",
+                "| {name} | {:.3} | {:.4} | {:.2} | {:.3} | {} / {} |",
                 s8.max,
                 s8.mean(),
                 s16.max,
-                s16.mean()
+                s16.mean(),
+                s8.limited,
+                s16.limited
             );
         }
         assert!(
@@ -440,7 +462,7 @@ impl Report {
 #[test]
 #[ignore = "needs transicc (liblcms2-utils)"]
 fn source_conversions_agree_with_little_cms() {
-    let dir = scratch();
+    let dir = scratch("source");
     let doc = crate::test_helpers::make_doc_with_stream(b"", "");
     let mut report = Report::default();
     let mut summary = Vec::new();
@@ -515,4 +537,113 @@ fn source_conversions_agree_with_little_cms() {
         summary.push((profile.name, all8, all16));
     }
     report.finish("ICC sources to the working spaces", &summary);
+}
+
+/// The 16-bit values of a chart.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a value of [0, 1] scaled to the u16 range"
+)]
+fn levels16(chart: &[Vec<f64>]) -> Vec<u16> {
+    chart
+        .iter()
+        .flat_map(|p| p.iter().map(|v| (v * 65535.0).round() as u16))
+        .collect()
+}
+
+/// The conversions of each working space to each RGB or gray output
+/// profile under every case, at both depths.
+#[test]
+#[ignore = "needs transicc (liblcms2-utils)"]
+fn output_conversions_agree_with_little_cms() {
+    let dir = scratch("output");
+    let mut report = Report::default();
+    let mut summary = Vec::new();
+    for profile in profiles().into_iter().filter(|p| p.channels() != 4) {
+        let Ok(output) = crate::OutputProfile::from_bytes(profile.bytes.clone()) else {
+            continue;
+        };
+        let channels = profile.channels();
+        let path = profile.file(&dir);
+        let (mut all8, mut all16) = (Stats::default(), Stats::default());
+        for space in WorkingSpace::ALL {
+            let source = working_file(&dir, space);
+            for case in Case::ALL {
+                for depth in [8u8, 16] {
+                    let full = if depth == 8 { 255.0 } else { 65535.0 };
+                    let chart = quantised(&chart(3), full);
+                    let src = levels16(&chart);
+                    let mut dst = vec![0u16; chart.len() * channels];
+                    if let Err(e) = output.convert16(space, (case.intent, case.bpc), &src, &mut dst)
+                    {
+                        report.failures.push(format!(
+                            "{} {space:?} {}: {e}",
+                            profile.name,
+                            case.label()
+                        ));
+                        break;
+                    }
+                    let mut args = vec![
+                        format!("-i{}", source.display()),
+                        format!("-o{}", path.display()),
+                    ];
+                    args.extend(case.args());
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    let theirs = transicc(&args, &input_lines(&chart, 3));
+                    let mut stats = Stats::default();
+                    let bound = if depth == 8 {
+                        MAX_LEVELS_8
+                    } else {
+                        MAX_LEVELS_16
+                    };
+                    for ((ours, t), px) in dst.chunks_exact(channels).zip(&theirs).zip(&chart) {
+                        let exact =
+                            output.reference(space, (case.intent, case.bpc), [px[0], px[1], px[2]]);
+                        for (c, (&o, t)) in ours.iter().zip(t).enumerate() {
+                            let o = if depth == 8 {
+                                (f64::from(o) / 257.0).round()
+                            } else {
+                                f64::from(o)
+                            };
+                            let t = (t / 255.0).clamp(0.0, 1.0) * full;
+                            let d = (o - t).abs();
+                            // Where the reference is farther from the exact
+                            // value than the conversion (its inverse curves
+                            // are sampled, its working-space file holds the
+                            // colorants in s15Fixed16), the conversion is
+                            // held to the exact value.
+                            let limited = d > bound
+                                && exact.as_ref().is_some_and(|e| {
+                                    let e = e[c] * full;
+                                    (o - e).abs() <= bound && (t - e).abs() > (o - e).abs()
+                                });
+                            if d > bound && std::env::var_os("RR_ACCURACY_SAMPLES").is_some() {
+                                eprintln!(
+                                    "{} {space:?} {} {depth}: {px:?} -> {ours:?}, transicc {t}, \
+                                     exact {exact:?}",
+                                    profile.name,
+                                    case.label()
+                                );
+                            }
+                            if limited {
+                                stats.add_limited(d);
+                            } else {
+                                stats.add(d, bound);
+                            }
+                        }
+                    }
+                    let what = format!("{} {space:?} {}", profile.name, case.label());
+                    report.record(&what, depth, stats, !profile.is_matrix());
+                    if depth == 8 {
+                        all8.merge(stats);
+                    } else {
+                        all16.merge(stats);
+                    }
+                }
+            }
+        }
+        summary.push((profile.name, all8, all16));
+    }
+    report.finish("working spaces to output profiles", &summary);
 }

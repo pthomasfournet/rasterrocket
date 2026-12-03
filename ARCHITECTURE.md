@@ -533,7 +533,9 @@ output_profile.rs    — OutputProfile: a finished page converted to an RGB or
                        table
 output_profile/      — source.rs: the working space as the conversion's
                        source, the intent's adjustments folded in;
-                       separate.rs: a CMYK profile's separation table;
+                       convert.rs: the conversion, exact to a matrix/TRC
+                       destination, a grid over the working cube through a
+                       table one; separate.rs: a CMYK profile's separation table;
                        link.rs: one CMYK profile's ink converted to
                        another's; preserve.rs: black preservation in that
                        conversion (PreserveBlack); proof.rs: SoftProof, a
@@ -544,7 +546,10 @@ pcs.rs, pcs/         — the ICC profile connection space and ICC-absolute
                        colorimetry; black.rs: black points (ISO 18619);
                        grid.rs: GridTable, a conversion tabulated over the
                        device cube; lut.rs: ProfileLut, a profile's
-                       device ↔ PCS tables evaluated
+                       device ↔ PCS tables evaluated; model.rs:
+                       DeviceModel, one direction of a profile's device ↔
+                       PCS conversion, its table else its matrix/TRC model;
+                       accuracy.rs: the conversions against transicc
 working_space.rs     — WorkingSpace: the RGB space pages composite in (sRGB,
                        or the wide one of ROMM RGB primaries)
 separation.rs        — CanvasRequest (sRGB, overprint preview, CMYK) and the
@@ -1332,7 +1337,12 @@ for byte.
 **Output profile.** `SessionConfig::output_profile` converts each finished
 page, or band, to an RGB or gray ICC profile under the page's rendering
 intent (`RenderParams::intent`, else the one intent its content used, else
-relative colorimetric), with optional black-point compensation; a CMYK
+relative colorimetric), with optional black-point compensation: a
+matrix/TRC destination's model evaluated exactly (its colorant matrix
+composed with the working space's, each tone curve inverted at 16-bit
+precision), a table destination's PCS → device table evaluated in floating
+point at the nodes of a 64³ grid over the working cube and interpolated in
+its simplices (`output_profile/convert.rs`); a CMYK
 profile separates CMYK pages as they are painted instead, each paint under
 its own intent (`separation/press.rs`). A colour given in another CMYK
 profile converts to the output profile's ink through the PCS
