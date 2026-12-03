@@ -1,4 +1,5 @@
-//! AA pipe: shape present, `BlendMode::Normal`, no soft mask, isolated group.
+//! AA pipe: a shape (AA coverage, group alpha, or `M` throughout for a
+//! constant alpha below `M`), `BlendMode::Normal`, no soft mask, isolated group.
 //!
 //! For each pixel, with `M = S::MAX`:
 //! 1. `a_src = div_max(a_input * shape)` — scale source alpha by the shape.

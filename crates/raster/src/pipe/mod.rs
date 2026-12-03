@@ -8,7 +8,7 @@
 //! | Variant | When selected |
 //! |---------|--------------|
 //! | `simple` | `a_input == 255`, `BlendMode::Normal`, no shape, no backdrop |
-//! | `aa`     | shape present, `BlendMode::Normal`, no backdrop |
+//! | `aa`     | shape present, or `a_input < 255` without one; `BlendMode::Normal`, no backdrop |
 //! | `general`| everything else — blend modes, non-isolated groups |
 
 pub(crate) mod aa;
@@ -177,6 +177,8 @@ thread_local! {
     static COVERAGE_SHAPE: Scratch = const { Scratch::new() };
     /// The per-pixel channels a pattern recorded over a span.
     static SPAN_CHANNELS: Scratch = const { Scratch::new() };
+    /// A shape of `M` at every pixel of a span.
+    static FULL_SHAPE: Scratch = const { Scratch::new() };
 }
 
 /// Immutable parameters for one paint operation, built once per fill/stroke/glyph call.
@@ -1098,17 +1100,21 @@ fn dispatch_span<P: Pixel>(
 
     if pipe.no_transparency(uses_shape) && pipe.blend_mode == BlendMode::Normal {
         simple::render_span_simple::<P>(pipe, src, dst_pixels, dst_alpha, x0, x1, y);
-    } else if uses_shape && pipe.use_aa_path() {
-        aa::render_span_aa::<P>(
-            pipe,
-            src,
-            dst_pixels,
-            dst_alpha,
-            shape.expect("use_aa_path requires shape"),
-            x0,
-            x1,
-            y,
-        );
+    } else if pipe.use_aa_path() {
+        match shape {
+            Some(shape) => {
+                aa::render_span_aa::<P>(pipe, src, dst_pixels, dst_alpha, shape, x0, x1, y);
+            }
+            // A constant alpha below `M` without a shape: the `aa` pipe at
+            // full shape, whose source alpha `div_max(a_input · M)` is
+            // `a_input` and whose `Normal` composite is the general pipe's.
+            None => FULL_SHAPE.with(|scratch| {
+                scratch.with::<P::Sample, ()>(dst_pixels.len() / P::NCOMPS, |full| {
+                    full.fill(P::Sample::MAX);
+                    aa::render_span_aa::<P>(pipe, src, dst_pixels, dst_alpha, full, x0, x1, y);
+                });
+            }),
+        }
     } else {
         general::render_span_general::<P>(pipe, src, dst_pixels, dst_alpha, shape, x0, x1, y);
     }
@@ -1792,5 +1798,79 @@ mod tests {
             assert_eq!(spot(mode, 255), 255, "{mode:?}");
             assert_eq!(spot(mode, 0), 0, "{mode:?}");
         }
+    }
+
+    /// A constant alpha below `M` without a shape composites through the
+    /// `aa` pipe at full shape exactly as through the general pipe, with
+    /// and without an alpha plane, for solid and pattern sources.
+    #[test]
+    fn constant_alpha_spans_match_the_general_pipe() {
+        fn check<P: Pixel>(sample: impl Fn(u32) -> P::Sample, alphas: &[P::Sample]) {
+            const W: usize = 37;
+            let n = P::NCOMPS;
+            let mut seed = 0x9e37_79b9_u32;
+            let mut next = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed
+            };
+            let colour: Vec<P::Sample> = (0..n).map(|_| sample(next())).collect();
+            let pattern: Vec<P::Sample> = (0..W * n).map(|_| sample(next())).collect();
+            let dst: Vec<P::Sample> = (0..W * n).map(|_| sample(next())).collect();
+            let dst_alpha: Vec<P::Sample> = (0..W)
+                .map(|i| match i % 5 {
+                    0 => P::Sample::default(),
+                    1 => P::Sample::MAX,
+                    _ => sample(next()),
+                })
+                .collect();
+            let row = RowPattern { data: &pattern };
+            for &a_input in alphas {
+                let pipe = PipeState {
+                    blend_mode: BlendMode::Normal,
+                    a_input,
+                    backdrop: None,
+                    overprint: None,
+                    gray: None,
+                };
+                for src in [PipeSrc::Solid(&colour), PipeSrc::Pattern(&row)] {
+                    for with_alpha in [false, true] {
+                        let (mut got, mut got_a) = (dst.clone(), dst_alpha.clone());
+                        let (mut want, mut want_a) = (dst.clone(), dst_alpha.clone());
+                        let x1 = i32::try_from(W).expect("W fits in i32") - 1;
+                        render_span::<P>(
+                            &pipe,
+                            &src,
+                            &mut got,
+                            with_alpha.then_some(&mut got_a[..]),
+                            None,
+                            0,
+                            x1,
+                            0,
+                        );
+                        general::render_span_general::<P>(
+                            &pipe,
+                            &src,
+                            &mut want,
+                            with_alpha.then_some(&mut want_a[..]),
+                            None,
+                            0,
+                            x1,
+                            0,
+                        );
+                        assert_eq!(got, want, "a_input {a_input:?}, alpha {with_alpha}");
+                        assert_eq!(got_a, want_a, "a_input {a_input:?}, alpha {with_alpha}");
+                    }
+                }
+            }
+        }
+        let alphas8: Vec<u8> = (0..=254).collect();
+        #[expect(clippy::cast_possible_truncation, reason = "the low bits")]
+        check::<Rgb8>(|v| v as u8, &alphas8);
+        #[expect(clippy::cast_possible_truncation, reason = "the low bits")]
+        check::<DeviceN8>(|v| v as u8, &alphas8);
+        #[expect(clippy::cast_possible_truncation, reason = "the low bits")]
+        check::<color::Rgb16>(|v| v as u16, &[0, 1, 257, 32_768, 65_534]);
     }
 }

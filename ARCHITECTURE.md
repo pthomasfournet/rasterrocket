@@ -263,7 +263,7 @@ Three compositing pipeline variants, selected at paint time by `PipeState::no_tr
 | Variant | When |
 |---|---|
 | `simple` | `a_input=255`, Normal blend, no soft mask, no group |
-| `aa` | Shape byte present, Normal blend, no soft mask, no group correction |
+| `aa` | Shape byte present, or `a_input<255` without one (at a shape of 255, which composites as `general` does), Normal blend, no soft mask, no group correction |
 | `general` | Everything else — soft mask, blend modes, transparency groups |
 
 The pipe composites the source as given and applies no transfer function. The
