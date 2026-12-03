@@ -334,6 +334,11 @@ blend_solid_rgb8 / blend_solid_gray8  (movdir64b → AVX2 → NEON → scalar)
 composite_aa_rgb8_opaque              (AVX-512 → AVX2 → scalar)
 unpack_mono_row                       (SSE2 → NEON → scalar)
 ```
+The `movdir64b` fill takes spans over 256 pixels only while the page
+canvases being painted (`raster::CanvasInFlight`, held by each page
+renderer) exceed twice the last-level cache, read from sysfs; with fewer
+the canvases stay cached and the AVX2 stores are faster, and where the
+cache size is unknown the tier is not used.
 The 8-bit kernels are reached through the sample's byte view; 16-bit
 canvases take the generic scalar code.
 

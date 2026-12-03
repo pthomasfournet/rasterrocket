@@ -68,7 +68,9 @@ pub use shading::function::FunctionPattern;
 pub use shading::gouraud::{GouraudVertex, gouraud_triangle_fill, gouraud_triangle_spans};
 pub use shading::radial::RadialPattern;
 pub use shading::shaded_fill;
-pub use simd::{blend_solid_gray8, blend_solid_rgb8, composite_aa_rgb8_opaque, unpack_mono_row};
+pub use simd::{
+    CanvasInFlight, blend_solid_gray8, blend_solid_rgb8, composite_aa_rgb8_opaque, unpack_mono_row,
+};
 pub use stroke::{StrokeParams, aa_stroke_outline, hairline_runs, stroke, stroke_outline};
 pub use tiling::{CELL_PHASES, CellPhase, Lattice, TiledPattern};
 pub use types::*;

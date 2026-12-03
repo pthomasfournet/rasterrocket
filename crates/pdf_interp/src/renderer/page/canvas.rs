@@ -267,6 +267,11 @@ impl PageCanvas {
         with_canvas!(self, |b| (b.width, b.height))
     }
 
+    /// Bytes of the canvas's planes.
+    pub(super) fn heap_bytes(&self) -> usize {
+        with_canvas!(self, |b| b.heap_bytes())
+    }
+
     /// Whether the canvas has an alpha plane.
     pub(super) const fn has_alpha(&self) -> bool {
         with_canvas!(self, |b| b.has_alpha())

@@ -306,6 +306,8 @@ fn page_ink_map(ink_map: SharedInkMap) -> ink_map::InkMap {
 pub struct PageRenderer<'doc> {
     /// Target pixel buffer.
     canvas: PageCanvas,
+    /// The canvas's bytes, counted as in flight while the renderer paints.
+    _in_flight: raster::CanvasInFlight,
     /// The working space colours convert into: the page's, sRGB while a
     /// soft-mask group is painted.
     space: crate::WorkingSpace,
@@ -800,11 +802,10 @@ impl<'doc> PageRenderer<'doc> {
         let initial_ctm = view.page_ctm();
         let gstate = initial_gstate(width, height, initial_ctm, true);
 
-        let font_cache = FontCache::new(Arc::default(), true);
-        let resources = PageResources::new(doc, page_id);
         let ink_map = ink_map::InkMap::new(canvas.kind().depth(), ink.separator.clone());
 
         let mut renderer = Self {
+            _in_flight: raster::CanvasInFlight::new(canvas.heap_bytes()),
             canvas,
             space,
             finish_space: space,
@@ -820,10 +821,10 @@ impl<'doc> PageRenderer<'doc> {
             pending_clip: None,
             text_clip: None,
             text_tail: None,
-            font_cache,
+            font_cache: FontCache::new(Arc::default(), true),
             text_antialias: true,
             vector_antialias: true,
-            resources,
+            resources: PageResources::new(doc, page_id),
             form_depth: 0,
             active_forms: Vec::new(),
             rotate_cw,

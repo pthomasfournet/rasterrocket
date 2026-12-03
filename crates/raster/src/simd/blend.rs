@@ -5,11 +5,14 @@
 //!
 //! # Acceleration tiers (x86-64, most to least preferred for large spans)
 //!
-//! 1. **`movdir64b`** (> 256 px): non-temporal 64-byte atomic stores that bypass
-//!    all cache levels.  Used for large write-only fills so the L3 V-Cache is not
-//!    evicted of the edge table that the scanner keeps hot between page renders.
-//! 2. **AVX2** (≥ 32 px): 256-bit stores; fast for medium spans where the data
-//!    will be read back shortly after writing.
+//! 1. **`movdir64b`** (> 256 px, while the canvas bytes in flight exceed
+//!    twice the last-level cache): non-temporal 64-byte stores that bypass
+//!    the caches.  With that many canvas bytes being painted at once a fill
+//!    would evict lines another thread reads back; with fewer, the canvases
+//!    stay cached and ordinary stores are faster.  Renderers count their
+//!    canvases with [`CanvasInFlight`]; the cache size is read from sysfs, and
+//!    where it is unknown the tier is not used.
+//! 2. **AVX2** (≥ 32 px): 256-bit stores.
 //! 3. **Scalar**: `copy_from_slice` / `fill` per pixel.
 //!
 //! The `movdir64b` path requires a 64-byte-aligned destination address.  A scalar
@@ -26,6 +29,8 @@
 //! 3. **Scalar**: `copy_from_slice` / `fill` per pixel.
 //!
 //! NEON is mandatory on all ARMv8-A targets; no runtime detection is needed.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Fill `count` RGB pixels in `dst` with `color` using a scalar loop.
 #[inline]
@@ -158,13 +163,121 @@ unsafe fn blend_solid_gray8_avx2(dst: &mut [u8], color: u8, count: usize) {
 // Detection uses CPUID leaf 7, subleaf 0, ECX bit 28, cached in a OnceLock.
 
 #[cfg(target_arch = "x86_64")]
-/// Pixel threshold above which `movdir64b` is preferred over AVX2 for solid fills.
-///
-/// Below this threshold the destination span is likely to be read back soon
-/// (e.g. compositing, AA blending) and keeping it in L3 is beneficial.
-/// Above it the output is write-only until the next page, so a non-temporal
-/// store preserves the edge table's V-Cache residency.
+/// Span length in pixels above which a solid fill may take `movdir64b`.
 const MOVDIR64B_THRESHOLD_PX: usize = 256;
+
+/// The multiple of the last-level cache size that the canvas bytes in
+/// flight exceed before a long solid fill takes the non-temporal stores.
+const STREAMING_LLC_MULTIPLE: usize = 2;
+
+/// Bytes of the canvases counted by live [`CanvasInFlight`] values, across
+/// threads.
+static CANVAS_BYTES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// A canvas's bytes counted as in flight while the value lives.
+///
+/// A renderer holds one for its canvas while it paints.  Solid fills over
+/// [`MOVDIR64B_THRESHOLD_PX`] pixels use non-temporal stores only while the
+/// bytes counted exceed [`STREAMING_LLC_MULTIPLE`] times the last-level
+/// cache: below that, the canvases being painted stay in the cache between
+/// a fill and the passes that read it back, and ordinary stores are faster.
+#[derive(Debug)]
+#[must_use = "the bytes are counted only while the value lives"]
+pub struct CanvasInFlight(usize);
+
+impl CanvasInFlight {
+    /// Count `bytes` as in flight until the value drops.
+    pub fn new(bytes: usize) -> Self {
+        let _previous = CANVAS_BYTES_IN_FLIGHT.fetch_add(bytes, Ordering::Relaxed);
+        Self(bytes)
+    }
+}
+
+impl Drop for CanvasInFlight {
+    fn drop(&mut self) {
+        let _previous = CANVAS_BYTES_IN_FLIGHT.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// Whether `in_flight` canvas bytes exceed [`STREAMING_LLC_MULTIPLE`] times
+/// a last-level cache of `llc` bytes; `false` when the size is unknown.
+#[cfg(any(test, target_arch = "x86_64"))]
+const fn streams_past(in_flight: usize, llc: Option<usize>) -> bool {
+    match llc {
+        Some(llc) => in_flight > llc.saturating_mul(STREAMING_LLC_MULTIPLE),
+        None => false,
+    }
+}
+
+/// Total last-level cache of the machine in bytes: the sum of its distinct
+/// level-3 caches as sysfs lists them, read once per process.  `None` where
+/// sysfs lists none.
+#[cfg(target_arch = "x86_64")]
+fn llc_bytes() -> Option<usize> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Option<usize>> = OnceLock::new();
+    *CACHE.get_or_init(read_llc_bytes)
+}
+
+/// [`llc_bytes`] read from `/sys/devices/system/cpu`.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn read_llc_bytes() -> Option<usize> {
+    let read = |path: &std::path::Path| std::fs::read_to_string(path).ok();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0usize;
+    for cpu in std::fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
+        let Ok(indices) = std::fs::read_dir(cpu.path().join("cache")) else {
+            continue;
+        };
+        for index in indices.flatten().map(|e| e.path()) {
+            if read(&index.join("level")).as_deref().map(str::trim) != Some("3") {
+                continue;
+            }
+            let (Some(shared), Some(size)) = (
+                read(&index.join("shared_cpu_list")),
+                read(&index.join("size"))
+                    .as_deref()
+                    .and_then(parse_cache_size),
+            ) else {
+                continue;
+            };
+            if seen.insert(shared.trim().to_owned()) {
+                total = total.saturating_add(size);
+            }
+        }
+    }
+    (total > 0).then_some(total)
+}
+
+/// [`llc_bytes`] where no sysfs exists: unknown.
+#[cfg(all(target_arch = "x86_64", not(target_os = "linux")))]
+const fn read_llc_bytes() -> Option<usize> {
+    None
+}
+
+/// The bytes of a sysfs cache size: a decimal count with an optional `K`,
+/// `M` or `G` suffix (binary multiples).
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "linux")))]
+fn parse_cache_size(text: &str) -> Option<usize> {
+    let text = text.trim();
+    let (digits, shift) = match text.as_bytes().last()? {
+        b'K' => (&text[..text.len() - 1], 10),
+        b'M' => (&text[..text.len() - 1], 20),
+        b'G' => (&text[..text.len() - 1], 30),
+        _ => (text, 0),
+    };
+    digits.parse::<usize>().ok()?.checked_mul(1 << shift)
+}
+
+/// Whether a solid fill of `count` pixels takes the non-temporal stores:
+/// a span over [`MOVDIR64B_THRESHOLD_PX`] on a CPU with `movdir64b`, while
+/// the canvas bytes in flight exceed the cache bound of [`streams_past`].
+#[cfg(target_arch = "x86_64")]
+fn streams(count: usize) -> bool {
+    count > MOVDIR64B_THRESHOLD_PX
+        && has_movdir64b()
+        && streams_past(CANVAS_BYTES_IN_FLIGHT.load(Ordering::Relaxed), llc_bytes())
+}
 
 #[cfg(target_arch = "x86_64")]
 /// Query CPUID leaf 7, subleaf 0, ECX bit 28 to detect `movdir64b`.
@@ -449,7 +562,7 @@ unsafe fn blend_solid_gray8_neon(dst: &mut [u8], color: u8, count: usize) {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn dispatch_blend_rgb8(dst: &mut [u8], color: [u8; 3], count: usize) {
-    if count > MOVDIR64B_THRESHOLD_PX && has_movdir64b() {
+    if streams(count) {
         // SAFETY: movdir64b confirmed; dst.len() >= count*3 asserted by caller.
         unsafe { blend_solid_rgb8_movdir64b(dst, color, count) };
         return;
@@ -483,7 +596,7 @@ fn dispatch_blend_rgb8(dst: &mut [u8], color: [u8; 3], count: usize) {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn dispatch_blend_gray8(dst: &mut [u8], color: u8, count: usize) {
-    if count > MOVDIR64B_THRESHOLD_PX && has_movdir64b() {
+    if streams(count) {
         // SAFETY: movdir64b confirmed; dst.len() >= count asserted by caller.
         unsafe { blend_solid_gray8_movdir64b(dst, color, count) };
         return;
@@ -524,7 +637,8 @@ fn dispatch_blend_gray8(dst: &mut [u8], color: u8, count: usize) {
 ///
 /// # Dispatch order
 ///
-/// - **x86-64**: `movdir64b` (> 256 px, non-temporal) → AVX2 (≥ 32 px) → scalar
+/// - **x86-64**: `movdir64b` (> 256 px while [`CanvasInFlight`] counts more
+///   than twice the last-level cache, non-temporal) → AVX2 (≥ 32 px) → scalar
 /// - **aarch64**: NEON `vst3q_u8` (≥ 16 px) → scalar
 /// - **other**: scalar
 pub fn blend_solid_rgb8(dst: &mut [u8], color: [u8; 3], count: usize) {
@@ -545,7 +659,8 @@ pub fn blend_solid_rgb8(dst: &mut [u8], color: [u8; 3], count: usize) {
 ///
 /// # Dispatch order
 ///
-/// - **x86-64**: `movdir64b` (> 256 px, non-temporal) → AVX2 (≥ 32 px) → scalar
+/// - **x86-64**: `movdir64b` (> 256 px while [`CanvasInFlight`] counts more
+///   than twice the last-level cache, non-temporal) → AVX2 (≥ 32 px) → scalar
 /// - **aarch64**: NEON `vst1q_u8` (≥ 16 px) → scalar
 /// - **other**: scalar
 pub fn blend_solid_gray8(dst: &mut [u8], color: u8, count: usize) {
@@ -672,6 +787,59 @@ mod tests {
         // SAFETY: is_x86_feature_detected! confirmed AVX2 is available.
         unsafe { blend_solid_gray8_avx2(&mut got, 200, count) };
         assert_eq!(got, expected, "AVX2 gray path mismatch");
+    }
+
+    // ── non-temporal gate ─────────────────────────────────────────────────────
+
+    /// The stores stream only past twice the cache, and never when its size
+    /// is unknown.
+    #[test]
+    fn streaming_needs_twice_the_cache_in_flight() {
+        let llc = 128 << 20;
+        assert!(!streams_past(0, Some(llc)));
+        assert!(!streams_past(llc, Some(llc)));
+        assert!(!streams_past(2 * llc, Some(llc)));
+        assert!(streams_past(2 * llc + 1, Some(llc)));
+        assert!(!streams_past(usize::MAX, None));
+        assert!(!streams_past(usize::MAX, Some(usize::MAX)));
+    }
+
+    /// A [`CanvasInFlight`] counts its bytes while it lives.
+    #[test]
+    fn canvas_in_flight_counts_while_alive() {
+        let bytes = 1 << 40;
+        let before = CANVAS_BYTES_IN_FLIGHT.load(Ordering::Relaxed);
+        let canvas = CanvasInFlight::new(bytes);
+        assert!(CANVAS_BYTES_IN_FLIGHT.load(Ordering::Relaxed) >= bytes);
+        drop(canvas);
+        assert!(CANVAS_BYTES_IN_FLIGHT.load(Ordering::Relaxed) < bytes + before.max(1));
+    }
+
+    /// Sysfs cache sizes carry binary suffixes.
+    #[test]
+    fn cache_sizes_parse() {
+        assert_eq!(parse_cache_size("98304K\n"), Some(98304 << 10));
+        assert_eq!(parse_cache_size("32M"), Some(32 << 20));
+        assert_eq!(parse_cache_size("1G"), Some(1 << 30));
+        assert_eq!(parse_cache_size("512"), Some(512));
+        assert_eq!(parse_cache_size("K"), None);
+        assert_eq!(parse_cache_size(""), None);
+        assert_eq!(parse_cache_size("x"), None);
+    }
+
+    /// One canvas the size of a 300 dpi RGB letter page keeps ordinary
+    /// stores on this machine's cache; the gate opens only once enough are
+    /// counted.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn one_page_canvas_keeps_ordinary_stores() {
+        let Some(llc) = llc_bytes() else {
+            eprintln!("skipped: one_page_canvas_keeps_ordinary_stores: no cache size in sysfs");
+            return;
+        };
+        let page = 2550 * 3300 * 3;
+        assert!(!streams_past(page, Some(llc)) || llc < page / 2);
+        assert!(streams_past(page * (2 * llc / page + 1), Some(llc)));
     }
 
     // ── movdir64b tests ───────────────────────────────────────────────────────
