@@ -23,7 +23,7 @@
 //! components (`GroupRgb`).
 
 mod group;
-mod group_rgb;
+pub(crate) mod group_rgb;
 mod press;
 
 pub(crate) use group::GroupInk;

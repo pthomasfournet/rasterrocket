@@ -429,10 +429,9 @@ impl OutputProfile {
 
     /// The device values of the working-space value `px` of `space` under
     /// `intent` and `bpc`, each in `[0, 1]`, evaluated exactly in `f64` for
-    /// a matrix/TRC profile: the source's PCS value, the destination's
-    /// inverse colorant matrix, and each tone curve inverted by bisection
-    /// to the least input reaching the value.  `None` for a profile with
-    /// tables.
+    /// a matrix/TRC profile: the source's PCS value through
+    /// [`crate::pcs::accuracy::exact_to_device`].  `None` for a profile
+    /// with tables.
     #[cfg(test)]
     pub(crate) fn reference(
         &self,
@@ -440,7 +439,7 @@ impl OutputProfile {
         (intent, bpc): (RenderingIntent, bool),
         px: [f64; 3],
     ) -> Option<Vec<f64>> {
-        use crate::resources::icc_shaper::{eval_trc, mat_inverse};
+        use crate::resources::icc_shaper::eval_trc;
         if self.profile.lut_b_to_a_perceptual.is_some()
             || self.profile.lut_b_to_a_colorimetric.is_some()
             || self.profile.lut_b_to_a_saturation.is_some()
@@ -458,36 +457,7 @@ impl OutputProfile {
         let m = crate::pcs::model::colorant_matrix(&source);
         let xyz = m.map(|row| row[2].mul_add(lin[2], row[0].mul_add(lin[0], row[1] * lin[1])));
         let model = crate::pcs::model::MatrixModel::new(&self.profile)?;
-        let target: Vec<f64> = match model.colorants() {
-            Some(d) => mat_inverse(d)?
-                .map(|row| row[2].mul_add(xyz[2], row[0].mul_add(xyz[0], row[1] * xyz[1])))
-                .to_vec(),
-            None => vec![xyz[1]],
-        };
-        model
-            .curves()
-            .iter()
-            .zip(target)
-            .map(|(curve, y)| {
-                let f = |x: f64| eval_trc(curve, x);
-                if y <= f(0.0)? {
-                    return Some(0.0);
-                }
-                if y >= f(1.0)? {
-                    return Some(1.0);
-                }
-                let (mut lo, mut hi) = (0.0f64, 1.0f64);
-                for _ in 0..60 {
-                    let mid = f64::midpoint(lo, hi);
-                    if f(mid)? < y {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                Some(hi)
-            })
-            .collect()
+        crate::pcs::accuracy::exact_to_device(&model, xyz)
     }
 
     /// `canvas`, a canvas of the working space `space`, converted to the

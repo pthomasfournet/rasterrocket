@@ -1372,7 +1372,10 @@ finished ink converts to the display space (the working space, or an RGB or
 gray output profile) through the press's profile, under relative or
 absolute colorimetry (`output_profile/proof.rs`). Each press profile is
 read once per session and its proof tabulated on the first page that names
-it (`proof.rs`), shared by every page that does.
+it (`proof.rs`), shared by every page that does: a grid over the ink cube
+whose cells subdivide those of the press's CLUT, each node the press's
+device → PCS model and the display's PCS → device model
+(`pcs::model::DeviceModel`) evaluated in floating point.
 
 `PageDiagnostics::suggested_dpi(min, max)` — hint for re-rendering at native image
 resolution. Returns `None` for vector/text-only pages.

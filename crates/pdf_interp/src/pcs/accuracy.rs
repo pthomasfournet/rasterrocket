@@ -9,7 +9,9 @@
 //! [`MAX_LEVELS_8`] at 8 bits and [`MAX_LEVELS_16`] at 16 bits, but for the
 //! perceptual and saturation intents without compensation from a version
 //! 4 source, which Little CMS compensates regardless ([`Case::exempt`]).
-//! A conversion through a device ↔ PCS table is reported only: two CMMs
+//! A group-space conversion whose composite matrix the renderer scales by
+//! more than `1e-4` to keep neutrals neutral is reported only.  A conversion through a
+//! device ↔ PCS table is reported only: two CMMs
 //! interpolate a table in different simplices and clip in different
 //! places, so they differ between its nodes by more than the bounds.
 //!
@@ -20,12 +22,12 @@
 //! `RR_ACCURACY_VERBOSE` prints every case, `RR_ACCURACY_SAMPLES` every
 //! sample of an output conversion beyond the bound.
 //!
-//! An output conversion to a matrix/TRC profile is also evaluated exactly
-//! in `f64` (`OutputProfile::reference`); a sample beyond the bound at
-//! which the conversion is within it of the exact value and `transicc`
-//! is farther is counted as reference-limited, not as a failure:
-//! `transicc` inverts tone curves through sampled reverse curves, and
-//! reads the working space from a file holding its colorants in
+//! An output or group-space conversion between matrix/TRC profiles is also
+//! evaluated exactly in `f64` ([`exact_to_device`]); a sample beyond the
+//! bound at which the conversion is within it of the exact value and
+//! `transicc` is farther is counted as reference-limited, not as a
+//! failure: `transicc` inverts tone curves through sampled reverse curves,
+//! and reads the working space from a file holding its colorants in
 //! s15Fixed16, so it departs from the exact value where a destination
 //! curve is steep or flat, mostly near black.
 //!
@@ -39,6 +41,8 @@ use std::process::{Command, Stdio};
 
 use moxcms::{ColorProfile, DataColorSpace, ToneReprCurve, Xyzd};
 
+use crate::pcs::model::MatrixModel;
+use crate::resources::icc_shaper::{eval_trc, mat_inverse};
 use crate::{ColourIntent, ColourTarget, RenderingIntent, WorkingSpace};
 
 /// The largest difference accepted at 8 bits, in levels of 255.
@@ -133,13 +137,27 @@ impl Stats {
         }
     }
 
-    /// A difference `d` beyond the bound at which the reference, not the
-    /// conversion, departs from the exact value.
-    fn add_limited(&mut self, d: f64) {
-        self.max = self.max.max(d);
-        self.sum += d;
-        self.n += 1;
-        self.limited += 1;
+    /// The sample whose conversion is `ours` and reference `theirs`, in
+    /// levels, the exact value `exact` when known.  Where the reference is
+    /// farther from the exact value than the conversion and the conversion
+    /// is within `bound` of it, a difference beyond the bound is counted as
+    /// reference-limited: `transicc` inverts tone curves through sampled
+    /// reverse curves and reads the working space from a file holding its
+    /// colorants in s15Fixed16.
+    fn sample(&mut self, ours: f64, theirs: f64, exact: Option<f64>, bound: f64) {
+        let d = (ours - theirs).abs();
+        let limited = d > bound
+            && exact.is_some_and(|e| {
+                (ours - e).abs() <= bound && (theirs - e).abs() > (ours - e).abs()
+            });
+        if limited {
+            self.max = self.max.max(d);
+            self.sum += d;
+            self.n += 1;
+            self.limited += 1;
+        } else {
+            self.add(d, bound);
+        }
     }
 
     fn merge(&mut self, o: Self) {
@@ -408,6 +426,51 @@ fn input_lines(chart: &[Vec<f64>], n: usize) -> String {
     s
 }
 
+/// The values of `px` converted from the matrix/TRC `from` to the
+/// matrix/TRC `to`, exactly in `f64`: `from`'s model to the PCS, the
+/// inverse of `to`'s colorant matrix, and each of its tone curves inverted
+/// by bisection.  `None` when either is not a matrix/TRC model.
+pub(crate) fn exact_matrix(from: &ColorProfile, to: &ColorProfile, px: &[f64]) -> Option<Vec<f64>> {
+    let (from, to) = (MatrixModel::new(from)?, MatrixModel::new(to)?);
+    exact_to_device(&to, from.to_pcs(px))
+}
+
+/// The device values of the PCS XYZ `xyz` in the matrix/TRC model `to`,
+/// exactly in `f64`: the inverse of its colorant matrix (the luminance of
+/// a gray model), each tone curve inverted by bisection to the least input
+/// reaching the value, clipped to `[0, 1]`.
+pub(crate) fn exact_to_device(to: &MatrixModel, xyz: [f64; 3]) -> Option<Vec<f64>> {
+    let target: Vec<f64> = match to.colorants() {
+        Some(d) => mat_inverse(d)?
+            .map(|row| row[2].mul_add(xyz[2], row[0].mul_add(xyz[0], row[1] * xyz[1])))
+            .to_vec(),
+        None => vec![xyz[1]],
+    };
+    to.curves()
+        .iter()
+        .zip(target)
+        .map(|(curve, y)| {
+            let f = |x: f64| eval_trc(curve, x);
+            if y <= f(0.0)? {
+                return Some(0.0);
+            }
+            if y >= f(1.0)? {
+                return Some(1.0);
+            }
+            let (mut lo, mut hi) = (0.0f64, 1.0f64);
+            for _ in 0..60 {
+                let mid = f64::midpoint(lo, hi);
+                if f(mid)? < y {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            Some(hi)
+        })
+        .collect()
+}
+
 /// The rows of a report, and the asserted cases beyond their bound.
 #[derive(Default)]
 struct Report {
@@ -608,16 +671,6 @@ fn output_conversions_agree_with_little_cms() {
                             };
                             let t = (t / 255.0).clamp(0.0, 1.0) * full;
                             let d = (o - t).abs();
-                            // Where the reference is farther from the exact
-                            // value than the conversion (its inverse curves
-                            // are sampled, its working-space file holds the
-                            // colorants in s15Fixed16), the conversion is
-                            // held to the exact value.
-                            let limited = d > bound
-                                && exact.as_ref().is_some_and(|e| {
-                                    let e = e[c] * full;
-                                    (o - e).abs() <= bound && (t - e).abs() > (o - e).abs()
-                                });
                             if d > bound && std::env::var_os("RR_ACCURACY_SAMPLES").is_some() {
                                 eprintln!(
                                     "{} {space:?} {} {depth}: {px:?} -> {ours:?}, transicc {t}, \
@@ -626,11 +679,7 @@ fn output_conversions_agree_with_little_cms() {
                                     case.label()
                                 );
                             }
-                            if limited {
-                                stats.add_limited(d);
-                            } else {
-                                stats.add(d, bound);
-                            }
+                            stats.sample(o, t, exact.as_ref().map(|e| e[c] * full), bound);
                         }
                     }
                     let what = format!("{} {space:?} {}", profile.name, case.label());
@@ -646,4 +695,187 @@ fn output_conversions_agree_with_little_cms() {
         summary.push((profile.name, all8, all16));
     }
     report.finish("working spaces to output profiles", &summary);
+}
+
+/// The soft proof of each CMYK press on the working space and on each RGB
+/// or gray display, relative and absolute: the proof's table at 16 bits,
+/// and narrowed to 8, against `transicc` from the press to the display
+/// without compensation.
+#[test]
+#[ignore = "needs transicc (liblcms2-utils)"]
+fn proofs_agree_with_little_cms() {
+    use crate::ProofIntent;
+    let dir = scratch("proof");
+    let mut report = Report::default();
+    let mut summary = Vec::new();
+    let all = profiles();
+    let mut srgb = ColorProfile::new_srgb();
+    srgb.cicp = None;
+    let working = Profile::new("working-srgb", v2_bytes(&srgb));
+    let mut displays: Vec<&Profile> = all.iter().filter(|p| p.channels() != 4).collect();
+    displays.push(&working);
+    let chart = quantised(&chart(4), 65535.0);
+    let ink = levels16(&chart);
+    for press in all.iter().filter(|p| p.channels() == 4) {
+        let press_path = press.file(&dir);
+        let Ok(press_profile) = crate::OutputProfile::from_bytes(press.bytes.clone()) else {
+            continue;
+        };
+        let press_profile = std::sync::Arc::new(press_profile);
+        for display in &displays {
+            let display_profile = if display.name == "working-srgb" {
+                None
+            } else {
+                match crate::OutputProfile::from_bytes(display.bytes.clone()) {
+                    Ok(p) => Some(std::sync::Arc::new(p)),
+                    Err(_) => continue,
+                }
+            };
+            let channels = display.channels();
+            let proof =
+                crate::SoftProof::new(std::sync::Arc::clone(&press_profile), display_profile)
+                    .expect("a proof");
+            let display_path = display.file(&dir);
+            let (mut s8, mut s16) = (Stats::default(), Stats::default());
+            for (intent, code) in [
+                (ProofIntent::RelativeColorimetric, "-t1"),
+                (ProofIntent::AbsoluteColorimetric, "-t3"),
+            ] {
+                let mut dst = vec![0u16; chart.len() * channels];
+                if let Err(e) = proof.convert16(intent, &ink, &mut dst) {
+                    report.failures.push(format!(
+                        "{} on {} {intent:?}: {e}",
+                        press.name, display.name
+                    ));
+                    continue;
+                }
+                let args = [
+                    format!("-i{}", press_path.display()),
+                    format!("-o{}", display_path.display()),
+                    code.to_owned(),
+                ];
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let theirs = transicc(&args, &input_lines(&chart, 4));
+                let (mut case8, mut case16) = (Stats::default(), Stats::default());
+                for (ours, t) in dst.chunks_exact(channels).zip(&theirs) {
+                    for (&o, t) in ours.iter().zip(t) {
+                        let t = t.clamp(0.0, 255.0);
+                        case16.add(t.mul_add(-257.0, f64::from(o)).abs(), MAX_LEVELS_16);
+                        case8.add(((f64::from(o) / 257.0).round() - t).abs(), MAX_LEVELS_8);
+                    }
+                }
+                let what = format!("{} on {} {intent:?}", press.name, display.name);
+                // The press converts through its tables.
+                report.record(&what, 8, case8, true);
+                report.record(&what, 16, case16, true);
+                s8.merge(case8);
+                s16.merge(case16);
+            }
+            summary.push((format!("{} on {}", press.name, display.name), s8, s16));
+        }
+    }
+    report.finish("soft proofs", &summary);
+}
+
+/// The conversions of each RGB profile as a transparency group's space:
+/// into it from each working space and out of it, under relative
+/// colorimetry, at 16 bits and narrowed to 8.
+#[test]
+#[ignore = "needs transicc (liblcms2-utils)"]
+fn group_spaces_agree_with_little_cms() {
+    let dir = scratch("group");
+    let mut report = Report::default();
+    let mut summary = Vec::new();
+    let chart = quantised(&chart(3), 65535.0);
+    let px: Vec<[u16; 3]> = levels16(&chart).as_chunks::<3>().0.to_vec();
+    for profile in profiles().into_iter().filter(|p| p.channels() == 3) {
+        let path = profile.file(&dir);
+        let (mut s8, mut s16) = (Stats::default(), Stats::default());
+        for space in WorkingSpace::ALL {
+            let working = working_file(&dir, space);
+            let maps = crate::separation::group_rgb::profile_maps(&profile.parsed, space);
+            let Ok((into, out)) = maps else {
+                report
+                    .failures
+                    .push(format!("{} {space:?}: no group conversion", profile.name));
+                continue;
+            };
+            let space_profile = space.profile();
+            let directions = [
+                (
+                    "into",
+                    &into,
+                    &working,
+                    &path,
+                    &space_profile,
+                    &profile.parsed,
+                ),
+                (
+                    "out of",
+                    &out,
+                    &path,
+                    &working,
+                    &profile.parsed,
+                    &space_profile,
+                ),
+            ];
+            for (name, f, from, to, from_profile, to_profile) in directions {
+                let args = [
+                    format!("-i{}", from.display()),
+                    format!("-o{}", to.display()),
+                    "-t1".to_owned(),
+                ];
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let theirs = transicc(&args, &input_lines(&chart, 3));
+                let (mut case8, mut case16) = (Stats::default(), Stats::default());
+                for ((p, t), unit) in px.iter().zip(&theirs).zip(&chart) {
+                    let exact = exact_matrix(from_profile, to_profile, unit);
+                    for (c, (&o, t)) in f(*p).iter().zip(t).enumerate() {
+                        let t = t.clamp(0.0, 255.0);
+                        let e = exact.as_ref().map(|e| e[c]);
+                        if (t.mul_add(-257.0, f64::from(o))).abs() > MAX_LEVELS_16
+                            && std::env::var_os("RR_ACCURACY_SAMPLES").is_some()
+                        {
+                            eprintln!(
+                                "{} {name} {space:?}: {unit:?} -> {o}, transicc {}, exact {e:?}",
+                                profile.name,
+                                t * 257.0
+                            );
+                        }
+                        case16.sample(
+                            f64::from(o),
+                            t * 257.0,
+                            e.map(|e| e * 65535.0),
+                            MAX_LEVELS_16,
+                        );
+                        case8.sample(
+                            (f64::from(o) / 257.0).round(),
+                            t,
+                            e.map(|e| e * 255.0),
+                            MAX_LEVELS_8,
+                        );
+                    }
+                }
+                let what = format!("{} {name} {space:?}", profile.name);
+                // A composite whose rows sum to 1 within tolerance is scaled
+                // to sum to 1 exactly, keeping neutrals neutral: a departure
+                // from the profile's colorants by design, reported only where
+                // it exceeds the s15Fixed16 rounding of the colorants.
+                let colorants = crate::pcs::model::colorant_matrix(&profile.parsed);
+                let raw = crate::resources::icc_shaper::mat_mul(&space.pcs_to_linear(), &colorants);
+                let normalised = crate::working_space::composite(space, &colorants)
+                    .iter()
+                    .flatten()
+                    .zip(raw.iter().flatten())
+                    .any(|(a, b)| (a - b).abs() > 1e-4);
+                let reported = !profile.is_matrix() || normalised;
+                report.record(&what, 8, case8, reported);
+                report.record(&what, 16, case16, reported);
+                s8.merge(case8);
+                s16.merge(case16);
+            }
+        }
+        summary.push((profile.name, s8, s16));
+    }
+    report.finish("group spaces", &summary);
 }

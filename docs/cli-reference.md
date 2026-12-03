@@ -339,8 +339,7 @@ equivalents, and every other colour separates through the press profile under
 overprinted inks proof as printed. The ink is then converted to sRGB, or to an
 RGB or gray `--output-profile` (the display profile, which the output is
 tagged with), under the proof intent, without black-point compensation.
-`--proof=absolute` needs sRGB or a matrix/TRC display profile; a table-based
-RGB display profile is refused at the first page.
+`--proof=absolute` takes any display profile, matrix/TRC or table-based.
 
 The proof matches Little CMS's soft proof (`transicc -p … -m`) within ΔE00 1
 at 16 bits and within 1.2 at 8 bits, where the page's ink and the display

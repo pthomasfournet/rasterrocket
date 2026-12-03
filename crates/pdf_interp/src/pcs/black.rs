@@ -10,7 +10,7 @@
 
 use moxcms::{
     ColorProfile, DataColorSpace, Layout, ProfileClass, ProfileVersion, RenderingIntent,
-    ToneReprCurve, Xyzd,
+    ToneReprCurve,
 };
 
 use super::D50;
@@ -28,15 +28,6 @@ pub(crate) const MAX_BLACK_Y: f64 = 0.184_186;
 /// The sRGB tone curve as an ICC parametric curve of type 3,
 /// `(g, a, b, c, d)` (ICC.1:2022 Table 68).
 pub(crate) const SRGB_CURVE: [f64; 5] = [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.040_45];
-
-/// `profile` declared of version 2: the converter scales no black point of
-/// a version 2 source, so every compensation is the lift of this module.
-pub(crate) fn as_version_2(profile: &ColorProfile) -> Result<ColorProfile, moxcms::CmsError> {
-    let mut bytes = profile.encode()?;
-    bytes[8] = 2;
-    bytes[9] = 0x40;
-    ColorProfile::new_from_slice(&bytes)
-}
 
 /// The sRGB tone curve lifted to `(1 − k) · lin + k`: the parametric curve
 /// of type 4, `(g, a', b', c', d, e, f)` with `a' = a · (1 − k)^(1/g)`,
@@ -152,7 +143,7 @@ pub(crate) fn y_to_lab_l(y: f64) -> f64 {
 }
 
 /// The PCS luminance `Y` of `dest`'s darkest colorant under `intent`,
-/// relative to the D50 white, through [`pcs_lightness`]: device 0 of an
+/// relative to the D50 white: device 0 of an
 /// additive space; for CMYK, whose darkest ink the profile's separation
 /// limits, the PCS black's round trip through the device
 /// ([`round_trip_ramp`]).
@@ -166,50 +157,6 @@ pub(crate) fn darkest_colorant_y(
         _ => device_y(dest, intent, &[0.0; 3]),
     }
 }
-
-/// An RGB profile whose device values are the PCS `X`, `Y`, `Z`, each
-/// relative to its axis encoded by the CIE lightness function: unit
-/// colorants along the axes and the tone curve `t ↦ Y(L* = 100 t)`.  The
-/// encoding spaces the device values evenly in lightness, so a conversion
-/// sampled on them resolves the shadows as finely as the highlights.
-pub(crate) fn pcs_lightness() -> ColorProfile {
-    let mut profile = ColorProfile::new_srgb();
-    profile.cicp = None;
-    profile.red_colorant = Xyzd {
-        x: 1.0,
-        y: 0.0,
-        z: 0.0,
-    };
-    profile.green_colorant = Xyzd {
-        x: 0.0,
-        y: 1.0,
-        z: 0.0,
-    };
-    profile.blue_colorant = Xyzd {
-        x: 0.0,
-        y: 0.0,
-        z: 1.0,
-    };
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a luminance in [0, 1] scaled to the u16 range"
-    )]
-    let table: Vec<u16> = (0..LIGHTNESS_TABLE_LEN)
-        .map(|i| {
-            let t = f64::from(i) / f64::from(LIGHTNESS_TABLE_LEN - 1);
-            (lab_l_to_y(100.0 * t) * 65535.0).round() as u16
-        })
-        .collect();
-    let curve = ToneReprCurve::Lut(table);
-    profile.red_trc = Some(curve.clone());
-    profile.green_trc = Some(curve.clone());
-    profile.blue_trc = Some(curve);
-    profile
-}
-
-/// Entries of the tone curve of [`pcs_lightness`].
-const LIGHTNESS_TABLE_LEN: u16 = 4096;
 
 /// The luminance of `profile`'s black point as the source of a conversion
 /// under `intent` (ISO 18619 §6, as Little CMS detects it), at most

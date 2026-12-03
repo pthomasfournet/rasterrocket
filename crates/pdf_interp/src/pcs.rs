@@ -13,7 +13,7 @@
 use moxcms::{ColorProfile, ProfileClass, ProfileVersion, Xyzd};
 
 #[cfg(test)]
-mod accuracy;
+pub(crate) mod accuracy;
 pub(crate) mod black;
 pub(crate) mod grid;
 pub(crate) mod guard;
