@@ -592,7 +592,7 @@ const fn set_packed_sample(row: &mut [u8], i: usize, bits: usize, value: u8) {
     row[bit / 8] = (row[bit / 8] & !mask) | ((value << shift) & mask);
 }
 
-fn apply_png_predictor(data: Vec<u8>, params: &dyn DictLookup) -> Result<Vec<u8>, String> {
+fn apply_png_predictor(mut data: Vec<u8>, params: &dyn DictLookup) -> Result<Vec<u8>, String> {
     let predictor = params.get_i64(b"Predictor").unwrap_or(1);
     if predictor < 2 {
         // Predictor 1 = no prediction.
@@ -632,93 +632,92 @@ fn apply_png_predictor(data: Vec<u8>, params: &dyn DictLookup) -> Result<Vec<u8>
         );
     }
     let n_rows = data.len() / row_len;
-    let mut out = vec![0u8; n_rows * stride + tail_data];
+    let out_len = n_rows * stride + tail_data;
     let bytes_per_pixel = (colors * bits).div_ceil(8);
 
-    for (row, src_row) in data.chunks(row_len).enumerate() {
-        let Some((&filter_byte, raw)) = src_row.split_first() else {
-            continue;
-        };
-        if raw.is_empty() {
-            continue;
+    // The rows are undone in place: row `r` moves down over the tag bytes
+    // before it, from `r * row_len + 1` to `r * stride`, which ends before
+    // the next row's tag byte, then its filter runs against row `r - 1`,
+    // already undone below it.
+    let mut src = 0;
+    let mut dst = 0;
+    while src < data.len() {
+        let filter_byte = data[src];
+        let width = (data.len() - src - 1).min(stride);
+        if width == 0 {
+            break;
         }
-        let width = raw.len();
-
-        // Split `out` into (rows written so far, current row) to satisfy the
-        // borrow checker: `prev` is in the already-written prefix, `dst` is
-        // the current row (whole, or the partial final row) being filled.
-        let (done, rest) = out.split_at_mut(row * stride);
-        let dst = &mut rest[..width];
-        let prev: Option<&[u8]> =
-            (row > 0).then(|| &done[(row - 1) * stride..(row - 1) * stride + width]);
-
-        apply_png_filter(filter_byte, raw, prev, dst, bytes_per_pixel);
+        data.copy_within(src + 1..src + 1 + width, dst);
+        let (done, rest) = data.split_at_mut(dst);
+        let prev = (dst > 0).then(|| &done[dst - stride..dst - stride + width]);
+        apply_png_filter(filter_byte, &mut rest[..width], prev, bytes_per_pixel);
+        src += row_len;
+        dst += stride;
     }
-    Ok(out)
+    data.truncate(out_len);
+    Ok(data)
 }
 
-/// Undo one PNG row filter (RFC 2083 § 6.5–6.9) in place.
+/// Undo one PNG row filter (RFC 2083 § 6.5–6.9) in place on `row`.
 ///
-/// Dispatched per row rather than per byte: None (0) and Up (2) are
-/// branch-free whole-row forms that autovectorise; Sub (1), Average (3),
-/// and Paeth (4) carry a left-neighbour dependency at `bpp` lag, so their
-/// loops stay scalar with the up-row handling hoisted out. `prev` is
-/// `None` on the first row (all up/up-left neighbours read as zero);
-/// unknown filter bytes copy the raw row through unchanged.
+/// Dispatched per row rather than per byte: Up (2) is a branch-free
+/// whole-row form that autovectorises; Sub (1), Average (3), and Paeth (4)
+/// carry a left-neighbour dependency at `bpp` lag, so their loops stay
+/// scalar with the up-row handling hoisted out, each byte's left neighbour
+/// already undone. `prev` is `None` on the first row (all up/up-left
+/// neighbours read as zero); None (0) and unknown filter bytes leave the
+/// row as it is.
 ///
-/// First-row degenerations follow from the neighbour zeroing: Up copies,
-/// Paeth reduces to Sub (`paeth(a, 0, 0) = a`), and Average halves only
-/// the left neighbour. Within the first `bpp` bytes the left neighbour is
-/// zero, so Sub copies, Average halves only the up neighbour, and Paeth
-/// takes the up neighbour (`paeth(0, b, 0) = b`).
-fn apply_png_filter(filter: u8, raw: &[u8], prev: Option<&[u8]>, dst: &mut [u8], bpp: usize) {
-    let stride = dst.len();
+/// First-row degenerations follow from the neighbour zeroing: Up leaves
+/// the row, Paeth reduces to Sub (`paeth(a, 0, 0) = a`), and Average
+/// halves only the left neighbour. Within the first `bpp` bytes the left
+/// neighbour is zero, so Sub leaves them, Average adds half the up
+/// neighbour, and Paeth adds the up neighbour (`paeth(0, b, 0) = b`).
+fn apply_png_filter(filter: u8, row: &mut [u8], prev: Option<&[u8]>, bpp: usize) {
+    let stride = row.len();
     debug_assert!(
-        raw.len() >= stride && prev.is_none_or(|p| p.len() >= stride),
-        "apply_png_filter: raw ({}) and prev ({:?}) must cover the {stride}-byte row",
-        raw.len(),
+        prev.is_none_or(|p| p.len() >= stride),
+        "apply_png_filter: prev ({:?}) must cover the {stride}-byte row",
         prev.map(<[u8]>::len),
     );
     let lead = bpp.min(stride);
     match (filter, prev) {
         (2, Some(prev)) => {
-            for (d, (&r, &p)) in dst.iter_mut().zip(raw.iter().zip(prev)) {
-                *d = r.wrapping_add(p);
+            for (d, &p) in row.iter_mut().zip(prev) {
+                *d = d.wrapping_add(p);
             }
         }
         (1, _) | (4, None) => {
             // Sub ignores the row above; Paeth with no row above
             // degenerates to Sub (paeth(a, 0, 0) = a).
-            dst[..lead].copy_from_slice(&raw[..lead]);
             for i in lead..stride {
-                dst[i] = raw[i].wrapping_add(dst[i - bpp]);
+                row[i] = row[i].wrapping_add(row[i - bpp]);
             }
         }
         (3, None) => {
-            dst[..lead].copy_from_slice(&raw[..lead]);
             for i in lead..stride {
-                dst[i] = raw[i].wrapping_add(dst[i - bpp] / 2);
+                row[i] = row[i].wrapping_add(row[i - bpp] / 2);
             }
         }
         (3, Some(prev)) => {
             for i in 0..lead {
-                dst[i] = raw[i].wrapping_add(prev[i] / 2);
+                row[i] = row[i].wrapping_add(prev[i] / 2);
             }
             for i in lead..stride {
-                dst[i] = raw[i].wrapping_add(dst[i - bpp].midpoint(prev[i]));
+                row[i] = row[i].wrapping_add(row[i - bpp].midpoint(prev[i]));
             }
         }
         (4, Some(prev)) => {
             for i in 0..lead {
-                dst[i] = raw[i].wrapping_add(prev[i]);
+                row[i] = row[i].wrapping_add(prev[i]);
             }
             for i in lead..stride {
-                dst[i] = raw[i].wrapping_add(paeth(dst[i - bpp], prev[i], prev[i - bpp]));
+                row[i] = row[i].wrapping_add(paeth(row[i - bpp], prev[i], prev[i - bpp]));
             }
         }
         // None (0), Up (2) with no row above, and out-of-spec filter bytes
-        // copy the raw row through.
-        (_, _) => dst.copy_from_slice(&raw[..stride]),
+        // leave the row as it is.
+        (_, _) => {}
     }
 }
 
@@ -1133,8 +1132,8 @@ mod tests {
                     for prev in [None, Some(&prev_row[..])] {
                         let mut want = vec![0u8; stride];
                         png_filter_reference(filter, &raw, prev.unwrap_or(&[]), &mut want, bpp);
-                        let mut got = vec![0u8; stride];
-                        apply_png_filter(filter, &raw, prev, &mut got, bpp);
+                        let mut got = raw.clone();
+                        apply_png_filter(filter, &mut got, prev, bpp);
                         assert_eq!(
                             got,
                             want,
