@@ -728,9 +728,10 @@ resources/
   colorspace/
     cal.rs           — CalGray / CalRGB through WhitePoint, Gamma, Matrix
     icc.rs           — ICCBased compiled once per document: matrix/TRC
-                       shaper, a gray, RGB or CMYK device → PCS table
-                       tabulated on a grid, or a moxcms transform, else
-                       `/Alternate`
+                       shaper (black-point compensation and the absolute
+                       intent folded into its curves and matrix), or a
+                       gray, RGB, Lab, XYZ or CMYK device → PCS table
+                       tabulated on a grid, else `/Alternate`
     lab.rs           — Lab through Range and WhitePoint, Bradford-adapted
                        to D65
   icc_shaper.rs      — matrix/TRC ICC input profiles evaluated to sRGB
@@ -778,8 +779,8 @@ once per image from the dictionary and the `/ColorSpace` resources in
 effect, converts them through the same `ColorSpace` conversions the fill
 operators use, so an image is drawn exactly as a fill of the same colour
 would be: `CalRGB` and `CalGray` parameters, Lab, ICC profiles (matrix/TRC
-as a shaper, any other through `moxcms`, an unusable one through its
-`/Alternate`), `Separation` / `DeviceN` tint transforms, `Indexed`
+as a shaper, a table-based one through a grid tabulated from its
+device → PCS table, an unusable one through its `/Alternate`), `Separation` / `DeviceN` tint transforms, `Indexed`
 palettes, and the `/Default*` space of a device space.  A one-component
 image converts through a 256-entry table with `/Decode` folded in, kept one
 byte per pixel when every entry is neutral; three- and four-component

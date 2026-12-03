@@ -101,17 +101,19 @@ impl PcsAdjustment {
 /// The conversion of `profile`'s device values to `space` through its
 /// device → PCS table under `intent` ([`crate::pcs::lut::table_of`]),
 /// adjusted by `adjustment`; `None` when the profile's device space is not
-/// of `N` channels, is a PCS, or the table is missing or malformed.
+/// of `N` channels, or the table is missing or malformed.
 pub(super) fn tabulate<const N: usize>(
     profile: &ColorProfile,
     intent: RenderingIntent,
     adjustment: PcsAdjustment,
     space: WorkingSpace,
 ) -> Option<GridTable<N>> {
-    use DataColorSpace::{Cmy, Cmyk, Color3, Color4, Gray, Hls, Hsv, Luv, Rgb, YCbr, Yxy};
+    use DataColorSpace::{
+        Cmy, Cmyk, Color3, Color4, Gray, Hls, Hsv, Lab, Luv, Rgb, Xyz, YCbr, Yxy,
+    };
     let channels = match profile.color_space {
         Gray => 1,
-        Rgb | Cmy | Hsv | Hls | YCbr | Yxy | Luv | Color3 => 3,
+        Rgb | Cmy | Hsv | Hls | YCbr | Yxy | Luv | Lab | Xyz | Color3 => 3,
         Cmyk | Color4 => 4,
         _ => 0,
     };

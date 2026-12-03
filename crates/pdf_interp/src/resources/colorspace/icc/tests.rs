@@ -236,7 +236,7 @@ fn a_device_to_pcs_table_takes_precedence_over_the_matrix() {
 }
 
 /// Every form of a CMYK printer's tables, to either working space,
-/// compiles to the tabulated grid, whose 16-bit executor is given with it.
+/// compiles to the tabulated grid.
 #[test]
 fn cmyk_tables_compile_to_the_grid() {
     let doc = make_doc_with_stream(&fixture("printer-cmyk-v4"), " /N 4");
@@ -245,19 +245,77 @@ fn cmyk_tables_compile_to_the_grid() {
             for bpc in [false, true] {
                 let target = ColourTarget::new(ColourIntent::new(intent, bpc), space);
                 let conv = IccConversion::load(&doc, (2, 0), 4, target).expect("compiles");
-                let IccConversion::Transform {
-                    n: 4,
-                    recipe: None,
-                    xform16,
-                    ..
-                } = &*conv
-                else {
-                    panic!("{intent} bpc {bpc} {space:?}: not the grid");
-                };
-                assert!(xform16.get().is_some_and(Option::is_some));
+                assert!(
+                    matches!(*conv, IccConversion::Transform { n: 4, .. }),
+                    "{intent} bpc {bpc} {space:?}: not the grid"
+                );
             }
         }
     }
+}
+
+/// The matrix/TRC forms the shaper evaluates: an RGB profile whose curves
+/// lift its black compensates to the working black, at both depths and
+/// in both working spaces, and keeps its white; under absolute
+/// colorimetry an RGB profile of a tinted media white reproduces that
+/// white.
+#[test]
+fn matrix_forms_compensate_and_scale_within_the_model() {
+    let mut lifted = ColorProfile::new_adobe_rgb();
+    lifted.cicp = None;
+    let curve = crate::pcs::black::lifted_srgb_curve(0.02);
+    lifted.red_trc = Some(curve.clone());
+    lifted.green_trc = Some(curve.clone());
+    lifted.blue_trc = Some(curve);
+    let bytes = lifted.encode().expect("encodes");
+    for space in WorkingSpace::ALL {
+        let target = |bpc| {
+            ColourTarget::new(
+                ColourIntent::new(RenderingIntent::RelativeColorimetric, bpc),
+                space,
+            )
+        };
+        let plain = IccConversion::compile(&bytes, 3, target(false)).expect("compiles");
+        let compensated = IccConversion::compile(&bytes, 3, target(true)).expect("compiles");
+        let doc = srgb_doc();
+        let black = [0.0; 3];
+        assert!(plain.convert::<u8>(&doc, &black).unwrap()[1] > 20);
+        assert!(
+            compensated
+                .convert::<u8>(&doc, &black)
+                .unwrap()
+                .iter()
+                .all(|&v| v <= 1),
+            "{space:?}"
+        );
+        assert!(
+            compensated
+                .convert::<u16>(&doc, &black)
+                .unwrap()
+                .iter()
+                .all(|&v| v <= 257),
+            "{space:?}"
+        );
+        let white = compensated.convert::<u8>(&doc, &[1.0; 3]).unwrap();
+        assert!(white.iter().all(|&v| v >= 254), "{space:?} {white:?}");
+    }
+    let mut paper = ColorProfile::new_adobe_rgb();
+    paper.cicp = None;
+    paper.profile_class = moxcms::ProfileClass::OutputDevice;
+    paper.media_white_point = Some(moxcms::Xyzd {
+        x: 0.93,
+        y: 0.965,
+        z: 0.76,
+    });
+    let bytes = paper.encode().expect("encodes");
+    let absolute = ColourTarget::new(
+        ColourIntent::new(RenderingIntent::AbsoluteColorimetric, false),
+        WorkingSpace::Srgb,
+    );
+    let conv = IccConversion::compile(&bytes, 3, absolute).expect("compiles");
+    assert!(matches!(*conv, IccConversion::Shaper(_)));
+    let [r, g, b] = conv.convert::<u8>(&srgb_doc(), &[1.0; 3]).unwrap();
+    assert!(r < 254 && g < 254 && b + 5 < r.min(g), "{:?}", [r, g, b]);
 }
 
 /// A tabulated CMYK conversion's grid is made once and shared, and
