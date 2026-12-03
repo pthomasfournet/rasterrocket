@@ -127,31 +127,63 @@ fn profile_conflict(opts: &RasterOptions) -> Option<RasterError> {
 /// the default config with the per-call options that live on the session.
 /// The options' font directories come before those of the default config.
 fn session_config_for(opts: &RasterOptions) -> SessionConfig {
+    // Every field is named, so a field added to `RasterOptions` does not
+    // compile here until it is placed on the session or listed as one the
+    // page iterator applies.
+    let RasterOptions {
+        // Applied per page by the page iterator.
+        dpi: _,
+        first_page: _,
+        last_page: _,
+        deskew: _,
+        pages: _,
+        transparent_background: _,
+        gray_alpha: _,
+        depth: _,
+        intent: _,
+        black_point_compensation: _,
+        preserve_black: _,
+        color: _,
+        cancel: _,
+        // Settings of the session.
+        strict,
+        purpose,
+        annotations,
+        text_antialias,
+        vector_antialias,
+        overprint,
+        decrypt_authorized,
+        password,
+        read_into_memory,
+        font_dirs,
+        system_fonts,
+        image_budget,
+        max_page_bytes,
+        page_box,
+        rotation,
+        output_profile,
+        proof,
+    } = opts;
     let mut defaults = SessionConfig::default();
     let env_font_dirs = std::mem::take(&mut defaults.font_dirs);
     SessionConfig {
-        strict: opts.strict,
-        purpose: opts.purpose,
-        annotations: opts.annotations,
-        text_antialias: opts.text_antialias,
-        vector_antialias: opts.vector_antialias,
-        overprint: opts.overprint,
-        decrypt_authorized: opts.decrypt_authorized,
-        password: opts.password.clone(),
-        read_into_memory: opts.read_into_memory,
-        font_dirs: opts
-            .font_dirs
-            .iter()
-            .cloned()
-            .chain(env_font_dirs)
-            .collect(),
-        system_fonts: opts.system_fonts,
-        image_budget: opts.image_budget,
-        max_page_bytes: opts.max_page_bytes,
-        page_box: opts.page_box,
-        rotation: opts.rotation,
-        output_profile: opts.output_profile.clone(),
-        proof: opts.proof,
+        strict: *strict,
+        purpose: *purpose,
+        annotations: *annotations,
+        text_antialias: *text_antialias,
+        vector_antialias: *vector_antialias,
+        overprint: *overprint,
+        decrypt_authorized: *decrypt_authorized,
+        password: password.clone(),
+        read_into_memory: *read_into_memory,
+        font_dirs: font_dirs.iter().cloned().chain(env_font_dirs).collect(),
+        system_fonts: *system_fonts,
+        image_budget: *image_budget,
+        max_page_bytes: *max_page_bytes,
+        page_box: *page_box,
+        rotation: *rotation,
+        output_profile: output_profile.clone(),
+        proof: *proof,
         ..defaults
     }
 }
