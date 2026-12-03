@@ -24,6 +24,14 @@ unless the entry says otherwise.
   compare the output with bit strings written from the T.4 and T.6 code
   tables, independent of `tables.rs`.
 
+- `encode.rs`: `changes_of_row` and `Encoder::encode_packed_row` find the
+  changes of a packed row 64 pixels at a time: each big-endian word is
+  XORed with itself shifted one pixel right (the previous word's last
+  pixel shifted in), and the set bits of the result, reversed, are taken
+  by trailing-zero counts; the bits past the width are masked off.  The
+  coded output is unchanged; a test checks the changes against a
+  pixel-by-pixel scan over widths around the byte and word boundaries.
+
 ## Upstream changes brought over
 
 - `4f7d16fab` (#1733): the decoder's per-row colour-change list grows
