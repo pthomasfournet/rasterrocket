@@ -270,10 +270,20 @@ pub(crate) fn resolve_shading_object(
             let referent = doc.get_object(*id).ok().ok_or(Unresolved::Skipped)?;
             match referent.as_ref() {
                 Object::Stream(s) => (s.dict.clone(), stream_content(s)),
-                obj => (resolve_dict(doc, obj).ok_or(Unresolved::Skipped)?, None),
+                obj => (
+                    resolve_dict(doc, obj)
+                        .ok_or(Unresolved::Skipped)?
+                        .into_owned(),
+                    None,
+                ),
             }
         }
-        obj => (resolve_dict(doc, obj).ok_or(Unresolved::Skipped)?, None),
+        obj => (
+            resolve_dict(doc, obj)
+                .ok_or(Unresolved::Skipped)?
+                .into_owned(),
+            None,
+        ),
     };
 
     let sh = DictView::new(doc, &sh_dict);

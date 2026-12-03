@@ -19,7 +19,7 @@ use memmap2::Mmap;
 use crate::{
     crypt::{OpenOptions, Password, SecurityHandler},
     derived::{ContentKey, Derived, DerivedCache, Source},
-    dictionary::Dictionary,
+    dictionary::{DictRef, Dictionary},
     direct_nodes::{DirectNodes, PAGES_ROOT_SLOT},
     error::{EncryptionError, PdfError},
     linearization::LinearizationHints,
@@ -473,7 +473,7 @@ impl Document {
                     ))
                 })?
             }
-            Object::Dictionary(d) => Arc::new(d.clone()),
+            Object::Dictionary(d) => DictRef::direct(d),
             other => {
                 return Err(PdfError::EncryptedDocument(
                     EncryptionError::UnreadableDictionary(format!(
@@ -906,35 +906,26 @@ impl Document {
 
     // ── Typed dictionary accessors ────────────────────────────────────────────
 
-    /// Resolve `id` and return it as a dictionary.
-    ///
-    /// Currently clones the dictionary out of the cached `Arc<Object>` because
-    /// stable Rust has no zero-copy way to project an `Arc<Object>` to an
-    /// `Arc<Dictionary>` (the dict lives inside the enum variant). Hot
-    /// repeat-lookup callers (e.g. per-page resource resolution) should cache
-    /// the result themselves; the dict is hashed and small (~tens of entries)
-    /// so the clone cost is bounded.
+    /// Resolve `id` and return it as a dictionary: the object itself, or a
+    /// stream's dictionary, shared with the object cache.
     ///
     /// # Errors
     /// The errors of [`Self::get_object`], and [`PdfError::BadObject`] when
     /// the object is neither a dictionary nor a stream.
-    pub fn get_dict(&self, id: ObjectId) -> Result<Arc<Dictionary>, PdfError> {
+    pub fn get_dict(&self, id: ObjectId) -> Result<DictRef<'static>, PdfError> {
         let obj = self.get_object(id)?;
-        match obj.as_ref() {
-            Object::Dictionary(d) => Ok(Arc::new(d.clone())),
-            Object::Stream(s) => Ok(Arc::new(s.dict.clone())),
-            _ => Err(PdfError::BadObject {
-                id: id.0,
-                detail: format!("expected Dictionary or Stream, got {}", obj.enum_variant()),
-            }),
-        }
+        let variant = obj.enum_variant();
+        DictRef::shared(obj).ok_or_else(|| PdfError::BadObject {
+            id: id.0,
+            detail: format!("expected Dictionary or Stream, got {variant}"),
+        })
     }
 
     /// Alias for [`Self::get_dict`].
     ///
     /// # Errors
     /// The errors of [`Self::get_dict`].
-    pub fn get_dictionary(&self, id: ObjectId) -> Result<Arc<Dictionary>, PdfError> {
+    pub fn get_dictionary(&self, id: ObjectId) -> Result<DictRef<'static>, PdfError> {
         self.get_dict(id)
     }
 
@@ -968,7 +959,7 @@ impl Document {
     /// [`PdfError::MissingKey`] or [`PdfError::BadObject`] when the trailer
     /// `/Root` is absent or not a reference, and the errors of
     /// [`Self::get_dict`].
-    pub fn catalog(&self) -> Result<Arc<Dictionary>, PdfError> {
+    pub fn catalog(&self) -> Result<DictRef<'static>, PdfError> {
         let id = self.catalog_id()?;
         self.get_dict(id)
     }

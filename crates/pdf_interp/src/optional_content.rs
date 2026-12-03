@@ -97,10 +97,9 @@ impl OptionalContent {
     /// Resolve the default configuration of `doc` for `purpose`.
     #[must_use]
     pub fn new(doc: &Document, purpose: RenderPurpose) -> Self {
-        let properties = doc
-            .catalog()
-            .ok()
-            .and_then(|catalog| resolve_dict(doc, catalog.get(b"OCProperties")?));
+        let properties = doc.catalog().ok().and_then(|catalog| {
+            resolve_dict(doc, catalog.get(b"OCProperties")?).map(pdf::DictRef::into_owned)
+        });
         let config = properties
             .as_ref()
             .and_then(|props| resolve_dict(doc, props.get(b"D")?))

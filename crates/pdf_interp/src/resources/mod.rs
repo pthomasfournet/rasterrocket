@@ -22,7 +22,7 @@ pub(crate) mod tiling;
 pub(crate) mod transfer;
 mod transparency_group;
 
-use pdf::{Dictionary, Document, Object};
+use pdf::{DictRef, Document, Object};
 
 pub(crate) use dict_view::{DictView, array_of, finite_number, number};
 
@@ -59,19 +59,15 @@ pub(crate) fn obj_to_f64(obj: &Object) -> Option<f64> {
     }
 }
 
-/// Dereference a PDF `Object` to an owned `Dictionary`.
+/// The dictionary `obj` is, or the dictionary or stream dictionary the
+/// reference `obj` names, shared with the document's object cache rather
+/// than copied; `None` for any other object.
 ///
-/// Accepts `Dictionary` (cloned) or `Reference` (dereferenced via `doc` and
-/// cloned).  Returns owned rather than borrowed because the underlying lazy
-/// document parser materialises objects on demand and hands back `Arc`s, not
-/// long-lived borrows.  Dicts are small (a few hundred entries at most), so
-/// the clone cost is negligible.
-///
-/// Use [`resolve_stream_dict`] when the referent may be a stream object.
-pub(crate) fn resolve_dict(doc: &Document, obj: &Object) -> Option<Dictionary> {
+/// Use [`resolve_stream_dict`] when the referent may itself be a reference.
+pub(crate) fn resolve_dict<'a>(doc: &Document, obj: &'a Object) -> Option<DictRef<'a>> {
     match obj {
-        Object::Dictionary(d) => Some(d.clone()),
-        Object::Reference(id) => doc.get_dictionary(*id).ok().map(|a| (*a).clone()),
+        Object::Dictionary(d) => Some(DictRef::direct(d)),
+        Object::Reference(id) => doc.get_dictionary(*id).ok(),
         _ => None,
     }
 }
@@ -90,19 +86,19 @@ pub(crate) fn resolve_array(doc: &Document, obj: Option<&Object>) -> Vec<Object>
     }
 }
 
-/// Like [`resolve_dict`] but also handles `Reference → Stream → stream.dict`.
+/// Like [`resolve_dict`], and also through a reference to a reference.
 ///
-/// Needed for `ICCBased` colour spaces where the second array element is a
-/// `Reference` to a stream whose dictionary carries the ICC metadata.
-pub(crate) fn resolve_stream_dict(doc: &Document, obj: &Object) -> Option<Dictionary> {
+/// Used where the entry names a stream whose dictionary carries the
+/// metadata, such as the profile stream of an `ICCBased` colour space.
+pub(crate) fn resolve_stream_dict<'a>(doc: &Document, obj: &'a Object) -> Option<DictRef<'a>> {
     match obj {
-        Object::Dictionary(d) => Some(d.clone()),
+        Object::Dictionary(d) => Some(DictRef::direct(d)),
         Object::Reference(id) => {
             let referent = doc.get_object(*id).ok()?;
-            match referent.as_ref() {
-                Object::Stream(s) => Some(s.dict.clone()),
-                // Reference to a plain dictionary: share the plain-dict path.
-                other => resolve_dict(doc, other),
+            match *referent {
+                Object::Stream(_) | Object::Dictionary(_) => DictRef::shared(referent),
+                Object::Reference(next) => doc.get_dictionary(next).ok(),
+                _ => None,
             }
         }
         _ => None,

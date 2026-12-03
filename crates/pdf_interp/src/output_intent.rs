@@ -144,7 +144,7 @@ fn choose(
 ) -> Option<Result<OutputIntent, OutputIntentError>> {
     let intents: Vec<_> = resolve_array(doc, array)
         .iter()
-        .filter_map(|entry| resolve_dict(doc, entry))
+        .filter_map(|entry| resolve_dict(doc, entry).map(pdf::DictRef::into_owned))
         .collect();
     let first = intents
         .iter()

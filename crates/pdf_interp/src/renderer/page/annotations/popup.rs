@@ -32,7 +32,7 @@ pub(super) fn is_open(doc: &Document, annot: &Dictionary) -> bool {
 /// The parent annotation of the pop-up `annot`, the markup annotation
 /// whose text it shows.
 pub(super) fn parent(doc: &Document, annot: &Dictionary) -> Option<Dictionary> {
-    crate::resources::resolve_dict(doc, annot.get(b"Parent")?)
+    crate::resources::resolve_dict(doc, annot.get(b"Parent")?).map(pdf::DictRef::into_owned)
 }
 
 /// The appearance of the open pop-up whose window is `rect` and whose

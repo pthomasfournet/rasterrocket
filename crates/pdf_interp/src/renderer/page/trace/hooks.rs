@@ -331,6 +331,7 @@ impl PageRenderer<'_> {
                 self.stream.resources.doc(),
                 &Object::Reference(id),
             )
+            .map(pdf::DictRef::into_owned)
         });
         self.push_image(&mut out, dict.as_ref());
         self.trace_line(&out);

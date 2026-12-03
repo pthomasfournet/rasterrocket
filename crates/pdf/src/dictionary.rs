@@ -5,6 +5,7 @@
 //! byte literals (`dict.get(b"Type")`) without manual `.as_ref()`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::object::Object;
 
@@ -112,6 +113,71 @@ impl From<HashMap<Vec<u8>, Object>> for Dictionary {
 impl From<Dictionary> for HashMap<Vec<u8>, Object> {
     fn from(d: Dictionary) -> Self {
         d.0
+    }
+}
+
+/// A dictionary read without copying it: one the caller holds, or a
+/// dictionary object or stream dictionary shared with the document's object
+/// cache.  Dereferences to the [`Dictionary`].
+#[derive(Debug, Clone)]
+pub struct DictRef<'a>(DictSource<'a>);
+
+#[derive(Debug, Clone)]
+enum DictSource<'a> {
+    Direct(&'a Dictionary),
+    /// An [`Object::Dictionary`] or an [`Object::Stream`]; no other variant
+    /// is stored.
+    Shared(Arc<Object>),
+}
+
+impl<'a> DictRef<'a> {
+    /// The dictionary `dict`, borrowed.
+    #[must_use]
+    pub const fn direct(dict: &'a Dictionary) -> Self {
+        Self(DictSource::Direct(dict))
+    }
+
+    /// The dictionary of the shared object `obj`: the object itself when it
+    /// is a dictionary, its dictionary when it is a stream, else `None`.
+    #[must_use]
+    pub fn shared(obj: Arc<Object>) -> Option<DictRef<'static>> {
+        matches!(*obj, Object::Dictionary(_) | Object::Stream(_))
+            .then_some(DictRef(DictSource::Shared(obj)))
+    }
+
+    /// The dictionary as an owned value, copied unless this holds the only
+    /// reference to a shared object.
+    #[must_use]
+    pub fn into_owned(self) -> Dictionary {
+        match self.0 {
+            DictSource::Direct(dict) => dict.clone(),
+            DictSource::Shared(obj) => match Arc::unwrap_or_clone(obj) {
+                Object::Dictionary(dict) => dict,
+                Object::Stream(stream) => stream.dict,
+                _ => Dictionary::new(),
+            },
+        }
+    }
+}
+
+impl std::ops::Deref for DictRef<'_> {
+    type Target = Dictionary;
+
+    fn deref(&self) -> &Dictionary {
+        match &self.0 {
+            DictSource::Direct(dict) => dict,
+            DictSource::Shared(obj) => match &**obj {
+                Object::Dictionary(dict) => dict,
+                Object::Stream(stream) => &stream.dict,
+                _ => unreachable!("a shared `DictRef` holds a dictionary or a stream"),
+            },
+        }
+    }
+}
+
+impl AsRef<Dictionary> for DictRef<'_> {
+    fn as_ref(&self) -> &Dictionary {
+        self
     }
 }
 

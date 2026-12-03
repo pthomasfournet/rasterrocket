@@ -304,7 +304,7 @@ fn embedded_program(doc: &Document, dict: &Dictionary) -> Option<Arc<FontProgram
 /// The `FontDescriptor` dictionary of the font (or `CIDFont`) dictionary
 /// `dict`, direct or indirect.
 pub(crate) fn resolve_fd(doc: &Document, dict: &Dictionary) -> Option<Dictionary> {
-    super::resolve_dict(doc, dict.get(b"FontDescriptor")?)
+    super::resolve_dict(doc, dict.get(b"FontDescriptor")?).map(pdf::DictRef::into_owned)
 }
 
 /// Maximum decompressed font stream size (64 MiB).

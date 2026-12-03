@@ -15,7 +15,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use pdf::{Dictionary, Document, Object, ObjectId};
+use pdf::{DictRef, Dictionary, Document, Object, ObjectId};
 
 use super::content::{
     self, circle, colour_op, n, number, numbers, rectangle, resolve_array, string, text_or_stream,
@@ -59,7 +59,8 @@ impl AcroForm {
             q: DictView::new(doc, &form).i64(b"Q"),
             dr: form
                 .get(b"DR")
-                .and_then(|o| crate::resources::resolve_dict(doc, o)),
+                .and_then(|o| crate::resources::resolve_dict(doc, o))
+                .map(pdf::DictRef::into_owned),
         })
     }
 
@@ -562,8 +563,8 @@ fn check_mark(
 
 /// The widget, then each field above it through `/Parent`, as resolved
 /// dictionaries: the order in which an inherited attribute is looked up.
-pub(super) fn field_chain(doc: &Document, annot: &Dictionary) -> Vec<Dictionary> {
-    let mut chain = vec![annot.clone()];
+pub(super) fn field_chain<'a>(doc: &Document, annot: &'a Dictionary) -> Vec<DictRef<'a>> {
+    let mut chain = vec![DictRef::direct(annot)];
     let mut seen: Vec<ObjectId> = Vec::new();
     while chain.len() < MAX_FIELD_DEPTH {
         let Some(Object::Reference(id)) = chain.last().and_then(|d| d.get(b"Parent")).cloned()
@@ -577,7 +578,7 @@ pub(super) fn field_chain(doc: &Document, annot: &Dictionary) -> Vec<Dictionary>
         let Ok(parent) = doc.get_dictionary(id) else {
             break;
         };
-        chain.push((*parent).clone());
+        chain.push(parent);
     }
     chain
 }
@@ -586,7 +587,7 @@ pub(super) fn field_chain(doc: &Document, annot: &Dictionary) -> Vec<Dictionary>
 /// first dictionary of `chain` (from [`field_chain`]) that has it, with an
 /// indirect reference followed unless it refers to a stream, which stays a
 /// reference for [`text_or_stream`].
-pub(super) fn inherited(doc: &Document, chain: &[Dictionary], key: &[u8]) -> Option<Object> {
+pub(super) fn inherited(doc: &Document, chain: &[DictRef<'_>], key: &[u8]) -> Option<Object> {
     let value = chain.iter().find_map(|d| d.get(key))?;
     if let Object::Reference(id) = value
         && let Ok(referent) = doc.get_object(*id)

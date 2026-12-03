@@ -30,7 +30,7 @@ mod xref;
 pub use budget::BudgetCache;
 pub use crypt::{OpenOptions, Password};
 pub use derived::{ContentKey, DERIVED_BUDGET, Derived};
-pub use dictionary::Dictionary;
+pub use dictionary::{DictRef, Dictionary};
 pub use document::{
     ContentFailure, Document, PageContent, Resolved, is_encrypted, is_encrypted_bytes,
 };

@@ -378,7 +378,7 @@ fn extract_descendant(doc: &Document, dict: &Dictionary) -> Option<Dictionary> {
                 log::warn!("font: Type0 DescendantFonts array is empty");
                 return None;
             }
-            crate::resources::resolve_dict(doc, &a[0])
+            crate::resources::resolve_dict(doc, &a[0]).map(pdf::DictRef::into_owned)
         }
         Object::Reference(id) => {
             let obj = doc.get_object(*id).ok()?;
@@ -387,7 +387,7 @@ fn extract_descendant(doc: &Document, dict: &Dictionary) -> Option<Dictionary> {
                 log::warn!("font: Type0 DescendantFonts array is empty");
                 return None;
             }
-            crate::resources::resolve_dict(doc, &arr[0])
+            crate::resources::resolve_dict(doc, &arr[0]).map(pdf::DictRef::into_owned)
         }
         _ => None,
     }

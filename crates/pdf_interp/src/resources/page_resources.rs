@@ -183,7 +183,7 @@ impl<'doc> PageResources<'doc> {
                     .get(category.key())
                     .and_then(|o| resolve_dict(self.doc, o))
                     .filter(|d| !d.is_empty())
-                    .map(Arc::new),
+                    .map(|d| Arc::new(d.into_owned())),
             )
         });
         let color_space_source = resources

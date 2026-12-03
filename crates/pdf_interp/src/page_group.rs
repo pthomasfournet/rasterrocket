@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 
-use pdf::{Dictionary, Document, Object, ObjectId};
+use pdf::{DictRef, Dictionary, Document, Object, ObjectId};
 use raster::types::BlendMode;
 
 use crate::renderer::page::MAX_FORM_DEPTH;
@@ -173,10 +173,11 @@ impl Scan<'_> {
         }
         sub(b"Font").is_some_and(|fonts| {
             fonts.iter().any(|(_, o)| {
-                self.visit(o, depth + 1)
-                    .and_then(|font| font.get(b"Resources").cloned())
-                    .and_then(|r| resolve_dict(self.doc, &r))
-                    .is_some_and(|r| self.resources_reach(&r, depth + 1, pred))
+                self.visit(o, depth + 1).is_some_and(|font| {
+                    font.get(b"Resources")
+                        .and_then(|r| resolve_dict(self.doc, r))
+                        .is_some_and(|r| self.resources_reach(&r, depth + 1, pred))
+                })
             })
         })
     }
@@ -192,9 +193,11 @@ impl Scan<'_> {
     ) -> bool {
         self.visit(obj, depth + 1)
             .filter(|dict| !DictView::new(self.doc, dict).name_is(b"Subtype", b"Image"))
-            .and_then(|dict| dict.get(b"Resources").cloned())
-            .and_then(|r| resolve_dict(self.doc, &r))
-            .is_some_and(|r| self.resources_reach(&r, depth + 1, pred))
+            .is_some_and(|dict| {
+                dict.get(b"Resources")
+                    .and_then(|r| resolve_dict(self.doc, r))
+                    .is_some_and(|r| self.resources_reach(&r, depth + 1, pred))
+            })
     }
 
     /// Whether the pattern `obj`, named by resources at `depth`, reaches an
@@ -233,8 +236,7 @@ impl Scan<'_> {
             .iter()
             .any(|annot| {
                 let Some(normal) = resolve_dict(self.doc, annot)
-                    .and_then(|a| resolve_dict(self.doc, a.get(b"AP")?))
-                    .and_then(|ap| ap.get(b"N").cloned())
+                    .and_then(|a| resolve_dict(self.doc, a.get(b"AP")?)?.get(b"N").cloned())
                 else {
                     return false;
                 };
@@ -262,7 +264,7 @@ impl Scan<'_> {
     /// resources lie at `depth`, unless the indirect object was already met
     /// with its resources at `depth` or shallower; `None` then, or when it
     /// is not a dictionary.
-    fn visit(&mut self, obj: &Object, depth: u32) -> Option<Dictionary> {
+    fn visit<'o>(&mut self, obj: &'o Object, depth: u32) -> Option<DictRef<'o>> {
         if let Object::Reference(id) = obj {
             let seen = self.visited.entry(*id).or_insert(u32::MAX);
             if *seen <= depth {
