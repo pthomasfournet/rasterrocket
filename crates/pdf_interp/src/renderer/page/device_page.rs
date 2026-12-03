@@ -270,10 +270,10 @@ impl PageRenderer<'_> {
         if self.trace.is_some() {
             return Err("paint trace");
         }
-        let kind = self.canvas.kind();
+        let kind = self.target.canvas.kind();
         if let Some(reason) = ineligible_canvas(
             !matches!(kind, CanvasKind::Rgb | CanvasKind::Rgb16),
-            self.canvas.has_alpha() || self.page_group.is_some(),
+            self.target.canvas.has_alpha() || self.page_group.is_some(),
             self.vector_antialias,
         ) {
             return Err(reason);
@@ -361,7 +361,7 @@ impl PageRenderer<'_> {
         backend: &B,
         page: &PageCommands,
     ) -> Result<(), BackendError> {
-        match &mut self.canvas {
+        match &mut self.target.canvas {
             PageCanvas::Rgb(bitmap) => {
                 let stride = bitmap.stride;
                 backend.render_page(page, bitmap.data_mut(), stride)
@@ -433,7 +433,7 @@ impl PageRenderer<'_> {
         if gs.blend_mode != BlendMode::Normal {
             return Err("blend mode");
         }
-        let (rgb, alpha) = match self.canvas.kind().depth() {
+        let (rgb, alpha) = match self.target.canvas.kind().depth() {
             SampleDepth::Eight => (colour.bytes().map(u16::from), u16::from(alpha)),
             SampleDepth::Sixteen => (*colour.rgb16(), u16::from_u8(alpha)),
         };
@@ -484,7 +484,8 @@ impl PageRenderer<'_> {
         };
         let shape = self.stroke_shape(path, line_width);
         let params = shape.params();
-        if params.line_width == 0.0 && paint.alpha != self.canvas.kind().depth().max_sample() {
+        if params.line_width == 0.0 && paint.alpha != self.target.canvas.kind().depth().max_sample()
+        {
             return self.refuse_device("translucent hairline");
         }
         let (width, height) = (self.width, self.height);

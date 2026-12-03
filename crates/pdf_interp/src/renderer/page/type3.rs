@@ -222,7 +222,7 @@ impl PageRenderer<'_> {
         };
         let separator = self.fill_separator();
         let source = CanvasSource::Solid(&fill, &separator);
-        with_canvas!(&mut self.canvas, |b| {
+        with_canvas!(&mut self.target.canvas, |b| {
             let pipe = paint.pipe();
             source.paint(b, |b, src| {
                 let _ = fill_glyph(b, &clip, &pipe, src, frame.pen_x, frame.pen_y, &bitmap);

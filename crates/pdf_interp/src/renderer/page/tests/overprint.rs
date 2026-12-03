@@ -903,7 +903,7 @@ fn finishing_while_the_ink_map_is_shared_keeps_the_spot_tables() {
 
     let mut renderer = ink_renderer(&doc);
     renderer.execute(&crate::content::parse(CONTENT));
-    let _shared = std::rc::Rc::clone(&renderer.ink_map);
+    let _shared = std::rc::Rc::clone(&renderer.target.ink_map);
     let (page, _) = renderer.finish();
     assert_eq!(page.data(), expected.data());
 }

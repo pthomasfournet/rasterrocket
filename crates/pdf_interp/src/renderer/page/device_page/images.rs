@@ -101,7 +101,7 @@ impl PageRenderer<'_> {
             }
             [0; 3]
         };
-        let depth = self.canvas.kind().depth();
+        let depth = self.target.canvas.kind().depth();
         let deep = depth == SampleDepth::Sixteen;
         let a_input = match depth {
             SampleDepth::Eight => u16::from(fill_alpha),

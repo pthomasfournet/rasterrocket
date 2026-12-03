@@ -35,7 +35,7 @@ use crate::resources::transfer::Transfer;
 use crate::separation::Separator;
 
 /// Run `$body` with `$b` bound to the bitmap of `$canvas`, of any pixel
-/// type: `with_canvas!(&mut self.canvas, |b| fill(b, ..))` binds `b` as
+/// type: `with_canvas!(&mut self.target.canvas, |b| fill(b, ..))` binds `b` as
 /// `&mut Bitmap<Rgb8>`, `&mut Bitmap<Rgb16>`, `&mut Bitmap<DeviceN8>` and
 /// `&mut Bitmap<DeviceN16>` in turn, so `$body` is written once over the
 /// pixel type.
@@ -726,14 +726,14 @@ impl PageRenderer<'_> {
             });
             return None;
         }
-        with_canvas!(&self.canvas, |b| Snapshot::try_take(b, region))
+        with_canvas!(&self.target.canvas, |b| Snapshot::try_take(b, region))
             .map_err(|e| self.abort_allocation(e))
             .ok()
     }
 
     /// Write `snapshot`, taken from the canvas, back over its rectangle.
     pub(super) fn restore_region(&mut self, snapshot: Snapshot) {
-        with_canvas!(&mut self.canvas, |b| snapshot.restore(b));
+        with_canvas!(&mut self.target.canvas, |b| snapshot.restore(b));
     }
 
     /// The canvas as an RGB bitmap.
@@ -743,7 +743,7 @@ impl PageRenderer<'_> {
     /// Panics on a canvas of another kind.
     #[cfg(test)]
     pub(super) fn rgb_canvas(&self) -> &Bitmap<Rgb8> {
-        match &self.canvas {
+        match &self.target.canvas {
             PageCanvas::Rgb(b) => b,
             PageCanvas::Rgb16(_) | PageCanvas::Ink(_) | PageCanvas::Ink16(_) => {
                 panic!("rgb_canvas: the canvas is not 8-bit RGB")

@@ -117,7 +117,7 @@ impl PageRenderer<'_> {
         let device = DeviceBlack::default();
         let black = if gray { &device } else { &gs.device_black };
         let intent = own.unwrap_or(gs.colour_intent.intent);
-        self.ink.separator.for_paint(black, intent)
+        self.target.ink.separator.for_paint(black, intent)
     }
 
     /// The separator of a paint in the fill colour.

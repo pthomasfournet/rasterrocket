@@ -93,7 +93,7 @@ impl PageRenderer<'_> {
         self.tint_budget = tint_budget;
         self.pattern_memo = pattern_memo;
         self.form_memo = form_memo;
-        self.ink_map = ink_map;
+        self.target.ink_map = ink_map;
         self.diag = diag;
         self.filter_counts = filter_counts;
         self.census = super::text_census::Census::Uncounted;
@@ -121,7 +121,7 @@ impl PageRenderer<'_> {
             tint_budget: Rc::clone(&self.tint_budget),
             pattern_memo: Rc::clone(&self.pattern_memo),
             form_memo: Rc::clone(&self.form_memo),
-            ink_map: Rc::clone(&self.ink_map),
+            ink_map: Rc::clone(&self.target.ink_map),
             diag: std::mem::take(&mut self.diag),
             filter_counts: self.filter_counts,
             trace: self.trace.take(),

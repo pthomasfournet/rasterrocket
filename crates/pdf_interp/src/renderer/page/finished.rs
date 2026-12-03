@@ -70,12 +70,12 @@ impl<'doc> PageRenderer<'doc> {
     /// What the page's ink canvas finishes as: CMYK for a page finished
     /// as CMYK, RGB of the page's finishing space otherwise.
     pub(super) fn ink_finish(&self) -> InkFinish<'doc> {
-        if self.ink.cmyk {
+        if self.target.ink.cmyk {
             return InkFinish::Cmyk;
         }
         let target = ColourTarget::new(ColourIntent::INITIAL, self.finish_space);
         InkFinish::Rgb {
-            colour: InkColour::of(&self.ink.separator, self.resources.doc(), target),
+            colour: InkColour::of(&self.target.ink.separator, self.resources.doc(), target),
             space: self.finish_space,
         }
     }

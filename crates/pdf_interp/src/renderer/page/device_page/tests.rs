@@ -85,7 +85,7 @@ fn unpainted_aa(
 
 /// The canvas samples of `r`, widened to 16 bits.
 fn samples(r: &PageRenderer<'_>) -> Vec<u16> {
-    match &r.canvas {
+    match &r.target.canvas {
         PageCanvas::Rgb(b) => b.data().iter().map(|&v| u16::from(v)).collect(),
         PageCanvas::Rgb16(b) => b.data().to_vec(),
         PageCanvas::Ink(_) | PageCanvas::Ink16(_) => panic!("an RGB canvas"),
@@ -157,7 +157,7 @@ fn device_aa(
     } else {
         let model = gpu::page::reference::render_page(&page).expect("host model");
         let row = width as usize * 3;
-        match &mut r.canvas {
+        match &mut r.target.canvas {
             PageCanvas::Rgb(b) => {
                 let stride = b.stride;
                 for (dst, src) in b.data_mut().chunks_mut(stride).zip(model.chunks(row)) {

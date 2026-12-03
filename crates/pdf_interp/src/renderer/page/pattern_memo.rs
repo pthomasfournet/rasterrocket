@@ -371,7 +371,7 @@ impl PageRenderer<'_> {
         region: Option<PixelRect>,
     ) -> Result<Rc<ShadingPattern>, Unresolved> {
         let canvas = self.shading_canvas(region);
-        let kind = self.canvas.kind();
+        let kind = self.target.canvas.kind();
         let pattern_ctm = self.pattern_ctm;
         let separator = self.separator(false);
         let key = PlacedKey::new(
@@ -383,7 +383,7 @@ impl PageRenderer<'_> {
             (kind, &separator),
             self.default_spaces_context(),
         );
-        let (resources, ink_map) = (&self.resources, &self.ink_map);
+        let (resources, ink_map) = (&self.resources, &self.target.ink_map);
         let mut cause = Unresolved::Skipped;
         self.pattern_memo
             .borrow_mut()
@@ -416,7 +416,7 @@ impl PageRenderer<'_> {
         region: Option<PixelRect>,
     ) -> Result<Rc<ResolvedShading>, Unresolved> {
         let canvas = self.shading_canvas(region);
-        let kind = self.canvas.kind();
+        let kind = self.target.canvas.kind();
         let separator = self.separator(false);
         let key = PlacedKey::new(
             self.resources
@@ -427,7 +427,7 @@ impl PageRenderer<'_> {
             (kind, &separator),
             self.default_spaces_context(),
         );
-        let (resources, ink_map) = (&self.resources, &self.ink_map);
+        let (resources, ink_map) = (&self.resources, &self.target.ink_map);
         let mut cause = Unresolved::Skipped;
         self.pattern_memo
             .borrow_mut()
@@ -471,7 +471,7 @@ impl PageRenderer<'_> {
         Canvas {
             width: f64::from(self.page_width),
             height: f64::from(self.page_height),
-            depth: self.canvas.kind().depth(),
+            depth: self.target.canvas.kind().depth(),
             target: self.colour_target(),
             region: Some(region),
         }

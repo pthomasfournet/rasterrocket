@@ -120,29 +120,31 @@ impl PageRenderer<'_> {
     /// `Indexed` colour resolves as its palette entry in the base space.
     pub(super) fn color_for_components(&mut self, cs: &ColorSpace, comps: &[f64]) -> RasterColor {
         let doc = self.resources.doc();
-        let depth = self.canvas.kind().depth();
+        let depth = self.target.canvas.kind().depth();
         let target = self.colour_target();
         let srgb = |space: &ColorSpace| space.convert_to_srgb(doc, target, comps, depth);
-        if let Some(ink) = self.ink.separator.own_ink(doc, cs, comps) {
+        if let Some(ink) = self.target.ink.separator.own_ink(doc, cs, comps) {
             return RasterColor::with_ink(srgb(cs), Inks::from_unit(ink), ChannelMask::ALL);
         }
         match cs {
             // In a group's ICC CMYK space a `DeviceCMYK` colour is the
             // process-ink model's colour, separated into the group's ink;
             // in an additive group, its RGB.
-            ColorSpace::DeviceCmyk if !self.ink.separator.paints_device_cmyk() => {
+            ColorSpace::DeviceCmyk if !self.target.ink.separator.paints_device_cmyk() => {
                 RasterColor::from_srgb(srgb(cs))
             }
             // In an additive group a process colour is its RGB.
-            ColorSpace::IccBased { n: 4, .. } if self.ink.separator.separates_process_colours() => {
+            ColorSpace::IccBased { n: 4, .. }
+                if self.target.ink.separator.separates_process_colours() =>
+            {
                 RasterColor::from_srgb(srgb(cs))
             }
             ColorSpace::DeviceGray | ColorSpace::DeviceRgb | ColorSpace::DeviceCmyk => {
-                components_to_color(comps, self.space)
+                components_to_color(comps, self.target.space)
             }
             // Pattern operands are handled by the pattern dispatch, not here;
             // fall back to the legacy heuristic for any stray component.
-            ColorSpace::Pattern { .. } => components_to_color(comps, self.space),
+            ColorSpace::Pattern { .. } => components_to_color(comps, self.target.space),
             // A four-component ICC space is a process CMYK space.  On the
             // preview's ink canvas its ink is the process ink printing the
             // profile's colour, with the components' zeros; on a canvas
@@ -153,15 +155,15 @@ impl PageRenderer<'_> {
                 &[c, m, y, k] => {
                     let rgb = srgb(cs);
                     let cmyk = [c, m, y, k];
-                    if !self.ink.separator.reproduces_process_colour() {
+                    if !self.target.ink.separator.reproduces_process_colour() {
                         let Some(link) = self.separator(false).cmyk_link(doc, cs) else {
                             return RasterColor::with_process_inks(rgb, cmyk);
                         };
                         let linked = link.ink(cmyk.map(u16::from_unit));
                         return RasterColor::with_process_ink_of(rgb, cmyk, Inks::process(linked));
                     }
-                    let mut map = self.ink_map.borrow_mut();
-                    let ink = match self.canvas.kind() {
+                    let mut map = self.target.ink_map.borrow_mut();
+                    let ink = match self.target.canvas.kind() {
                         CanvasKind::Ink => Inks::process(map.ink_reproducing(rgb.bytes, cmyk)),
                         CanvasKind::Ink16 => Inks::process(map.ink_reproducing(rgb.wide, cmyk)),
                         CanvasKind::Rgb | CanvasKind::Rgb16 => {
@@ -173,10 +175,10 @@ impl PageRenderer<'_> {
                 _ => RasterColor::from_srgb(srgb(cs)),
             },
             ColorSpace::Separation { .. } | ColorSpace::DeviceN { .. }
-                if self.canvas.kind().is_ink() =>
+                if self.target.canvas.kind().is_ink() =>
             {
                 let separator = self.separator(false);
-                let mut map = self.ink_map.borrow_mut();
+                let mut map = self.target.ink_map.borrow_mut();
                 let paint = (target, &separator);
                 let (ink, paints) = match depth {
                     SampleDepth::Eight => {
@@ -290,7 +292,7 @@ impl PageRenderer<'_> {
         overprint: Option<ChannelMask>,
     ) -> Option<Arc<CanvasBackdrop>> {
         (blend_mode != BlendMode::Normal || overprint.is_some())
-            .then(|| self.group.backdrop.clone())
+            .then(|| self.target.group.backdrop.clone())
             .flatten()
     }
 
@@ -312,7 +314,7 @@ impl PageRenderer<'_> {
             overprint,
             backdrop: self.paint_backdrop(blend_mode, overprint),
             gray: (blend_mode != BlendMode::Normal)
-                .then(|| self.group.gray.clone())
+                .then(|| self.target.group.gray.clone())
                 .flatten(),
         }
     }
@@ -374,7 +376,7 @@ impl PageRenderer<'_> {
 
     /// Whether the canvas is of ink and simulates overprint.
     pub(super) const fn simulates_overprint(&self) -> bool {
-        self.canvas.kind().is_ink() && self.ink.overprint
+        self.target.canvas.kind().is_ink() && self.target.ink.overprint
     }
 
     /// The channels a fill or stroke of the solid colour `colour` writes
@@ -516,7 +518,7 @@ impl PageRenderer<'_> {
         );
         let separator = self.fill_separator();
         let source = PaintSource::new(
-            self.canvas.kind(),
+            self.target.canvas.kind(),
             tiled.as_ref(),
             &solid_color,
             (transfer.as_deref(), &separator),
@@ -524,7 +526,7 @@ impl PageRenderer<'_> {
         let source = source.source();
 
         let antialias = self.vector_antialias;
-        with_canvas!(&mut self.canvas, |b| {
+        with_canvas!(&mut self.target.canvas, |b| {
             let pipe = paint.pipe();
             source.paint(b, |b, src| {
                 fill_device_path(b, &clip, path, &pipe, src, flatness, antialias, rule);
@@ -709,14 +711,14 @@ impl PageRenderer<'_> {
         );
         let separator = self.stroke_separator();
         let source = PaintSource::new(
-            self.canvas.kind(),
+            self.target.canvas.kind(),
             tiled.as_ref(),
             &solid_color,
             (transfer.as_deref(), &separator),
         );
         let source = source.source();
 
-        with_canvas!(&mut self.canvas, |b| {
+        with_canvas!(&mut self.target.canvas, |b| {
             let pipe = paint.pipe();
             source.paint(b, |b, src| {
                 stroke(b, &clip, path, &pipe, src, matrix, &params);

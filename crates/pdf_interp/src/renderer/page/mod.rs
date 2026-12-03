@@ -21,6 +21,8 @@
 //! - `canvas` — the page bitmap, of RGB or ink pixels, and the dispatch of
 //!   paint calls to either.
 //! - `annotations` — annotation appearances, stored and synthesised.
+//! - `target` — the paint target: the canvas, working space, ink setup, ink
+//!   map and group context paints land on.
 //!
 //! # What is implemented
 //!
@@ -84,6 +86,7 @@ mod pixel_rect;
 mod shading_paint;
 mod soft_mask;
 mod space_convert;
+mod target;
 mod text;
 mod text_census;
 mod text_context;
@@ -112,6 +115,7 @@ pub use finished::FinishedCanvas;
 #[cfg(feature = "cache")]
 pub(crate) use image_reduce::draw_reduces;
 use paint::components_to_color;
+use target::{GroupContext, PaintTarget};
 pub use trace::PaintTrace;
 pub use view::PageView;
 use view::initial_gstate;
@@ -304,13 +308,10 @@ fn page_ink_map(ink_map: SharedInkMap) -> ink_map::InkMap {
 /// Renders a decoded operator sequence onto a page canvas of RGB or ink
 /// pixels, finished as a `Bitmap<Rgb8>`.
 pub struct PageRenderer<'doc> {
-    /// Target pixel buffer.
-    canvas: PageCanvas,
+    /// The canvas paints land on and how colours reach it.
+    target: PaintTarget,
     /// The canvas's bytes, counted as in flight while the renderer paints.
     _in_flight: raster::CanvasInFlight,
-    /// The working space colours convert into: the page's, sRGB while a
-    /// soft-mask group is painted.
-    space: crate::WorkingSpace,
     /// The working space an ink canvas finished as RGB converts into.
     finish_space: crate::WorkingSpace,
     /// The storage not in `canvas`: for an ink canvas, the RGB buffers the
@@ -386,8 +387,6 @@ pub struct PageRenderer<'doc> {
     /// a form's CTM once its `Matrix` is applied, or a pattern tile's CTM.
     /// A shading pattern's `Matrix` is concatenated onto it.
     pub(super) pattern_ctm: Ctm,
-    /// The transparency group being painted into.
-    group: GroupContext,
     /// The page group the page is painted as (see [`mod@crate::page_group`]):
     /// the bitmap is then transparent and is composited onto white by
     /// [`finish`](Self::finish).  `None` paints onto opaque white directly.
@@ -400,13 +399,6 @@ pub struct PageRenderer<'doc> {
     /// groups composited in, by space and working space; `None` for a
     /// space that does not convert.
     group_rgb: Vec<group_space::GroupRgbEntry>,
-    /// The spot colorants of the page and their channels on an ink canvas.
-    ink_map: SharedInkMap,
-    /// The settings of an ink canvas: whether overprint is simulated, the
-    /// separator of colours not given as ink, and whether the page
-    /// finishes as CMYK.  Shared by the renderers of the page's content
-    /// (see [`Self::share_memos`]).
-    pub(super) ink: InkSetup,
     /// The channels the renderer's paints wrote — the union over each
     /// paint of the channels its overprint leaves it, every channel for a
     /// paint without overprint — and those their colours carry.
@@ -546,22 +538,6 @@ pub(super) struct WorkBudget {
     cancel: Option<Arc<AtomicBool>>,
     /// Why the render stopped, if it did.
     exceeded: Option<RenderAbort>,
-}
-
-/// The transparency group being painted into: the page group, or a form's.
-#[derive(Clone, Default)]
-struct GroupContext {
-    /// The backdrop under a non-isolated group, consulted by blend modes
-    /// applied inside it; `None` for an isolated group and for the page.
-    backdrop: Option<Arc<depth::CanvasBackdrop>>,
-    /// Whether the group is a knockout group, in which each object
-    /// composites with the group's initial backdrop (see the `knockout`
-    /// module).
-    knockout: bool,
-    /// The gray blending space of a group composited in gray, the space
-    /// blend modes inside it blend in; `None` for a group blending in the
-    /// components of its canvas.
-    gray: Option<Rc<group_space::GrayReduction>>,
 }
 
 impl<'doc> PageRenderer<'doc> {
@@ -720,7 +696,7 @@ impl<'doc> PageRenderer<'doc> {
     /// Paint every sample of a canvas built by [`Self::try_unpainted_in`]
     /// paper white.
     pub fn paint_paper(&mut self) {
-        self.canvas.paint_paper();
+        self.target.canvas.paint_paper();
     }
 
     /// [`Self::try_with_page_group_in`], the canvas painted paper white or
@@ -802,12 +778,9 @@ impl<'doc> PageRenderer<'doc> {
         let initial_ctm = view.page_ctm();
         let gstate = initial_gstate(width, height, initial_ctm, true);
 
-        let ink_map = ink_map::InkMap::new(canvas.kind().depth(), ink.separator.clone());
-
         let mut renderer = Self {
             _in_flight: raster::CanvasInFlight::new(canvas.heap_bytes()),
-            canvas,
-            space,
+            target: PaintTarget::new(canvas, space, ink),
             finish_space: space,
             buffers: CanvasBuffers::default(),
             width,
@@ -832,12 +805,9 @@ impl<'doc> PageRenderer<'doc> {
             canvas_swaps: 0,
             initial_ctm,
             pattern_ctm: initial_ctm,
-            group: GroupContext::default(),
             page_group: group,
             group_pool: Vec::new(),
             group_rgb: Vec::new(),
-            ink_map: Rc::new(RefCell::new(ink_map)),
-            ink,
             painted: Cell::new(InkChannels::NONE),
             diag: PageDiagnostics::default(),
             census: text_census::Census::Counted,
@@ -882,7 +852,7 @@ impl<'doc> PageRenderer<'doc> {
             #[cfg(device_pages)]
             device_page: None,
         };
-        renderer.group = renderer.page_group_context(group);
+        renderer.target.group = renderer.page_group_context(group);
         renderer
     }
 
@@ -895,7 +865,7 @@ impl<'doc> PageRenderer<'doc> {
         group: Option<crate::resources::TransparencyGroupParams>,
     ) -> GroupContext {
         let gray = group.and_then(|g| g.space) == Some(crate::resources::GroupSpace::Gray)
-            && !self.canvas.kind().is_ink();
+            && !self.target.canvas.kind().is_ink();
         GroupContext {
             knockout: group.is_some_and(|g| g.knockout),
             gray: gray.then(|| self.gray_reduction()),
@@ -1000,11 +970,12 @@ impl<'doc> PageRenderer<'doc> {
     ) -> Result<(), raster::BitmapAllocError> {
         self.require_unstarted("set_page_group");
         if group.is_some() != self.page_group.is_some() {
-            let kind = self.canvas.kind();
-            self.canvas = PageCanvas::try_new(kind, self.width, self.height, group.is_some())?;
+            let kind = self.target.canvas.kind();
+            self.target.canvas =
+                PageCanvas::try_new(kind, self.width, self.height, group.is_some())?;
         }
         self.page_group = group;
-        self.group = self.page_group_context(group);
+        self.target.group = self.page_group_context(group);
         Ok(())
     }
 
@@ -1137,7 +1108,7 @@ impl<'doc> PageRenderer<'doc> {
         self.tint_budget = std::rc::Rc::clone(&parent.tint_budget);
         self.pattern_memo = std::rc::Rc::clone(&parent.pattern_memo);
         self.form_memo = std::rc::Rc::clone(&parent.form_memo);
-        self.ink_map = Rc::clone(&parent.ink_map);
+        self.target.ink_map = Rc::clone(&parent.target.ink_map);
     }
 
     /// The channels the renderer's paints wrote (see the `painted` field).
@@ -1182,8 +1153,8 @@ impl<'doc> PageRenderer<'doc> {
             context,
             canvas,
             None,
-            self.ink.clone(),
-            self.space,
+            self.target.ink.clone(),
+            self.target.space,
         );
         child.set_document_fonts(Arc::clone(self.font_cache.document_fonts()));
         child.set_antialias(self.text_antialias, self.vector_antialias);
@@ -1386,7 +1357,7 @@ impl<'doc> PageRenderer<'doc> {
             "into_buffers: a group or soft-mask canvas is still swapped in"
         );
         let Self {
-            canvas,
+            target: PaintTarget { canvas, .. },
             mut buffers,
             ..
         } = self;
@@ -1404,12 +1375,13 @@ impl<'doc> PageRenderer<'doc> {
     ) -> (PageCanvas, CanvasBuffers, SharedInkMap, PageDiagnostics) {
         self.diag.dominant_filter = crate::resources::image::dominant_filter(&self.filter_counts);
         if onto_paper && self.page_group.is_some() {
-            self.canvas.composite_onto_white(&mut self.buffers);
+            self.target.canvas.composite_onto_white(&mut self.buffers);
         }
         let Self {
-            canvas,
+            target: PaintTarget {
+                canvas, ink_map, ..
+            },
             buffers,
-            ink_map,
             mut diag,
             budget_exceeded,
             ..

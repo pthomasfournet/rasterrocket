@@ -136,7 +136,7 @@ impl PageRenderer<'_> {
         }
         // The shape is taken at the canvas's depth, so a 16-bit mask keeps
         // its levels whatever the depth of the image's samples.
-        let deep = self.canvas.kind().depth() == color::SampleDepth::Sixteen;
+        let deep = self.target.canvas.kind().depth() == color::SampleDepth::Sixteen;
         let mask = mask.as_ref();
         match (wide, bytes, deep) {
             (Some(s), _, true) => {
@@ -211,7 +211,7 @@ impl PageRenderer<'_> {
         // On an RGB canvas the samples map through the transfer function
         // here; on an ink canvas the compositor maps their ink.
         let gs_transfer = self.gstate.current().transfer.clone();
-        let kind = self.canvas.kind();
+        let kind = self.target.canvas.kind();
         let rgb_transfer = gs_transfer.as_deref().filter(|_| kind == CanvasKind::Rgb);
         let transfer = |px: [T; 3]| {
             rgb_transfer.map_or(px, |t| {
@@ -219,8 +219,9 @@ impl PageRenderer<'_> {
                 std::array::from_fn(|c| T::lookup(tables[c], px[c]))
             })
         };
-        let mut compositor =
-            with_canvas!(&self.canvas, |b| ImageCompositor::new(b, &paint, separator));
+        let mut compositor = with_canvas!(&self.target.canvas, |b| ImageCompositor::new(
+            b, &paint, separator
+        ));
         // On an ink canvas a stencil paints the fill colour as its ink, on
         // a 16-bit canvas as its 16-bit colour; there the samples map
         // through the 16-bit tables once widened.
@@ -309,7 +310,7 @@ impl PageRenderer<'_> {
             };
             if let Some(cols) = stored_columns.clone()
                 && row_clip.is_full()
-                && with_canvas!(&mut self.canvas, |b| store_row(
+                && with_canvas!(&mut self.target.canvas, |b| store_row(
                     b,
                     (grid.x0, dy),
                     cols,
@@ -366,7 +367,7 @@ impl PageRenderer<'_> {
                 *out = src;
                 *shape = alpha;
             }
-            with_canvas!(&mut self.canvas, |b| compositor
+            with_canvas!(&mut self.target.canvas, |b| compositor
                 .paint_row(b, grid.x0, dy, &colours, &shape));
         }
     }

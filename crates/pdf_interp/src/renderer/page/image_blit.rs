@@ -35,9 +35,9 @@ impl PageRenderer<'_> {
     /// `CalRGB` or ICC RGB space, which draws an image of that space as
     /// its components, those of the RGB images as well.
     pub(super) const fn keeps_tints(&self) -> KeptTints {
-        if !self.canvas.kind().is_ink() {
+        if !self.target.canvas.kind().is_ink() {
             KeptTints::None
-        } else if self.ink.separator.has_own_space() {
+        } else if self.target.ink.separator.has_own_space() {
             KeptTints::InkAndRgb
         } else {
             KeptTints::Ink
@@ -283,12 +283,13 @@ impl PageRenderer<'_> {
     /// `None` on an RGB canvas, for an image without tints or whose space
     /// paints its sRGB samples, and in a shape-only glyph.
     fn tint_plan(&self, decoded: &crate::resources::DecodedImage) -> Option<ColorantPlan> {
-        if !self.canvas.kind().is_ink() || self.gstate.current().colour_locked {
+        if !self.target.canvas.kind().is_ink() || self.gstate.current().colour_locked {
             return None;
         }
         let tints = decoded.tints.as_ref()?;
         let separator = self.separator_for(false, Some(decoded.intent));
-        self.ink_map
+        self.target
+            .ink_map
             .borrow_mut()
             .plan(self.resources.doc(), &tints.space, &separator)
     }

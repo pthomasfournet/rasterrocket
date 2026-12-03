@@ -27,6 +27,7 @@ use super::canvas::{CanvasKind, PageCanvas, Snapshot, with_canvas};
 use super::depth::{CanvasSample, SampleVec};
 use super::ink_map::SpotTables;
 use super::pixel_rect::PixelRect;
+use super::target::{GroupContext, PaintTarget};
 use crate::renderer::color::{RasterColor, Srgb};
 use crate::renderer::gstate::SoftMaskPlane;
 use crate::resources::black_generation::DeviceBlack;
@@ -82,7 +83,7 @@ impl PageRenderer<'_> {
         // device conversion, under which the conventional gray of the ink a
         // colour separates to is the colour's own gray; any other on an
         // sRGB canvas.  It is painted at the depth of the page.
-        let depth = self.canvas.kind().depth();
+        let depth = self.target.canvas.kind().depth();
         let cmyk = luminosity
             && form
                 .transparency
@@ -109,18 +110,23 @@ impl PageRenderer<'_> {
             gs.stroke_alpha = 255;
             gs.blend_mode = BlendMode::Normal;
         }
-        let enclosing = std::mem::take(&mut self.group);
-        let page = std::mem::replace(&mut self.canvas, mask);
-        self.canvas_swaps += 1;
-        let space = std::mem::replace(&mut self.space, crate::WorkingSpace::Srgb);
-        let ink = cmyk.then(|| {
-            let device = InkSetup {
+        let ink = if cmyk {
+            InkSetup {
                 overprint: false,
                 cmyk: false,
                 separator: Separator::Device(DeviceBlack::default()),
-            };
-            std::mem::replace(&mut self.ink, device)
+            }
+        } else {
+            self.target.ink.clone()
+        };
+        let enclosing = self.replace_target(PaintTarget {
+            canvas: mask,
+            space: crate::WorkingSpace::Srgb,
+            ink,
+            ink_map: std::rc::Rc::clone(&self.target.ink_map),
+            group: GroupContext::default(),
         });
+        self.canvas_swaps += 1;
         self.reconvert_colours(|_| true);
         // The mask group paints its own canvas, never the recorded page.
         #[cfg(device_pages)]
@@ -130,13 +136,8 @@ impl PageRenderer<'_> {
         {
             self.device_page = recording;
         }
-        if let Some(ink) = ink {
-            self.ink = ink;
-        }
-        self.space = space;
-        let canvas = std::mem::replace(&mut self.canvas, page);
+        let canvas = self.replace_target(enclosing).canvas;
         self.canvas_swaps -= 1;
-        self.group = enclosing;
         self.gstate.restore();
 
         let function = transfer.map(|f| Function::load(self.resources.doc(), f));
@@ -151,7 +152,7 @@ impl PageRenderer<'_> {
             }
             (false, _) => Reduce::Alpha,
         };
-        let map = std::rc::Rc::clone(&self.ink_map);
+        let map = std::rc::Rc::clone(&self.target.ink_map);
         let map = map.borrow();
         let spots = map.luts();
         let function = function.as_deref();
@@ -198,7 +199,7 @@ impl PageRenderer<'_> {
                     self.gstate.current().colour_intent,
                     crate::WorkingSpace::Srgb,
                 );
-                space.convert_to_srgb(doc, target, bc, self.canvas.kind().depth())
+                space.convert_to_srgb(doc, target, bc, self.target.canvas.kind().depth())
             }
             _ => backdrop_rgb(bc),
         }
@@ -266,7 +267,7 @@ impl PageRenderer<'_> {
             return;
         };
         paint(self);
-        with_canvas!(&mut self.canvas, |b| before.blend_back(b, &view));
+        with_canvas!(&mut self.target.canvas, |b| before.blend_back(b, &view));
     }
 
     /// Run `paint` with what it paints scaled by `coverage`, one value per
@@ -299,7 +300,7 @@ impl PageRenderer<'_> {
             return;
         };
         paint(self);
-        with_canvas!(&mut self.canvas, |b| before.blend_back(b, &view));
+        with_canvas!(&mut self.target.canvas, |b| before.blend_back(b, &view));
     }
 }
 
@@ -342,7 +343,7 @@ impl PageRenderer<'_> {
         };
         self.restore_region(backdrop);
         over(self);
-        with_canvas!(&mut self.canvas, |b| painted.blend_back(b, &view));
+        with_canvas!(&mut self.target.canvas, |b| painted.blend_back(b, &view));
     }
 }
 

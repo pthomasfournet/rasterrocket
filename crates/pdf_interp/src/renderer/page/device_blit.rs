@@ -112,7 +112,7 @@ impl PageRenderer<'_> {
         (overprint, separator): (Option<ChannelMask>, &Separator),
     ) -> Result<Option<crate::resources::ImageDescriptor>, String> {
         debug_assert!(img.smask.is_none(), "device-resident images carry no mask");
-        if self.canvas.kind().depth() == color::SampleDepth::Sixteen {
+        if self.target.canvas.kind().depth() == color::SampleDepth::Sixteen {
             return self
                 .host_copy(img, "a 16-bit canvas")
                 .map(Some)
@@ -194,7 +194,7 @@ impl PageRenderer<'_> {
         // The kernel's samples are sRGB: on an RGB canvas they map through
         // the transfer function here, on an ink canvas the compositor
         // converts them to ink and maps that, as the CPU blit does.
-        let kind = self.canvas.kind();
+        let kind = self.target.canvas.kind();
         debug_assert_eq!(
             kind.depth(),
             color::SampleDepth::Eight,
@@ -202,7 +202,7 @@ impl PageRenderer<'_> {
         );
         let rgb_transfer = transfer.as_deref().filter(|_| kind == CanvasKind::Rgb);
         let gpu_ctx = self.gpu_ctx.as_deref();
-        with_canvas!(&mut self.canvas, |bitmap| {
+        with_canvas!(&mut self.target.canvas, |bitmap| {
             let mut compositor = ImageCompositor::new(bitmap, &paint, separator);
             match kind {
                 CanvasKind::Rgb => {}

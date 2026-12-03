@@ -369,7 +369,7 @@ impl PageRenderer<'_> {
             };
             // Whether the glyph lay inside the clip matters only to a
             // clipping render mode, whose clip is built from the outlines.
-            with_canvas!(&mut self.canvas, |b| {
+            with_canvas!(&mut self.target.canvas, |b| {
                 let pipe = paint.pipe();
                 source.paint(b, |b, src| {
                     let _ = fill_glyph(b, clip, &pipe, src, rec.pen_x, rec.pen_y, &glyph);

@@ -238,7 +238,7 @@ impl PageRenderer<'_> {
         // The shading is one object under the soft mask in effect; it can
         // paint the whole clip.
         let region = PixelRect::of_clip(&clip, self.width, self.height);
-        let kind = self.canvas.kind();
+        let kind = self.target.canvas.kind();
         self.paint_object(region, state.paint.alpha, |r| match &shading.result {
             ShadingResult::Pattern(_)
             | ShadingResult::Pattern16(_)
@@ -258,7 +258,7 @@ impl PageRenderer<'_> {
                 else {
                     return;
                 };
-                with_canvas!(&mut r.canvas, |b| {
+                with_canvas!(&mut r.target.canvas, |b| {
                     let pipe = pipe.pipe();
                     let Some(pattern) = pattern.at() else {
                         return;
@@ -297,11 +297,11 @@ impl PageRenderer<'_> {
         shading: &ResolvedShading,
     ) {
         let antialias = self.vector_antialias;
-        let kind = self.canvas.kind();
+        let kind = self.target.canvas.kind();
         let transfer = self.gstate.current().transfer.clone();
         let separator = self.separator(shading.gray);
         let paint = |r: &mut Self, clip: &Clip, source: CanvasSource<'_>| {
-            with_canvas!(&mut r.canvas, |b| {
+            with_canvas!(&mut r.target.canvas, |b| {
                 let pipe = pipe.pipe();
                 source.paint(b, |b, src| {
                     fill_device_path(b, clip, path, &pipe, src, flatness, antialias, rule);
@@ -343,19 +343,29 @@ impl PageRenderer<'_> {
         match &shading.result {
             ShadingResult::Mesh(mesh) => {
                 for tri in mesh.meeting(clip, origin) {
-                    self.canvas
-                        .gouraud_triangle(origin, clip, pipe, (transfer, &separator), tri);
+                    self.target.canvas.gouraud_triangle(
+                        origin,
+                        clip,
+                        pipe,
+                        (transfer, &separator),
+                        tri,
+                    );
                 }
             }
             ShadingResult::Mesh16(mesh) => {
                 for tri in mesh.meeting(clip, origin) {
-                    self.canvas
-                        .gouraud_triangle16(origin, clip, pipe, (transfer, &separator), tri);
+                    self.target.canvas.gouraud_triangle16(
+                        origin,
+                        clip,
+                        pipe,
+                        (transfer, &separator),
+                        tri,
+                    );
                 }
             }
             ShadingResult::InkMesh(mesh) => {
                 for tri in mesh.meeting(clip, origin) {
-                    self.canvas.gouraud_ink_triangle(
+                    self.target.canvas.gouraud_ink_triangle(
                         origin,
                         clip,
                         pipe,
@@ -367,7 +377,7 @@ impl PageRenderer<'_> {
             }
             ShadingResult::InkMesh16(mesh) => {
                 for tri in mesh.meeting(clip, origin) {
-                    self.canvas.gouraud_ink_triangle16(
+                    self.target.canvas.gouraud_ink_triangle16(
                         origin,
                         clip,
                         pipe,
@@ -403,11 +413,11 @@ impl PageRenderer<'_> {
         flatness: f64,
         shading: &ResolvedShading,
     ) {
-        let kind = self.canvas.kind();
+        let kind = self.target.canvas.kind();
         let transfer = self.gstate.current().transfer.clone();
         let separator = self.separator(shading.gray);
         let paint = |r: &mut Self, clip: &Clip, source: CanvasSource<'_>| {
-            with_canvas!(&mut r.canvas, |b| {
+            with_canvas!(&mut r.target.canvas, |b| {
                 let pipe = pipe.pipe();
                 source.paint(b, |b, src| {
                     stroke(b, clip, path, &pipe, src, matrix, params);

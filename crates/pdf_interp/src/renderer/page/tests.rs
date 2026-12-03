@@ -1992,7 +1992,7 @@ fn render_forms<'a>(doc: &'a Document, content: &[u8]) -> PageRenderer<'a> {
 
 /// The bytes of `renderer`'s RGB canvas.
 fn rgb_bytes(renderer: &PageRenderer<'_>) -> Vec<u8> {
-    match &renderer.canvas {
+    match &renderer.target.canvas {
         super::canvas::PageCanvas::Rgb(bitmap) => bitmap.data().to_vec(),
         super::canvas::PageCanvas::Rgb16(_)
         | super::canvas::PageCanvas::Ink(_)
@@ -2490,7 +2490,7 @@ fn ink_fill(doc: &Document, content: &[u8]) -> (RasterColor, Vec<u8>) {
     let mut renderer = ink_renderer(doc);
     renderer.execute(&crate::content::parse(content));
     let fill = renderer.gstate.current().fill_color.clone();
-    let PageCanvas::Ink(ink) = &renderer.canvas else {
+    let PageCanvas::Ink(ink) = &renderer.target.canvas else {
         panic!("an ink canvas");
     };
     (fill, ink.data().to_vec())

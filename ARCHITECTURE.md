@@ -595,6 +595,9 @@ renderer/
   bundled_fonts.rs   — Noto fallback faces compiled in (`bundled-fonts`)
   page/
     mod.rs           — PageRenderer: construction, execute(), finish()
+    target.rs        — PaintTarget: the canvas, working space, ink setup,
+                       ink map and group context paints land on, replaced
+                       whole by a soft mask's group and an other-space group
     canvas.rs        — PageCanvas: an RGB or an ink (DeviceN8 / DeviceN16)
                        bitmap at 8 or 16 bits; with_canvas! dispatch;
                        InkPattern converts sRGB sources (shadings, tiling

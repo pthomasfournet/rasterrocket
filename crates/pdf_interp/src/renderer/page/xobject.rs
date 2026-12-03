@@ -88,7 +88,7 @@ impl PageRenderer<'_> {
         let key = self.resources.xobject_id(name).map(|id| ImageKey {
             id,
             context: self.default_spaces_context(),
-            depth: self.canvas.kind().depth(),
+            depth: self.target.canvas.kind().depth(),
             target: self.painting_target(self.resources.xobject_intent(name)),
         });
         let Some(key) = key else {
@@ -266,7 +266,7 @@ impl PageRenderer<'_> {
             doc_id: self.cache_state.as_ref().map(|cs| cs.doc_id),
             keep_tints,
             target,
-            depth: self.canvas.kind().depth(),
+            depth: self.target.canvas.kind().depth(),
         };
         let resolution = self.resources.image(request, &mut ctx);
         #[cfg(feature = "gpu-icc")]
@@ -449,9 +449,9 @@ impl PageRenderer<'_> {
             let context = GroupContext {
                 backdrop: g.take_backdrop().map(Arc::new),
                 knockout: form.transparency.is_some_and(|tg| tg.knockout),
-                gray: self.group_gray(target, space, self.group.gray.as_ref()),
+                gray: self.group_gray(target, space, self.target.group.gray.as_ref()),
             };
-            std::mem::replace(&mut self.group, context)
+            std::mem::replace(&mut self.target.group, context)
         });
 
         // Parse and execute the form's content stream.  Its `Q`s cannot
@@ -465,7 +465,7 @@ impl PageRenderer<'_> {
             .zip(target)
             .and_then(|(g, target)| self.leave_form_group(g, &target, switched));
         if let Some(parent_group) = parent_group {
-            self.group = parent_group;
+            self.target.group = parent_group;
         }
         if let Some(g) = group {
             // The group's paints recorded the channels their colours carry.
@@ -478,7 +478,7 @@ impl PageRenderer<'_> {
             let (x0, y0, x1, y1) = g.region();
             let region = PixelRect::new(x0, y0, x1, y1);
             let composite = |r: &mut Self| {
-                let bitmap = r.canvas.paint_group(g, &paint);
+                let bitmap = r.target.canvas.paint_group(g, &paint);
                 r.group_pool.push(bitmap);
             };
             self.paint_knocking_out(region, parent_fill_alpha, |r| match group_mask {
@@ -533,7 +533,7 @@ impl PageRenderer<'_> {
     /// refuses a fresh one.  Pooled canvases of another kind or size stay
     /// in the pool.
     pub(super) fn group_bitmap(&mut self) -> Option<PageCanvas> {
-        let (kind, (width, height)) = (self.canvas.kind(), self.canvas.dims());
+        let (kind, (width, height)) = (self.target.canvas.kind(), self.target.canvas.dims());
         self.group_pool
             .iter()
             .rposition(|b| b.kind() == kind && b.dims() == (width, height))

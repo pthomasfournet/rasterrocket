@@ -104,7 +104,8 @@ impl PageRenderer<'_> {
             gray: None,
         };
         let pipe = paint.pipe();
-        let src = PipeSrc::Solid(white.bytes_for(CanvasKind::Rgb.mode(), &self.ink.separator));
+        let src =
+            PipeSrc::Solid(white.bytes_for(CanvasKind::Rgb.mode(), &self.target.ink.separator));
         stroke(
             &mut bitmap,
             &clip,

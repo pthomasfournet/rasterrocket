@@ -474,7 +474,8 @@ impl PageRenderer<'_> {
             return;
         };
         if tiling.intents.get().is_none() {
-            let Some(mut child) = self.try_child(self.canvas.kind(), 1, 1, tiling.desc.stream_id)
+            let Some(mut child) =
+                self.try_child(self.target.canvas.kind(), 1, 1, tiling.desc.stream_id)
             else {
                 return;
             };
@@ -570,7 +571,7 @@ impl PageRenderer<'_> {
                 self.colour_target(),
                 &gs.fill_color_space,
                 &gs.fill_pattern_components,
-                self.canvas.kind().depth(),
+                self.target.canvas.kind().depth(),
             ))
         } else {
             None
@@ -599,13 +600,13 @@ impl PageRenderer<'_> {
             intents: &tiling.intents,
             tint: tint.as_ref(),
         };
-        let kind = self.canvas.kind();
+        let kind = self.target.canvas.kind();
         let key = RasterKey::new(
             desc.stream_id,
             &device,
             tint.as_ref(),
             (!desc.has_own_resources).then(|| self.resources.identity()),
-            (kind, self.space, &self.ink),
+            (kind, self.target.space, &self.target.ink),
         );
         match kind {
             CanvasKind::Rgb => self
@@ -821,7 +822,7 @@ impl PageRenderer<'_> {
         // One level deeper, bounded by MAX_PATTERN_DEPTH.
         child.pattern_depth = self.pattern_depth.saturating_add(1);
         if self.simulates_overprint()
-            && let Err(e) = child.canvas.track_painted()
+            && let Err(e) = child.target.canvas.track_painted()
         {
             self.abort_allocation(e);
             return None;

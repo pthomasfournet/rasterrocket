@@ -51,7 +51,7 @@ impl PageRenderer<'_> {
             None => None,
         };
         let mask = mask.as_ref();
-        let deep = self.canvas.kind().depth() == color::SampleDepth::Sixteen;
+        let deep = self.target.canvas.kind().depth() == color::SampleDepth::Sixteen;
         let paints = ink.paints;
         match (&ink.data, deep) {
             (InkData::U8(d), false) => {
@@ -88,7 +88,7 @@ impl PageRenderer<'_> {
         let overprint = self.overprint_channels(false, paints);
         let paint = self.paint_params(fill_alpha, blend_mode, overprint, paints);
         let separator = self.separator(false);
-        let mut compositor = with_canvas!(&self.canvas, |b| ImageCompositor::new(
+        let mut compositor = with_canvas!(&self.target.canvas, |b| ImageCompositor::new(
             b, &paint, &separator
         ));
         compositor.transfer = transfer.as_deref();
@@ -124,7 +124,7 @@ impl PageRenderer<'_> {
                 *out = taps.blend_px(at);
                 *shape = alpha;
             }
-            with_canvas!(&mut self.canvas, |b| compositor
+            with_canvas!(&mut self.target.canvas, |b| compositor
                 .paint_row(b, grid.x0, dy, &colours, &shape));
         }
     }

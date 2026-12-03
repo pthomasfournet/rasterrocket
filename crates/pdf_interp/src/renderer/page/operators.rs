@@ -117,7 +117,7 @@ impl PageRenderer<'_> {
         let gs = self.gstate.current().colour_intent;
         crate::ColourTarget::new(
             crate::ColourIntent::new(own.unwrap_or(gs.intent), gs.bpc),
-            self.space,
+            self.target.space,
         )
     }
 
@@ -370,7 +370,7 @@ impl PageRenderer<'_> {
                 // decodes once per page.
                 let target = self.painting_target(inline_intent(params));
                 let key = super::image_memo::ImageMemo::inline_key(
-                    self.canvas.kind().depth(),
+                    self.target.canvas.kind().depth(),
                     target,
                     self.resources.color_space_source(),
                     params,
@@ -420,7 +420,7 @@ impl PageRenderer<'_> {
                     doc_id: None,
                     keep_tints,
                     target,
-                    depth: self.canvas.kind().depth(),
+                    depth: self.target.canvas.kind().depth(),
                 };
                 let decoded = crate::resources::image::decode_inline_image(&mut ctx, params, data);
                 #[cfg(feature = "gpu-icc")]
