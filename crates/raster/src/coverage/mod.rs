@@ -314,24 +314,26 @@ impl AreaRaster {
         // x on the boundary at the top of each row from `first_row` on.
         let top = first_row * ONE;
         let mut boundary = Dda::new(xa, (top - ya, dx), dy, ONE * dx);
+        // Each row after the first is entered where the row above was left.
+        let mut enter = if ya >= top {
+            (xa, ya - top)
+        } else {
+            (boundary.value(), 0)
+        };
         for row in first_row..=last_row {
             let row_top = row * ONE;
-            let (x_top, fy_top) = if ya >= row_top {
-                (xa, ya - row_top)
-            } else {
-                (boundary.value(), 0)
-            };
             boundary.advance();
-            let (x_bot, fy_bot) = if yb <= row_top + ONE {
+            let leave = if yb <= row_top + ONE {
                 (xb, yb - row_top)
             } else {
                 (boundary.value(), ONE)
             };
-            if x_top <= x_bot {
-                self.hline(row, (x_top, fy_top), (x_bot, fy_bot), sign);
+            if enter.0 <= leave.0 {
+                self.hline(row, enter, leave, sign);
             } else {
-                self.hline(row, (x_bot, fy_bot), (x_top, fy_top), -sign);
+                self.hline(row, leave, enter, -sign);
             }
+            enter = (leave.0, 0);
         }
     }
 
@@ -376,21 +378,92 @@ impl AreaRaster {
             let y0 = if xr <= 0 { yr } else { boundary.value() };
             self.deposit(0, ey, sign * (y0 - yl), 0);
         }
-        for cell in start..=last_cell {
-            let cell_left = cell * ONE;
-            let (x_in, y_in) = if xl >= cell_left {
-                (xl, yl)
-            } else {
-                (cell_left, boundary.value())
-            };
+        if start > last_cell {
+            return;
+        }
+        // The first cell in the window, the only one that can continue the
+        // previous deposit.
+        let start_left = start * ONE;
+        let (x_in, y_in) = if first_cell >= 0 {
+            (xl, yl)
+        } else {
+            (start_left, boundary.value())
+        };
+        boundary.advance();
+        let (x_out, mut y) = if start == end_cell {
+            (xr, yr)
+        } else {
+            (start_left + ONE, boundary.value())
+        };
+        let cover = sign * (y - y_in);
+        self.deposit(start, ey, cover, cover * (x_in + x_out - 2 * start_left));
+        if start == last_cell {
+            return;
+        }
+        // The later cells lie inside the window, each right of the one
+        // before, so no bounds test is needed, and once this segment has
+        // deposited in the row no later cell continues a deposit.  Those
+        // before `end_cell` are crossed side to side, with area
+        // `cover · ONE`; the one holding the segment's right end is left at
+        // `(xr, yr)`.
+        debug_assert!(
+            (0..i64::from(self.height)).contains(&ey) && last_cell < w,
+            "hline: cells outside the window"
+        );
+        let crossed_end = if last_cell == end_cell {
+            last_cell
+        } else {
+            last_cell + 1
+        };
+        let mut cell = start + 1;
+        let mut deposited = cover != 0;
+        while !deposited && cell < crossed_end {
             boundary.advance();
-            let (x_out, y_out) = if xr <= cell_left + ONE {
-                (xr, yr)
+            let next = boundary.value();
+            let cover = sign * (next - y);
+            self.deposit(cell, ey, cover, cover * ONE);
+            deposited = cover != 0;
+            y = next;
+            cell += 1;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "start < last_cell < width ≤ i32::MAX"
+        )]
+        self.cells.reserve((last_cell - start) as usize);
+        for cell in cell..crossed_end {
+            boundary.advance();
+            let next = boundary.value();
+            self.push_inside(cell, ey, sign * (next - y), ONE);
+            y = next;
+        }
+        if last_cell == end_cell {
+            let (cover, width) = (sign * (yr - y), xr - end_cell * ONE);
+            if deposited {
+                self.push_inside(end_cell, ey, cover, width);
             } else {
-                (cell_left + ONE, boundary.value())
-            };
-            let cover = sign * (y_out - y_in);
-            self.deposit(cell, ey, cover, cover * (x_in + x_out - 2 * cell_left));
+                self.deposit(end_cell, ey, cover, cover * width);
+            }
+        }
+    }
+
+    /// Append the deposit of cover `cover` and area `cover · width` to the
+    /// cell `(ex, ey)` inside the window, right of every earlier deposit of
+    /// the segment in its row; nothing for zero cover.
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ex < width and ey < height fit i32; |cover| ≤ ONE and 0 < width ≤ ONE"
+    )]
+    fn push_inside(&mut self, ex: i64, ey: i64, cover: i64, width: i64) {
+        if cover != 0 {
+            self.cells.push(Cell {
+                x: ex as i32,
+                y: ey as i32,
+                cover: cover as i32,
+                area: (cover * width) as i32,
+            });
         }
     }
 
