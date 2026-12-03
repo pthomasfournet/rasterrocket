@@ -194,7 +194,7 @@ pub use config::{
 };
 #[cfg(device_pages)]
 pub use device_pages::DevicePageCounts;
-pub use error::RasterError;
+pub use error::{BudgetExceeded, RasterError};
 pub use gcv::{GcvBudget, GcvError, GcvImage, encode_for_gcv};
 pub use gray::{rgb_into_gray, rgb_to_gray, rgb16_into_gray16, rgb16_to_gray16};
 pub use hold::DeviceHold;
@@ -212,7 +212,7 @@ pub use pdf::Password;
 pub use pdf_interp::renderer::FinishedCanvas;
 pub use pdf_interp::renderer::{
     ContentFailure, DOCUMENT_IMAGE_BUDGET_BYTES, DevicePage, GlyphCounts, GroupSpaceApproximations,
-    ImageFailure, MAX_FORM_DEPTH, PageDiagnostics, ShadingFailure,
+    ImageFailure, MAX_FORM_DEPTH, PageDiagnostics, RenderAbort, ShadingFailure,
 };
 pub use pdf_interp::resources::ImageFilter;
 pub use pdf_interp::{

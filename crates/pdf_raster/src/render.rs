@@ -10,7 +10,10 @@ use raster::Bitmap;
 use crate::decoders::{DecoderReclaim, lend_decoders};
 use crate::gray::{rgb_into_gray, rgb16_into_gray16};
 use crate::page::gray_alpha_rendered_page;
-use crate::{RasterError, RasterOptions, RasterSession, RenderParams, RenderRegion, RenderedPage};
+use crate::{
+    BudgetExceeded, RasterError, RasterOptions, RasterSession, RenderParams, RenderRegion,
+    RenderedPage,
+};
 
 /// Render one whole page to an RGB bitmap at `scale` device pixels per point.
 ///
@@ -677,7 +680,9 @@ pub(crate) fn check_aborted(
         Some(&pdf_interp::renderer::RenderAbort::AllocationFailed { width, height }) => {
             Err(RasterError::PageAllocationFailed { width, height })
         }
-        Some(reason) => Err(RasterError::PageBudgetExceeded(reason.to_string())),
+        Some(reason) => Err(RasterError::PageBudgetExceeded(BudgetExceeded::Render(
+            reason.clone(),
+        ))),
     }
 }
 
@@ -699,11 +704,10 @@ pub(crate) fn check_strict(
             failures.iter().map(ToString::to_string).collect(),
         ));
     }
-    if let Some(&(num, generation)) = renderer.forms_too_deep().first() {
-        return Err(RasterError::PageBudgetExceeded(format!(
-            "Form XObject ({num}, {generation}) lies more than {} forms deep; not drawn",
-            crate::MAX_FORM_DEPTH
-        )));
+    if let Some(&form) = renderer.forms_too_deep().first() {
+        return Err(RasterError::PageBudgetExceeded(
+            BudgetExceeded::FormNesting { form },
+        ));
     }
     let shadings = renderer.shading_failures();
     if !shadings.is_empty() {

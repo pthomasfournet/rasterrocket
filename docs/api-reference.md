@@ -4,7 +4,7 @@
 
 The `rasterrocket` crate is the integration entry point. It wraps `rasterrocket-interp` and `rasterrocket-render` behind a simple, stable API.
 
-**Extensibility.** These public types are `#[non_exhaustive]`, so fields and variants can be added in a minor release: `RasterError`, `BackendPolicy`, `RenderPurpose`, `PageBox`, `FormType`, `UnsupportedFeature`, `ScriptLocation`, `MediaKind`, `DevicePage`, `ImageFilter`, `PixelFormat`, `GcvError`, `deskew::DeskewError` (match them with a `_` arm); `RenderedPage`, `PageInfo`, `PageDiagnostics`, `ImageFailure`, `ContentFailure`, `PageGeometry`, `GroupSpaceApproximations`, `GcvImage` (outputs: read their fields, do not construct them); `GlyphCounts` and `DevicePageCounts` (outputs); `ColorModel`, `OutputProfileError` and `OutputIntentError` (match them with a `_` arm); `RasterOptions`, `SessionConfig`, `RenderParams`, `GcvBudget` (inputs: start from `RasterOptions::new(dpi)`, `SessionConfig::with_policy`, `RenderParams::new`, or `Default`, then assign fields). `RenderRegion` is a plain rectangle, `Rotation` a closed set of quarter turns and `InvalidRotation` carries the rejected degrees; all three stay exhaustive, as do `Pixels`, `SampleDepth`, `FinishedCanvas`, `BandBitmap`, `Band`, `BandError`, `CanvasLayout`, `RenderingIntent`, `ProofIntent`, `IntentSet`, `OutputSpace`, `PreserveBlack` and `WorkingSpace`. `BackendPolicy::name()` is the inverse of its `FromStr`.
+**Extensibility.** These public types are `#[non_exhaustive]`, so fields and variants can be added in a minor release: `RasterError`, `BudgetExceeded`, `RenderAbort`, `BackendPolicy`, `RenderPurpose`, `PageBox`, `FormType`, `UnsupportedFeature`, `ScriptLocation`, `MediaKind`, `DevicePage`, `ImageFilter`, `PixelFormat`, `GcvError`, `deskew::DeskewError` (match them with a `_` arm); `RenderedPage`, `PageInfo`, `PageDiagnostics`, `ImageFailure`, `ContentFailure`, `PageGeometry`, `GroupSpaceApproximations`, `GcvImage` (outputs: read their fields, do not construct them); `GlyphCounts` and `DevicePageCounts` (outputs); `ColorModel`, `OutputProfileError` and `OutputIntentError` (match them with a `_` arm); `RasterOptions`, `SessionConfig`, `RenderParams`, `GcvBudget` (inputs: start from `RasterOptions::new(dpi)`, `SessionConfig::with_policy`, `RenderParams::new`, or `Default`, then assign fields). `RenderRegion` is a plain rectangle, `Rotation` a closed set of quarter turns and `InvalidRotation` carries the rejected degrees; all three stay exhaustive, as do `Pixels`, `SampleDepth`, `FinishedCanvas`, `BandBitmap`, `Band`, `BandError`, `CanvasLayout`, `RenderingIntent`, `ProofIntent`, `IntentSet`, `OutputSpace`, `PreserveBlack` and `WorkingSpace`. `BackendPolicy::name()` is the inverse of its `FromStr`.
 
 ---
 
@@ -37,7 +37,7 @@ Renders a range of pages from a PDF file. Returns an iterator that yields `(page
 - `RasterError::PageAllocationFailed` — the page is within those limits, but the allocator refused its bitmap, or a bitmap drawn on it: a transparency group, soft mask, knockout coverage, tiling-pattern cell or screen, or Type 3 glyph bitmap, or a snapshot of the canvas.
 - `RasterError::InvalidPageGeometry` — `UserUnit` outside `[0.1, 10.0]`.
 - `RasterError::ImageDecodeFailed` / `RasterError::ContentDecodeFailed` / `RasterError::ShadingFailed` — only when `opts.strict` is set; see [`RasterOptions`](#rasteroptions).
-- `RasterError::PageBudgetExceeded` — the page exceeded the per-page operator budget or wall-clock deadline.
+- `RasterError::PageBudgetExceeded` — the page exceeded the per-page operator budget or wall-clock deadline (`BudgetExceeded::Render`), or, under `strict`, drew a form nested too deep (`BudgetExceeded::FormNesting`).
 - `RasterError::Deskew` — deskew was asked of a page with a side over `deskew::DESKEW_MAX_SIDE`. A GPU rotation that fails under `BackendPolicy::ForceCuda` is `RasterError::BackendUnavailable`.
 
 A panic while rendering a page propagates out of `Iterator::next`; this iterator does not catch panics.
@@ -618,7 +618,7 @@ Collected at zero extra cost during rendering.
 | `source_ppi_hint` | `Option<f32>` | Estimated native pixels-per-inch of the dominant image. Computed as `(image_width_px / page_width_pts) × 72` for the widest image, its width in source samples; `prescan_session` divides by the page box's width before `/Rotate`. `None` when no images were blitted. |
 | `image_failures` | `Vec<ImageFailure>` | Images that were present but could not be decoded or drawn (skipped, so the region shows whatever was painted beneath), and images drawn only partly because their stream lacked samples (`partial`). Empty on a complete render. Includes images inside tiling-pattern tiles. A JPEG is partial exactly when its entropy-coded data stops short of its last row or is damaged; it is drawn as far as it decodes. An image whose decoded samples would exceed 1 GiB (width × height × components) is refused before anything is allocated and listed here, and so is a JPEG whose coefficient planes, held whole by a progressive frame or one coded in several scans, do not fit in what its samples leave of that budget. |
 | `content_failures` | `Vec<ContentFailure>` | Elements of the page's `/Contents` that could not be decoded (or are not streams), each skipped while the page is drawn from the others, and elements that decoded only in part (`partial`), executed up to where their data was lost. Either way whatever the lost data held is missing. Empty on a complete render. A page none of whose content streams decode fails with `RasterError::Pdf` instead. |
-| `forms_too_deep` | `Vec<ObjectId>` | Form XObjects not drawn because they lie more than `MAX_FORM_DEPTH` (40) forms deep, each once, by object identifier; the rest of the page rendered without them. Under `strict` such a form fails the page with `RasterError::PageBudgetExceeded`. |
+| `forms_too_deep` | `Vec<ObjectId>` | Form XObjects not drawn because they lie more than `MAX_FORM_DEPTH` (40) forms deep, each once, by object identifier; the rest of the page rendered without them. Under `strict` such a form fails the page with `RasterError::PageBudgetExceeded(BudgetExceeded::FormNesting { form })`, `form` the first of them. |
 | `shading_failures` | `Vec<ShadingFailure>` | Shadings not drawn because their `Function` yields no colour (a Type 4 program that does not parse, or a function that fails at every sample of a Type 1 shading or at any sample of the others), each once, by resource name (`name`, without the leading `/`) and whether it is a shading pattern's (`pattern`); the rest of the page rendered without them. Under `strict` such a shading fails the page with `RasterError::ShadingFailed`. |
 | `missing_fonts` | `Vec<String>` | Font resource names (without the leading `/`) that `Tf` selected but the `/Font` resources in effect do not define, once each. Their text is drawn in Helvetica, so it is present but in the wrong face. Not a `strict` failure. |
 | `unslotted_spots` | `Vec<String>` | Spot colorants that found no spot ink on a page rendered with overprint simulation (the four spot inks being held by the page's first four spots). Each printed its alternate colour in process ink, so it overprints as that process colour rather than as a separate ink. Empty on every other page. |
@@ -970,7 +970,7 @@ pub enum RasterError {
     ImageDecodeFailed(Vec<String>),
     ContentDecodeFailed(Vec<String>),
     ShadingFailed(Vec<String>),  // strict: a shading's Function yields no colour
-    PageBudgetExceeded(String),
+    PageBudgetExceeded(BudgetExceeded),
     Cancelled,                   // stopped through a CancelToken
     OutputProfile(OutputProfileError), // the output profile admits no conversion for the page
     OutputIntent(OutputIntentError),   // a soft proof finds no CMYK press for the document or page
@@ -989,6 +989,18 @@ a lower resolution or in regions. `RenderPanic`
 carries a per-page panic caught by `render_channel`, which happens only under
 `panic = "unwind"`; with the `panic = "abort"` release profile a panic aborts
 the process.
+
+`PageBudgetExceeded` says which budget the page exceeded:
+
+```rust
+#[non_exhaustive]
+pub enum BudgetExceeded {
+    Render(RenderAbort),            // OperatorBudget { ops } or Deadline { ops }
+    FormNesting { form: ObjectId }, // strict only: a form more than MAX_FORM_DEPTH deep
+}
+```
+
+`Render` carries the renderer's `RenderAbort` (re-exported at the crate root): `OperatorBudget` when the page executed more than the per-page operator cap (50 000 000, the operators of its forms, pattern cells and Type 3 glyphs included), `Deadline` when it ran past the 60 s wall-clock deadline, each with the operators executed. A cancelled render is `Cancelled` and a refused bitmap `PageAllocationFailed`, never `PageBudgetExceeded`. `FormNesting` names the page's first form lying more than `MAX_FORM_DEPTH` forms deep, in a `strict` session; without `strict` such a form is listed in `PageDiagnostics::forms_too_deep` and the page renders. `Display` prints `page render budget exceeded: ` and the reason.
 
 `ImageDecodeFailed`, `ContentDecodeFailed` and `ShadingFailed` are only returned under `strict`; they carry one message per failed image, content stream or shading. `Deskew` is returned when deskew is asked of a page larger than `deskew::DESKEW_MAX_SIDE` (32 768 px a side). `deskew` on a render whose output is not gray (`render_page_rgba`, `render_page_gray_alpha`, `render_page_cmyk`, `PageBuffer::render_rgb_into`, `render_rgba_into` and `render_gray_alpha_into`, `transparent_background` or `ColorModel::Cmyk` in `raster_pdf` and `render_channel`) is `InvalidOptions`, with the one message `deskew applies to gray pages only; render the page as gray (render_page_gray, render_gray_into) or turn deskew off`.
 
@@ -1476,7 +1488,7 @@ pub enum InterpError {
 }
 ```
 
-Implements `std::error::Error`; `InterpError::Pdf(e)` has `e` as its `source()`. A `match` on it needs a wildcard arm. A missing resource is not an error: the operator that names it draws nothing (a missing font draws in Helvetica and is listed in `PageDiagnostics::missing_fonts`), and the per-page operator budget is reported by the `rasterrocket` crate as `RasterError::PageBudgetExceeded`.
+Implements `std::error::Error`; `InterpError::Pdf(e)` has `e` as its `source()`. A `match` on it needs a wildcard arm. A missing resource is not an error: the operator that names it draws nothing (a missing font draws in Helvetica and is listed in `PageDiagnostics::missing_fonts`), and the per-page operator budget is reported by the `rasterrocket` crate as `RasterError::PageBudgetExceeded(BudgetExceeded::Render(..))`.
 
 ### Other public types
 

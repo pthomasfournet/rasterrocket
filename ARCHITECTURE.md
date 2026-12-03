@@ -1811,6 +1811,8 @@ holds the glyph bitmaps of every page through `quick_cache::sync::Cache`
   a `PageBuffer` render's output buffer cannot hold the page; it is left
   untouched
 - `RasterError::PageBudgetExceeded` — operator budget or wall-clock deadline
+  (`BudgetExceeded::Render`, carrying the renderer's `RenderAbort`), or under
+  `strict` a form nested too deep (`BudgetExceeded::FormNesting`)
 - `RasterError::Cancelled` — stopped through a `CancelToken`
 - `RasterError::ImageDecodeFailed` / `RasterError::ContentDecodeFailed` —
   only under `strict`

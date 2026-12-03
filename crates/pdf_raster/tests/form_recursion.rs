@@ -10,7 +10,9 @@
 mod common;
 
 use common::{stream_object, with_page_tree};
-use rasterrocket::{BackendPolicy, MAX_FORM_DEPTH, RasterError, RasterOptions, render_page_rgb};
+use rasterrocket::{
+    BackendPolicy, BudgetExceeded, MAX_FORM_DEPTH, RasterError, RasterOptions, render_page_rgb,
+};
 
 /// A 100 × 100 pt page, rendered at one pixel per point.
 const H: u32 = 100;
@@ -117,11 +119,8 @@ fn a_form_too_deep_fails_a_strict_page() {
     let mut opts = RasterOptions::new(72.0);
     opts.strict = true;
     match common::render_one(nested(MAX_FORM_DEPTH + 1), &opts) {
-        Err(RasterError::PageBudgetExceeded(msg)) => {
-            assert!(
-                msg.contains(&format!("more than {MAX_FORM_DEPTH} forms deep")),
-                "{msg}"
-            );
+        Err(RasterError::PageBudgetExceeded(BudgetExceeded::FormNesting { form })) => {
+            assert_eq!(form, (5 + MAX_FORM_DEPTH, 0));
         }
         other => panic!("expected PageBudgetExceeded, got {other:?}"),
     }
