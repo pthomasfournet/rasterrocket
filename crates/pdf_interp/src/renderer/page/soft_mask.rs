@@ -606,18 +606,11 @@ fn luminosity_values<P: Pixel>(
     luminosity: impl Fn([P::Sample; 3]) -> P::Sample,
     out: &mut Vec<P::Sample>,
 ) {
-    let w = group.width as usize;
-    for y in 0..group.height {
-        let row = group.row_samples(y);
-        let alpha = group.alpha_row(y);
-        for x in 0..w {
-            let a = alpha.map_or(P::Sample::MAX, |r| r[x]).wide();
-            let ia = P::Sample::max_wide() - a;
-            let px = &row[x * 3..x * 3 + 3];
-            let ch = |i: usize| P::Sample::div_max(px[i].wide() * a + bc[i].wide() * ia);
-            out.push(luminosity([ch(0), ch(1), ch(2)]));
-        }
-    }
+    mask_rows(group, out, |px, a| {
+        let ia = P::Sample::max_wide() - a;
+        let ch = |i: usize| P::Sample::div_max(px[i].wide() * a + bc[i].wide() * ia);
+        luminosity([ch(0), ch(1), ch(2)])
+    });
 }
 
 /// Append to `out` the mask values of an ink group: each pixel, its
@@ -632,18 +625,55 @@ fn device_gray_values<P: Pixel>(
 ) where
     P::Sample: CanvasSample,
 {
-    let w = group.width as usize;
-    let n = P::NCOMPS;
+    mask_rows(group, out, |px, a| {
+        let ia = P::Sample::max_wide() - a;
+        let ink = super::space_convert::fold_ink(px, spots);
+        let cmyk: [P::Sample; 4] =
+            std::array::from_fn(|i| P::Sample::div_max(ink[i].wide() * a + bc[i].wide() * ia));
+        color::cmyk::device_gray_at(cmyk)
+    });
+}
+
+/// Append to `out` the mask value `value(px, a)` of each pixel of
+/// `group`, of samples `px` and alpha `a` (opaque without an alpha plane),
+/// in row-major order.
+///
+/// `value` composites the pixel over an opaque backdrop, weighting its
+/// samples by `a`: at `a = 0` it does not depend on them.  Every
+/// transparent pixel therefore takes the value of the first pixel at alpha
+/// 0, computed once, and a run of them is appended whole.
+fn mask_rows<P: Pixel>(
+    group: &Bitmap<P>,
+    out: &mut Vec<P::Sample>,
+    value: impl Fn(&[P::Sample], <P::Sample as Sample>::Wide) -> P::Sample,
+) {
+    let (w, n) = (group.width as usize, P::NCOMPS);
+    if w == 0 || group.height == 0 {
+        return;
+    }
+    let zero = P::Sample::default();
+    let clear = value(&group.row_samples(0)[..n], Wide::ZERO);
     for y in 0..group.height {
-        let row = group.row_samples(y);
-        let alpha = group.alpha_row(y);
-        for x in 0..w {
-            let a = alpha.map_or(P::Sample::MAX, |r| r[x]).wide();
-            let ia = P::Sample::max_wide() - a;
-            let ink = super::space_convert::fold_ink(&row[x * n..(x + 1) * n], spots);
-            let cmyk: [P::Sample; 4] =
-                std::array::from_fn(|i| P::Sample::div_max(ink[i].wide() * a + bc[i].wide() * ia));
-            out.push(color::cmyk::device_gray_at(cmyk));
+        let row = &group.row_samples(y)[..w * n];
+        let Some(alpha) = group.alpha_row(y) else {
+            let max = P::Sample::max_wide();
+            out.extend(row.chunks_exact(n).map(|px| value(px, max)));
+            continue;
+        };
+        let alpha = &alpha[..w];
+        let mut x = 0;
+        while x < w {
+            let clear_run = alpha[x..].iter().position(|&a| a != zero).unwrap_or(w - x);
+            out.extend(std::iter::repeat_n(clear, clear_run));
+            x += clear_run;
+            let painted = alpha[x..].iter().position(|&a| a == zero).unwrap_or(w - x);
+            let pixels = row[x * n..(x + painted) * n].chunks_exact(n);
+            out.extend(
+                pixels
+                    .zip(&alpha[x..x + painted])
+                    .map(|(px, a)| value(px, a.wide())),
+            );
+            x += painted;
         }
     }
 }
@@ -699,6 +729,65 @@ mod tests {
         // White, pure red, and a transparent pixel showing the backdrop.
         assert_eq!(values([0, 0, 0]), [255, 77, 0]);
         assert_eq!(values([255, 255, 255]), [255, 77, 255]);
+    }
+
+    /// A bitmap of `w × h` pixels of pseudo-random colour whose alpha
+    /// holds runs of 0 and of `MAX` among other values.
+    fn mixed_alpha<P: Pixel>(w: u32, h: u32, from: impl Fn(u32) -> P::Sample) -> Bitmap<P> {
+        let mut b = Bitmap::<P>::new(w, h, 1, true);
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for y in 0..h {
+            for c in b.row_samples_mut(y).iter_mut() {
+                *c = from(next());
+            }
+        }
+        for (i, a) in b.alpha_plane_mut().unwrap().iter_mut().enumerate() {
+            *a = match (i / 5) % 4 {
+                0 => P::Sample::default(),
+                1 => P::Sample::MAX,
+                _ => from(next()),
+            };
+        }
+        b
+    }
+
+    /// The reductions of a group with transparent runs equal the
+    /// composite of every pixel over the backdrop, at both depths.
+    #[test]
+    fn mask_values_of_transparent_runs_equal_each_pixel_composited() {
+        fn check<P: Pixel>(group: &Bitmap<P>, bc: [P::Sample; 3])
+        where
+            P::Sample: CanvasSample,
+        {
+            let mut want = Vec::new();
+            for y in 0..group.height {
+                let row = group.row_samples(y);
+                let alpha = group.alpha_row(y).unwrap();
+                for x in 0..group.width as usize {
+                    let a = alpha[x].wide();
+                    let ia = P::Sample::max_wide() - a;
+                    let px = &row[x * P::NCOMPS..];
+                    let ch = |i: usize| P::Sample::div_max(px[i].wide() * a + bc[i].wide() * ia);
+                    want.push(luma([ch(0), ch(1), ch(2)]));
+                }
+            }
+            let mut got = Vec::new();
+            luminosity_values(group, bc, luma, &mut got);
+            assert_eq!(got, want);
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "the low bits")]
+        check(&mixed_alpha::<Rgb8>(23, 4, |v| v as u8), [40, 200, 90]);
+        #[expect(clippy::cast_possible_truncation, reason = "the low bits")]
+        check(
+            &mixed_alpha::<color::Rgb16>(23, 4, |v| v as u16),
+            [4000, 60_000, 900],
+        );
     }
 
     #[test]

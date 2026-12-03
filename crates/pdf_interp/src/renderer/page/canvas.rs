@@ -529,20 +529,35 @@ impl CanvasGroup {
 /// in place: each channel becomes `c·α + w·(1 − α)`, `w` being paper white,
 /// and the alpha plane is removed and returned.  A bitmap without an alpha
 /// plane is left as it is, and the result is `None`.
+///
+/// An opaque pixel keeps its colour, and a transparent one becomes paper
+/// white, `blend(c, w, 0) = w·M / M`; a run of transparent pixels is
+/// filled whole.
 pub(super) fn composite_onto_white<P: Pixel>(bitmap: &mut Bitmap<P>) -> Option<Vec<P::Sample>> {
     let white = paper::<P>();
-    let n = bitmap.width as usize * P::NCOMPS;
+    let (w, n) = (bitmap.width as usize, P::NCOMPS);
+    let zero = P::Sample::default();
     for y in 0..bitmap.height {
         let (row, Some(alpha_row)) = bitmap.row_and_alpha_mut(y) else {
             return None;
         };
-        for (px, &a) in row[..n].chunks_exact_mut(P::NCOMPS).zip(&*alpha_row) {
-            if a == P::Sample::MAX {
-                continue;
+        let alpha = &alpha_row[..w];
+        let mut x = 0;
+        while x < w {
+            let clear = alpha[x..].iter().position(|&a| a != zero).unwrap_or(w - x);
+            row[x * n..(x + clear) * n].fill(white);
+            x += clear;
+            let painted = alpha[x..].iter().position(|&a| a == zero).unwrap_or(w - x);
+            let pixels = row[x * n..(x + painted) * n].chunks_exact_mut(n);
+            for (px, &a) in pixels.zip(&alpha[x..x + painted]) {
+                if a == P::Sample::MAX {
+                    continue;
+                }
+                for c in px {
+                    *c = blend(*c, white, a);
+                }
             }
-            for c in px {
-                *c = blend(*c, white, a);
-            }
+            x += painted;
         }
     }
     bitmap.take_alpha_plane()
@@ -1132,6 +1147,40 @@ mod tests {
         }
         // 36 PB of ink: representable, but no allocator grants it.
         assert!(PageCanvas::try_new(CanvasKind::Ink, u32::MAX, 1 << 20, false).is_err());
+    }
+
+    /// Runs of transparent and opaque pixels composite onto paper as each
+    /// pixel blended alone does, at both depths.
+    #[test]
+    fn transparent_runs_composite_onto_paper_as_each_pixel() {
+        fn check<P: Pixel>(w: u32, sample: impl Fn(u32) -> P::Sample) {
+            let mut b = Bitmap::<P>::new(w, 3, 1, true);
+            for y in 0..3 {
+                for (x, c) in (0u32..).zip(b.row_samples_mut(y).iter_mut()) {
+                    *c = sample((y * 1000 + x).wrapping_mul(2_654_435_761));
+                }
+            }
+            for (i, a) in (0u32..).zip(b.alpha_plane_mut().unwrap().iter_mut()) {
+                *a = match (i / 4) % 4 {
+                    0 => P::Sample::default(),
+                    1 => P::Sample::MAX,
+                    _ => sample(i.wrapping_mul(40_503)),
+                };
+            }
+            let alpha = b.alpha_plane().unwrap().to_vec();
+            let mut want = b.data().to_vec();
+            for (px, &a) in want.chunks_exact_mut(P::NCOMPS).zip(&alpha) {
+                for c in px {
+                    *c = blend(*c, paper::<P>(), a);
+                }
+            }
+            assert_eq!(composite_onto_white(&mut b), Some(alpha));
+            assert_eq!(b.data(), want);
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "the low bits")]
+        check::<Rgb8>(17, |v| (v >> 7) as u8);
+        #[expect(clippy::cast_possible_truncation, reason = "the low bits")]
+        check::<DeviceN16>(9, |v| (v >> 7) as u16);
     }
 
     #[test]
