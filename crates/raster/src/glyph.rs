@@ -9,7 +9,7 @@
 use crate::bitmap::Bitmap;
 use crate::clip::{Clip, ClipResult, ClipRows, RowClip};
 use crate::pipe::{self, PipeSrc, PipeState};
-use crate::simd::{self, composite_aa_rgb8_opaque};
+use crate::simd::{self, SolidRgb8Over};
 use color::convert::div255;
 use color::{Pixel, Sample};
 
@@ -193,7 +193,8 @@ fn blit_aa<P: Pixel>(
     );
     // Hoisted above the row loop to avoid per-row heap allocation.
     let mut run_shape: Vec<u8> = Vec::new();
-    let row_paint = opaque_rgb8_paint(bitmap, pipe, src);
+    let row_paint = opaque_rgb8_paint(bitmap, pipe, src)
+        .map(|(colour, a_input)| SolidRgb8Over::new(colour, a_input));
 
     for yy in 0..yy_limit {
         #[expect(
@@ -210,7 +211,7 @@ fn blit_aa<P: Pixel>(
         // A row the clip admits whole composites through the kernel each
         // of its runs would reach, in one call: zero coverage leaves a
         // pixel unchanged there.
-        if let Some((colour, a_input)) = row_paint
+        if let Some(paint) = &row_paint
             && matches!(row_clip, RowClip::Full)
             && let Some(shape) = data.get(row_off..row_off + xx_limit)
         {
@@ -221,12 +222,7 @@ fn blit_aa<P: Pixel>(
             let (x0, row) = (x_start as usize, y as u32);
             let (pixels, _, _) = bitmap.row_planes_mut(row);
             if let Some(pixels) = P::Sample::as_u8_mut(pixels) {
-                composite_aa_rgb8_opaque(
-                    &mut pixels[x0 * 3..(x0 + xx_limit) * 3],
-                    colour,
-                    a_input,
-                    shape,
-                );
+                paint.composite(&mut pixels[x0 * 3..(x0 + xx_limit) * 3], shape);
                 continue;
             }
         }
@@ -261,7 +257,7 @@ fn blit_aa<P: Pixel>(
 }
 
 /// The colour and constant alpha of a paint the pipe composites onto
-/// `bitmap` through [`composite_aa_rgb8_opaque`] for every span with a
+/// `bitmap` through [`SolidRgb8Over`] for every span with a
 /// shape: 8-bit pixels of three samples (a solid colour holds one sample
 /// per channel) without an alpha plane or a painted-channels plane, a solid
 /// source, the AA path's `Normal` blend without a group backdrop, and every

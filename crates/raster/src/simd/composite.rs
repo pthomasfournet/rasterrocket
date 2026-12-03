@@ -1,7 +1,9 @@
 //! AA compositing: Porter-Duff source-over with per-pixel coverage.
 //!
-//! Single public entry: [`composite_aa_rgb8_opaque`] — RGB pixels with no
-//! alpha plane (opaque destination).  Per channel,
+//! A solid source over RGB pixels with no alpha plane (opaque destination):
+//! [`SolidRgb8Over`] holds the source colour and opacity with the per-colour
+//! vectors of the tier this CPU takes, built once for any number of spans;
+//! [`composite_aa_rgb8_opaque`] composites one span.  Per channel,
 //! `c = div255((255 − a_src) · c_dst + a_src · c_src)` with
 //! `a_src = div255(a_input · shape)`.
 //!
@@ -11,26 +13,26 @@
 //!    iteration.  The destination bytes stay interleaved: each 32-byte third
 //!    of the block is widened to 32 u16 lanes, its per-lane `a_src` is drawn
 //!    from the block's 32-pixel alpha vector with `vpermw` (lane `k` of third
-//!    `g` belongs to pixel `(32g + k) / 3`) and its per-lane source colour is
-//!    a constant permutation of the RGB triple — no deinterleave or
-//!    re-interleave.  A remainder of 2–31 pixels is one further block under
+//!    `g` belongs to pixel `(32g + k) / 3`) and its per-lane source colour,
+//!    a constant permutation of the RGB triple, is built with the paint —
+//!    no deinterleave or re-interleave.  A remainder of 2–31 pixels is one further block under
 //!    byte masks (`vmovdqu8` with a lane mask: unselected bytes are neither
 //!    read nor written); a single remaining pixel goes through the scalar
 //!    loop.
-//! 2. **AVX2** (with the `simd-avx2` feature), spans ≥ 32 px: 32 pixels (96
+//! 2. **AVX2** (with the `simd-avx2` feature): 32 pixels (96
 //!    destination bytes) per iteration, the destination again kept
 //!    interleaved.  The block's 32 `a_src` values are packed to bytes and
 //!    each 32-byte third takes its per-byte alpha by an in-lane byte
 //!    shuffle (`vpshufb`, byte `b` of third `g` from pixel `(32g + b) / 3`)
 //!    of a fixed arrangement of the alpha vector's 128-bit halves; the
 //!    per-lane source colour of each third is a byte shuffle of the
-//!    broadcast RGB triple, built once per call.  A remainder of 3–31 pixels
+//!    broadcast RGB triple, built with the paint.  A remainder of 3–31 pixels
 //!    is one more block ending at the span's last pixel, overlapping the
-//!    previous block; one or two remaining pixels go through the scalar
-//!    loop.
+//!    previous block; one or two remaining pixels, and a span below 32 px,
+//!    go through the scalar loop compiled for AVX2, which LLVM vectorises.
 //! 3. **Scalar** per-pixel loop, also the tier for every other architecture,
-//!    for one-pixel spans and, under AVX2 only, for spans below 32 px.
-//!    LLVM auto-vectorises it under `-C target-cpu=native`.
+//!    and for one-pixel spans under AVX-512.  LLVM auto-vectorises it under
+//!    `-C target-cpu=native`.
 //!
 //! # div255
 //!
@@ -67,6 +69,9 @@ const fn div255_u16(v: u16) -> u16 {
 /// - `a_input`: source opacity (0 = transparent, 255 = opaque).
 /// - `shape`: per-pixel AA coverage, one byte per pixel.
 ///
+/// The tier's colour vectors are built in registers for this span; a caller
+/// compositing several spans of one paint builds a [`SolidRgb8Over`] once.
+///
 /// # Panics (debug only)
 ///
 /// Panics if `dst.len() != shape.len() * 3`.
@@ -78,7 +83,122 @@ pub fn composite_aa_rgb8_opaque(dst: &mut [u8], src: [u8; 3], a_input: u8, shape
         dst.len(),
         shape.len() * 3,
     );
-    dispatch_composite(dst, src, a_input, shape);
+    // SAFETY: the detected tier's features are present.
+    unsafe { composite_once(detect_tier(), dst, src, a_input, shape) };
+}
+
+/// [`composite_aa_rgb8_opaque`] on `tier`.
+///
+/// # Safety
+///
+/// The CPU must have the features of `tier`.
+unsafe fn composite_once(tier: Tier, dst: &mut [u8], src: [u8; 3], a_input: u8, shape: &[u8]) {
+    match tier {
+        // SAFETY: the caller guarantees the tier's features.
+        #[cfg(target_arch = "x86_64")]
+        Tier::Avx512 if shape.len() >= MASKED_MIN_PX => unsafe {
+            composite_avx512_colour(dst, src, a_input, shape);
+        },
+        // SAFETY: as above.
+        #[cfg(all(target_arch = "x86_64", feature = "simd-avx2"))]
+        Tier::Avx2 => unsafe { composite_avx2_colour(dst, src, a_input, shape) },
+        _ => composite_scalar(dst, src, a_input, shape),
+    }
+}
+
+/// A solid RGB colour at a constant opacity, composited over opaque RGB
+/// pixels with per-pixel coverage.
+///
+/// The compositing tier is selected, and its per-lane source colour built,
+/// when the paint is made; [`composite`](Self::composite) then does no
+/// per-span setup beyond loading those lanes.  Every tier gives the scalar
+/// tier's bytes.
+#[derive(Clone, Debug)]
+pub(crate) struct SolidRgb8Over {
+    src: [u8; 3],
+    a_input: u8,
+    tier: Tier,
+    /// The source colour of each u16 lane of the three 32-byte thirds of a
+    /// block, in `tier`'s lane order; unused by the scalar tier.
+    lanes: Lanes,
+}
+
+/// The compositing tier of a [`SolidRgb8Over`].  A vector tier is held
+/// only where the CPU has its features.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tier {
+    Scalar,
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
+    #[cfg(all(target_arch = "x86_64", feature = "simd-avx2"))]
+    Avx2,
+}
+
+/// Three vectors of 32 u16 lanes, one per 32-byte third of a block.
+#[repr(align(64))]
+#[derive(Clone, Copy, Debug)]
+struct Lanes([[u16; 32]; 3]);
+
+impl SolidRgb8Over {
+    /// The paint of `src` at opacity `a_input` (0 transparent, 255
+    /// opaque), on the fastest tier this CPU supports.
+    #[must_use]
+    pub(crate) fn new(src: [u8; 3], a_input: u8) -> Self {
+        // SAFETY: the detected tier's features are present.
+        unsafe { Self::on_tier(src, a_input, detect_tier()) }
+    }
+
+    /// The paint on `tier`.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must have the features of `tier`.
+    unsafe fn on_tier(src: [u8; 3], a_input: u8, tier: Tier) -> Self {
+        let mut lanes = Lanes([[0; 32]; 3]);
+        match tier {
+            Tier::Scalar => {}
+            // SAFETY: the caller guarantees the tier's features.
+            #[cfg(target_arch = "x86_64")]
+            Tier::Avx512 => unsafe { avx512_lanes(src, &mut lanes) },
+            // SAFETY: as above.
+            #[cfg(all(target_arch = "x86_64", feature = "simd-avx2"))]
+            Tier::Avx2 => unsafe { avx2_lanes(src, &mut lanes) },
+        }
+        Self {
+            src,
+            a_input,
+            tier,
+            lanes,
+        }
+    }
+
+    /// Composite the paint over the packed RGB pixels `dst` with the
+    /// per-pixel coverage `shape`.
+    ///
+    /// # Panics (debug only)
+    ///
+    /// Panics if `dst.len() != shape.len() * 3`.
+    pub(crate) fn composite(&self, dst: &mut [u8], shape: &[u8]) {
+        debug_assert_eq!(
+            dst.len(),
+            shape.len() * 3,
+            "SolidRgb8Over::composite: dst length mismatch (got {}, expected {})",
+            dst.len(),
+            shape.len() * 3,
+        );
+        match self.tier {
+            // SAFETY: the tier is held only where the CPU has avx512bw and
+            // avx512vl.
+            #[cfg(target_arch = "x86_64")]
+            Tier::Avx512 if shape.len() >= MASKED_MIN_PX => unsafe {
+                composite_avx512_paint(dst, self, shape);
+            },
+            // SAFETY: the tier is held only where the CPU has avx2.
+            #[cfg(all(target_arch = "x86_64", feature = "simd-avx2"))]
+            Tier::Avx2 => unsafe { composite_avx2_paint(dst, self, shape) },
+            _ => composite_scalar(dst, self.src, self.a_input, shape),
+        }
+    }
 }
 
 // ── Scalar tier ───────────────────────────────────────────────────────────────
@@ -148,27 +268,106 @@ const LANE_CHANNEL: [[i16; 32]; 3] = [
 #[cfg(target_arch = "x86_64")]
 const MASKED_MIN_PX: usize = 2;
 
-/// AVX-512 tier: whole 32-pixel blocks, then the remainder of 2–31 pixels as
-/// one more block under byte masks, so no byte past the span is read or
-/// written.  A one-pixel remainder takes the scalar loop.
+/// The source colour of each u16 lane of the three thirds of an AVX-512
+/// block, lane `k` of third `g` carrying channel `(32g + k) % 3`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw")]
+#[inline]
+fn avx512_colour(src: [u8; 3]) -> [std::arch::x86_64::__m512i; 3] {
+    use std::arch::x86_64::{_mm512_loadu_si512, _mm512_permutexvar_epi16, _mm512_set1_epi64};
+
+    // The RGB triple in u16 lanes 0..=2 of every qword; LANE_CHANNEL selects
+    // from those three lanes per byte position.
+    let rgb = _mm512_set1_epi64(
+        i64::from(src[0]) | (i64::from(src[1]) << 16) | (i64::from(src[2]) << 32),
+    );
+    // SAFETY: each table is 64 bytes.
+    LANE_CHANNEL.each_ref().map(|table| unsafe {
+        _mm512_permutexvar_epi16(_mm512_loadu_si512(table.as_ptr().cast()), rgb)
+    })
+}
+
+/// Store [`avx512_colour`] of `src` into `lanes`.
+///
+/// # Safety
+///
+/// Caller must ensure `avx512bw` is available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw")]
+unsafe fn avx512_lanes(src: [u8; 3], lanes: &mut Lanes) {
+    use std::arch::x86_64::_mm512_storeu_si512;
+
+    for (v, out) in avx512_colour(src).into_iter().zip(&mut lanes.0) {
+        // SAFETY: each third of the lanes is 64 bytes.
+        unsafe { _mm512_storeu_si512(out.as_mut_ptr().cast(), v) };
+    }
+}
+
+/// The AVX-512 tier of `paint`, its colour loaded from its lanes.
+///
+/// # Safety
+///
+/// Caller must ensure `avx512bw` and `avx512vl` are available and that
+/// `paint` holds the lanes of [`avx512_lanes`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw,avx512vl")]
+unsafe fn composite_avx512_paint(dst: &mut [u8], paint: &SolidRgb8Over, shape: &[u8]) {
+    use std::arch::x86_64::_mm512_loadu_si512;
+
+    // SAFETY: each third of the lanes is 64 bytes.
+    let colour = paint
+        .lanes
+        .0
+        .each_ref()
+        .map(|third| unsafe { _mm512_loadu_si512(third.as_ptr().cast()) });
+    // SAFETY: the caller guarantees the features.
+    unsafe { composite_avx512(dst, colour, (paint.src, paint.a_input), shape) };
+}
+
+/// The AVX-512 tier of `src` at `a_input`, its colour built in registers.
 ///
 /// # Safety
 ///
 /// Caller must ensure `avx512bw` and `avx512vl` are available.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512bw,avx512vl")]
-unsafe fn composite_avx512(dst: &mut [u8], src: [u8; 3], a_input: u8, shape: &[u8]) {
+unsafe fn composite_avx512_colour(dst: &mut [u8], src: [u8; 3], a_input: u8, shape: &[u8]) {
+    // SAFETY: the caller guarantees the features.
+    unsafe { composite_avx512(dst, avx512_colour(src), (src, a_input), shape) };
+}
+
+/// AVX-512 tier: whole 32-pixel blocks, then the remainder of 2–31 pixels as
+/// one more block under byte masks, so no byte past the span is read or
+/// written.  A one-pixel remainder takes the scalar loop.
+///
+/// `src_of` is [`avx512_colour`] of `paint.0`, the source colour, and
+/// `paint.1` the opacity.
+///
+/// # Safety
+///
+/// Caller must ensure `avx512bw` and `avx512vl` are available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw,avx512vl")]
+#[inline]
+unsafe fn composite_avx512(
+    dst: &mut [u8],
+    src_of: [std::arch::x86_64::__m512i; 3],
+    paint: ([u8; 3], u8),
+    shape: &[u8],
+) {
     use std::arch::x86_64::{
         __m256i, __m512i, __mmask32, _mm256_loadu_si256, _mm256_mask_storeu_epi8,
         _mm256_maskz_loadu_epi8, _mm256_storeu_si256, _mm512_add_epi16, _mm512_cvtepi16_epi8,
         _mm512_cvtepu8_epi16, _mm512_loadu_si512, _mm512_mullo_epi16, _mm512_permutexvar_epi16,
-        _mm512_set1_epi16, _mm512_set1_epi64, _mm512_srli_epi16, _mm512_sub_epi16,
+        _mm512_set1_epi16, _mm512_srli_epi16, _mm512_sub_epi16,
     };
 
     /// Mask of the low `min(bits, 32)` lanes.
     const fn low_bits(bits: usize) -> __mmask32 {
         if bits >= 32 { !0 } else { (1 << bits) - 1 }
     }
+
+    let (src, a_input) = paint;
 
     // Only pixels that both slices cover are processed.
     let n = shape.len().min(dst.len() / 3);
@@ -182,27 +381,10 @@ unsafe fn composite_avx512(dst: &mut [u8], src: [u8; 3], a_input: u8, shape: &[u
         let t = _mm512_add_epi16(v, v128);
         _mm512_srli_epi16::<8>(_mm512_add_epi16(t, _mm512_srli_epi16::<8>(t)))
     };
-    // The RGB triple in u16 lanes 0..=2 of every qword; LANE_CHANNEL selects
-    // from those three lanes per byte position.
-    let rgb = _mm512_set1_epi64(
-        i64::from(src[0]) | (i64::from(src[1]) << 16) | (i64::from(src[2]) << 32),
-    );
     // SAFETY: the tables are exactly 64 bytes each.
-    let (pixel_of, src_of) = unsafe {
-        let load = |t: &[i16; 32]| _mm512_loadu_si512(t.as_ptr().cast());
-        (
-            [
-                load(&LANE_PIXEL[0]),
-                load(&LANE_PIXEL[1]),
-                load(&LANE_PIXEL[2]),
-            ],
-            [
-                _mm512_permutexvar_epi16(load(&LANE_CHANNEL[0]), rgb),
-                _mm512_permutexvar_epi16(load(&LANE_CHANNEL[1]), rgb),
-                _mm512_permutexvar_epi16(load(&LANE_CHANNEL[2]), rgb),
-            ],
-        )
-    };
+    let pixel_of = LANE_PIXEL
+        .each_ref()
+        .map(|t| unsafe { _mm512_loadu_si512(t.as_ptr().cast()) });
     // Per-pixel a_src of a block's 32 coverage bytes.
     let alpha = |cov: __m256i| div255(_mm512_mullo_epi16(_mm512_cvtepu8_epi16(cov), a_in));
     // Composited bytes of one 32-byte third `d` of a block.
@@ -342,19 +524,29 @@ const OVERLAP_MIN_PX: usize = 3;
 /// `⌊257t / 2¹⁶⌋ = ⌊(t + t/256) / 256⌋ = ⌊(t + ⌊t/256⌋) / 256⌋`, the
 /// scalar formula.
 ///
+/// `src_of` is [`avx2_colour`] of `paint.0`, the source colour, and
+/// `paint.1` the opacity.
+///
 /// # Safety
 ///
 /// Caller must ensure `avx2` is available.
 #[cfg(all(target_arch = "x86_64", feature = "simd-avx2"))]
 #[target_feature(enable = "avx2")]
-unsafe fn composite_avx2(dst: &mut [u8], src: [u8; 3], a_input: u8, shape: &[u8]) {
+#[inline]
+unsafe fn composite_avx2(
+    dst: &mut [u8],
+    src_of: [[std::arch::x86_64::__m256i; 2]; 3],
+    paint: ([u8; 3], u8),
+    shape: &[u8],
+) {
     use std::arch::x86_64::{
         __m256i, _mm256_add_epi16, _mm256_loadu_si256, _mm256_mulhi_epu16, _mm256_mullo_epi16,
-        _mm256_packus_epi16, _mm256_permute2x128_si256, _mm256_set1_epi16, _mm256_set1_epi64x,
-        _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_storeu_si256, _mm256_sub_epi16,
-        _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+        _mm256_packus_epi16, _mm256_permute2x128_si256, _mm256_set1_epi16, _mm256_setzero_si256,
+        _mm256_shuffle_epi8, _mm256_storeu_si256, _mm256_sub_epi16, _mm256_unpackhi_epi8,
+        _mm256_unpacklo_epi8,
     };
 
+    let (src, a_input) = paint;
     // Only pixels that both slices cover are processed.
     let n = shape.len().min(dst.len() / 3);
     if n < BLOCK_PX {
@@ -368,28 +560,10 @@ unsafe fn composite_avx2(dst: &mut [u8], src: [u8; 3], a_input: u8, shape: &[u8]
     let v128 = _mm256_set1_epi16(0x80);
     let v257 = _mm256_set1_epi16(257);
     let div255 = |v: __m256i| _mm256_mulhi_epu16(_mm256_add_epi16(v, v128), v257);
-    // The RGB triple in u16 lanes 0–2 of every qword; SHUFFLE_COLOUR spreads
-    // it to the per-lane source colour of each third's low and high widening.
-    let rgb = _mm256_set1_epi64x(
-        i64::from(src[0]) | (i64::from(src[1]) << 16) | (i64::from(src[2]) << 32),
-    );
     // SAFETY: each shuffle table is exactly 32 bytes.
-    let (pixel_of, src_of) = unsafe {
-        let load = |t: &[u8; 32]| _mm256_loadu_si256(t.as_ptr().cast());
-        (
-            [
-                load(&SHUFFLE_PIXEL[0]),
-                load(&SHUFFLE_PIXEL[1]),
-                load(&SHUFFLE_PIXEL[2]),
-            ],
-            [0, 1, 2].map(|g| {
-                [
-                    _mm256_shuffle_epi8(rgb, load(&SHUFFLE_COLOUR[g][0])),
-                    _mm256_shuffle_epi8(rgb, load(&SHUFFLE_COLOUR[g][1])),
-                ]
-            }),
-        )
-    };
+    let pixel_of = SHUFFLE_PIXEL
+        .each_ref()
+        .map(|t| unsafe { _mm256_loadu_si256(t.as_ptr().cast()) });
 
     let sp = shape.as_ptr();
     let dp = dst.as_mut_ptr();
@@ -455,32 +629,100 @@ unsafe fn composite_avx2(dst: &mut [u8], src: [u8; 3], a_input: u8, shape: &[u8]
     }
 }
 
-// ── Per-arch dispatch ─────────────────────────────────────────────────────────
-
-#[cfg(target_arch = "x86_64")]
+/// The source colour of the u16 lanes of the three thirds of an AVX2
+/// block: `[g][0]` the low widening of third `g`, `[g][1]` its high
+/// widening (see [`SHUFFLE_COLOUR`]).
+#[cfg(all(target_arch = "x86_64", feature = "simd-avx2"))]
+#[target_feature(enable = "avx2")]
 #[inline]
-fn dispatch_composite(dst: &mut [u8], src: [u8; 3], a_input: u8, shape: &[u8]) {
-    if shape.len() >= MASKED_MIN_PX
-        && is_x86_feature_detected!("avx512bw")
-        && is_x86_feature_detected!("avx512vl")
-    {
-        // SAFETY: both features confirmed present.
-        unsafe { composite_avx512(dst, src, a_input, shape) };
-        return;
-    }
-    #[cfg(feature = "simd-avx2")]
-    if shape.len() >= BLOCK_PX && is_x86_feature_detected!("avx2") {
-        // SAFETY: avx2 confirmed present.
-        unsafe { composite_avx2(dst, src, a_input, shape) };
-        return;
-    }
-    composite_scalar(dst, src, a_input, shape);
+fn avx2_colour(src: [u8; 3]) -> [[std::arch::x86_64::__m256i; 2]; 3] {
+    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_set1_epi64x, _mm256_shuffle_epi8};
+
+    // The RGB triple in u16 lanes 0–2 of every qword; SHUFFLE_COLOUR spreads
+    // it to the per-lane source colour of each third's low and high widening.
+    let rgb = _mm256_set1_epi64x(
+        i64::from(src[0]) | (i64::from(src[1]) << 16) | (i64::from(src[2]) << 32),
+    );
+    // SAFETY: each table is 32 bytes.
+    SHUFFLE_COLOUR.each_ref().map(|tables| {
+        tables
+            .each_ref()
+            .map(|t| unsafe { _mm256_shuffle_epi8(rgb, _mm256_loadu_si256(t.as_ptr().cast())) })
+    })
 }
 
+/// Store [`avx2_colour`] of `src` into `lanes`, `[g][..16]` the low
+/// widening of third `g` and `[g][16..]` its high one.
+///
+/// # Safety
+///
+/// Caller must ensure `avx2` is available.
+#[cfg(all(target_arch = "x86_64", feature = "simd-avx2"))]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_lanes(src: [u8; 3], lanes: &mut Lanes) {
+    use std::arch::x86_64::_mm256_storeu_si256;
+
+    for (third, out) in avx2_colour(src).into_iter().zip(&mut lanes.0) {
+        for (v, half) in third.into_iter().zip(out.as_chunks_mut::<16>().0) {
+            // SAFETY: each half of a third of the lanes is 32 bytes.
+            unsafe { _mm256_storeu_si256(half.as_mut_ptr().cast(), v) };
+        }
+    }
+}
+
+/// The AVX2 tier of `paint`, its colour loaded from its lanes.
+///
+/// # Safety
+///
+/// Caller must ensure `avx2` is available and that `paint` holds the lanes
+/// of [`avx2_lanes`].
+#[cfg(all(target_arch = "x86_64", feature = "simd-avx2"))]
+#[target_feature(enable = "avx2")]
+unsafe fn composite_avx2_paint(dst: &mut [u8], paint: &SolidRgb8Over, shape: &[u8]) {
+    use std::arch::x86_64::_mm256_loadu_si256;
+
+    // SAFETY: each half of a third of the lanes is 32 bytes.
+    let colour = paint.lanes.0.each_ref().map(|third| unsafe {
+        [
+            _mm256_loadu_si256(third.as_ptr().cast()),
+            _mm256_loadu_si256(third[16..].as_ptr().cast()),
+        ]
+    });
+    // SAFETY: the caller guarantees the feature.
+    unsafe { composite_avx2(dst, colour, (paint.src, paint.a_input), shape) };
+}
+
+/// The AVX2 tier of `src` at `a_input`, its colour built in registers.
+///
+/// # Safety
+///
+/// Caller must ensure `avx2` is available.
+#[cfg(all(target_arch = "x86_64", feature = "simd-avx2"))]
+#[target_feature(enable = "avx2")]
+unsafe fn composite_avx2_colour(dst: &mut [u8], src: [u8; 3], a_input: u8, shape: &[u8]) {
+    // SAFETY: the caller guarantees the feature.
+    unsafe { composite_avx2(dst, avx2_colour(src), (src, a_input), shape) };
+}
+
+// ── Tier selection ────────────────────────────────────────────────────────────
+
+/// The fastest tier whose features this CPU has.
+#[cfg(target_arch = "x86_64")]
+fn detect_tier() -> Tier {
+    if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl") {
+        return Tier::Avx512;
+    }
+    #[cfg(feature = "simd-avx2")]
+    if is_x86_feature_detected!("avx2") {
+        return Tier::Avx2;
+    }
+    Tier::Scalar
+}
+
+/// The scalar tier, the only one on this architecture.
 #[cfg(not(target_arch = "x86_64"))]
-#[inline]
-fn dispatch_composite(dst: &mut [u8], src: [u8; 3], a_input: u8, shape: &[u8]) {
-    composite_scalar(dst, src, a_input, shape);
+const fn detect_tier() -> Tier {
+    Tier::Scalar
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -581,21 +823,17 @@ mod tests {
         }
     }
 
-    /// A tier's entry point, as the dispatcher calls it.
-    #[cfg(target_arch = "x86_64")]
-    type Tier = unsafe fn(&mut [u8], [u8; 3], u8, &[u8]);
-
-    /// Call `tier` directly for every span length of `lengths`, 16 trials
-    /// each from `seed`, against the scalar tier, over pseudorandom
-    /// coverage, destination, source colour and opacity.  Both slices sit
-    /// between guard bytes: destination guards must come back unchanged, and
-    /// full-coverage guards around the coverage slice make any coverage byte
-    /// read past the span change the output.
+    /// Composite through a paint built on `tier`, and through the one-span
+    /// entry on `tier`, for every span length of
+    /// `lengths`, 16 trials each from `seed`, against the scalar tier, over
+    /// pseudorandom coverage, destination, source colour and opacity.  Both
+    /// slices sit between guard bytes: destination guards must come back
+    /// unchanged, and full-coverage guards around the coverage slice make
+    /// any coverage byte read past the span change the output.
     ///
     /// # Safety
     ///
-    /// The CPU must have the features `tier` is compiled for.
-    #[cfg(target_arch = "x86_64")]
+    /// The CPU must have the features of `tier`.
     unsafe fn assert_tier_matches_scalar(
         lengths: impl IntoIterator<Item = usize>,
         seed: u32,
@@ -618,23 +856,55 @@ mod tests {
 
                 let mut buf = vec![0xA5u8; GUARD + n * 3 + GUARD];
                 buf[GUARD..GUARD + n * 3].copy_from_slice(&initial);
+                let mut once = buf.clone();
                 // SAFETY: the caller guarantees the tier's features.
-                unsafe { tier(&mut buf[GUARD..GUARD + n * 3], src, a_input, shape) };
+                let paint = unsafe { SolidRgb8Over::on_tier(src, a_input, tier) };
+                paint.composite(&mut buf[GUARD..GUARD + n * 3], shape);
+                // SAFETY: as above.
+                unsafe {
+                    composite_once(tier, &mut once[GUARD..GUARD + n * 3], src, a_input, shape);
+                }
+                assert_eq!(once, buf, "{tier:?} n={n} trial={trial}: one-span entry");
 
                 assert_eq!(
                     &buf[GUARD..GUARD + n * 3],
                     want.as_slice(),
-                    "n={n} trial={trial} src={src:?} a_input={a_input}"
+                    "{tier:?} n={n} trial={trial} src={src:?} a_input={a_input}"
                 );
                 assert!(
                     buf[..GUARD]
                         .iter()
                         .chain(&buf[GUARD + n * 3..])
                         .all(|&b| b == 0xA5),
-                    "n={n} trial={trial}: bytes outside the span were written"
+                    "{tier:?} n={n} trial={trial}: bytes outside the span were written"
                 );
             }
         }
+    }
+
+    /// One paint composites many spans as a paint built per span does.
+    #[test]
+    fn a_paint_serves_every_span() {
+        let paint = SolidRgb8Over::new([9, 180, 77], 140);
+        for n in [1usize, 2, 5, 31, 32, 33, 70] {
+            #[expect(clippy::cast_possible_truncation, reason = "n ≤ 70")]
+            let seed = 0x51ed_270b ^ (n as u32);
+            let shape = pseudorandom(n, seed);
+            let initial = pseudorandom(n * 3, seed.rotate_left(5));
+            let mut want = initial.clone();
+            reference(&mut want, [9, 180, 77], 140, &shape);
+            let mut got = initial;
+            paint.composite(&mut got, &shape);
+            assert_eq!(got, want, "n={n}");
+        }
+    }
+
+    /// The scalar tier through a paint, at every span length the vector
+    /// tiers split differently.
+    #[test]
+    fn scalar_tier_matches_scalar_at_every_length() {
+        // SAFETY: the scalar tier needs no feature.
+        unsafe { assert_tier_matches_scalar(0..=70, 0x2c1b_3c6d, Tier::Scalar) };
     }
 
     /// The AVX-512 tier for every span length 0..=64: whole blocks, masked
@@ -653,7 +923,7 @@ mod tests {
             return;
         }
         // SAFETY: avx512bw + avx512vl confirmed present above.
-        unsafe { assert_tier_matches_scalar(0..=64, 0x9e37_79b9, composite_avx512) };
+        unsafe { assert_tier_matches_scalar(0..=64, 0x9e37_79b9, Tier::Avx512) };
     }
 
     /// The AVX2 tier for every span length 0..=100 and a few long ones: the
@@ -663,7 +933,10 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", feature = "simd-avx2"))]
     #[test]
     fn avx2_tier_matches_scalar_at_every_length() {
-        if !is_x86_feature_detected!("avx2") {
+        if !crate::simd::simd_tier::tier_present(
+            "avx2_tier_matches_scalar_at_every_length",
+            &[("avx2", is_x86_feature_detected!("avx2"))],
+        ) {
             return;
         }
         // SAFETY: avx2 confirmed present above.
@@ -671,19 +944,33 @@ mod tests {
             assert_tier_matches_scalar(
                 (0..=100).chain([1000, 1001, 1023, 1025, 1026, 1027]),
                 0x7f4a_7c15,
-                composite_avx2,
+                Tier::Avx2,
             );
         }
     }
 
     /// Every (coverage, destination) byte pair, in every channel, through
-    /// the AVX2 tier against the scalar tier, over a spread of opacities
-    /// and source colours.  Skipped where the CPU lacks AVX2.
-    #[cfg(all(target_arch = "x86_64", feature = "simd-avx2"))]
+    /// the vector tiers against the scalar tier, over a spread of opacities
+    /// and source colours.  A tier the CPU lacks is skipped.
+    #[cfg(target_arch = "x86_64")]
     #[test]
-    fn avx2_tier_matches_scalar_on_every_coverage_destination_pair() {
-        if !is_x86_feature_detected!("avx2") {
-            return;
+    fn vector_tiers_match_scalar_on_every_coverage_destination_pair() {
+        let mut tiers = Vec::new();
+        #[cfg(feature = "simd-avx2")]
+        if crate::simd::simd_tier::tier_present(
+            "vector_tiers_match_scalar_on_every_coverage_destination_pair",
+            &[("avx2", is_x86_feature_detected!("avx2"))],
+        ) {
+            tiers.push(Tier::Avx2);
+        }
+        if crate::simd::simd_tier::tier_present(
+            "vector_tiers_match_scalar_on_every_coverage_destination_pair",
+            &[
+                ("avx512bw", is_x86_feature_detected!("avx512bw")),
+                ("avx512vl", is_x86_feature_detected!("avx512vl")),
+            ],
+        ) {
+            tiers.push(Tier::Avx512);
         }
         #[expect(
             clippy::cast_possible_truncation,
@@ -702,33 +989,38 @@ mod tests {
                 let src = [s, 255 - s, s.wrapping_mul(3)];
                 let mut want = initial.clone();
                 composite_scalar(&mut want, src, a_input, &shape);
-                let mut got = initial.clone();
-                // SAFETY: avx2 confirmed present above.
-                unsafe { composite_avx2(&mut got, src, a_input, &shape) };
-                assert!(got == want, "a_input={a_input} src={src:?}");
+                for &tier in &tiers {
+                    let mut got = initial.clone();
+                    // SAFETY: the tier's features were confirmed above.
+                    let paint = unsafe { SolidRgb8Over::on_tier(src, a_input, tier) };
+                    paint.composite(&mut got, &shape);
+                    assert!(got == want, "{tier:?} a_input={a_input} src={src:?}");
+                }
             }
         }
     }
 
-    /// Timing of the scalar, AVX2 and AVX-512 tiers and of the dispatcher on
-    /// spans of 4 to 1 920 pixels, each tier called through an opaque
-    /// function pointer so that neither inlining nor hoisting of its per-call
-    /// setup out of the timing loop is possible.  Always passes; run with
+    /// Timing of the scalar, AVX2 and AVX-512 tiers and of the one-span
+    /// entry on spans of 4 to 1 920 pixels.  Each tier composites through a
+    /// paint built once and hidden behind `black_box`, as a caller
+    /// compositing many spans of one paint does; the one-span entry builds
+    /// its paint on every call.  Always passes; run with
     /// `--ignored --nocapture` in a release build to see the times.
     #[cfg(target_arch = "x86_64")]
     #[test]
     #[ignore = "manual perf smoke test; run with `--ignored --nocapture` for timing"]
     fn composite_tier_timing() {
         const TOTAL_PX: usize = 200_000_000;
-        let mut tiers: Vec<(&str, Tier)> = vec![("scalar", composite_scalar)];
+        let mut tiers: Vec<(&str, Option<Tier>)> = vec![("scalar", Some(Tier::Scalar))];
         #[cfg(feature = "simd-avx2")]
         if is_x86_feature_detected!("avx2") {
-            tiers.push(("avx2", composite_avx2));
+            tiers.push(("avx2", Some(Tier::Avx2)));
         }
         if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl") {
-            tiers.push(("avx512", composite_avx512));
+            tiers.push(("avx512", Some(Tier::Avx512)));
         }
-        tiers.push(("dispatch", composite_aa_rgb8_opaque));
+        tiers.push(("one-span entry", None));
+        let (src, a_input) = ([7, 250, 128], 200);
         for n in [
             4usize, 13, 24, 32, 33, 34, 35, 36, 40, 44, 48, 56, 64, 65, 72, 80, 96, 97, 104, 128,
             129, 160, 200, 256, 512, 1920,
@@ -737,19 +1029,21 @@ mod tests {
             let mut dst = pseudorandom(n * 3, 2);
             let iters = TOTAL_PX / n;
             for &(name, tier) in &tiers {
-                let tier = std::hint::black_box(tier);
                 // SAFETY: every tier in the list had its features confirmed.
-                unsafe { tier(&mut dst, [7, 250, 128], 200, &shape) };
+                let paint = tier.map(|tier| unsafe { SolidRgb8Over::on_tier(src, a_input, tier) });
                 let t0 = std::time::Instant::now();
                 for _ in 0..iters {
-                    // SAFETY: as above.
-                    unsafe {
-                        tier(
+                    match std::hint::black_box(&paint) {
+                        Some(paint) => paint.composite(
                             std::hint::black_box(&mut dst),
-                            std::hint::black_box([7, 250, 128]),
-                            std::hint::black_box(200),
                             std::hint::black_box(&shape),
-                        );
+                        ),
+                        None => composite_aa_rgb8_opaque(
+                            std::hint::black_box(&mut dst),
+                            std::hint::black_box(src),
+                            std::hint::black_box(a_input),
+                            std::hint::black_box(&shape),
+                        ),
                     }
                 }
                 #[expect(clippy::cast_precision_loss, reason = "timing display only")]

@@ -338,6 +338,10 @@ blend_solid_rgb8 / blend_solid_gray8  (movdir64b → AVX2 → NEON → scalar)
 composite_aa_rgb8_opaque              (AVX-512 → AVX2 → scalar)
 unpack_mono_row                       (SSE2 → NEON → scalar)
 ```
+`SolidRgb8Over` is `composite_aa_rgb8_opaque` for many spans of one paint
+(a glyph, a fill): it selects the tier and builds the tier's colour vectors
+once.  Under AVX2 a span below 32 pixels takes the tier's scalar loop,
+compiled for AVX2.
 The `movdir64b` fill takes spans over 256 pixels only while the page
 canvases being painted (`raster::CanvasInFlight`, held by each page
 renderer) exceed twice the last-level cache, read from sysfs; with fewer

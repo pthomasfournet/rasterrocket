@@ -7,7 +7,7 @@
 //! # Sub-modules
 //!
 //! - [`blend`]         — solid-colour fill (`blend_solid_rgb8`, `blend_solid_gray8`)
-//! - [`composite`]     — AA per-pixel blend (`composite_aa_rgb8_opaque`)
+//! - [`composite`]     — AA per-pixel blend (`SolidRgb8Over`, `composite_aa_rgb8_opaque`)
 //! - [`glyph_unpack`]  — 1-bit-per-pixel mono glyph expansion (`unpack_mono_row`)
 
 // SIMD functions are inherently unsafe; unsafe_code is required throughout this module tree.
@@ -24,5 +24,6 @@ pub(crate) mod glyph_unpack;
 mod simd_tier;
 
 pub use blend::{CanvasInFlight, blend_solid_gray8, blend_solid_rgb8};
+pub(crate) use composite::SolidRgb8Over;
 pub use composite::composite_aa_rgb8_opaque;
 pub use glyph_unpack::unpack_mono_row;
