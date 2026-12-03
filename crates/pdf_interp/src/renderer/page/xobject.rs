@@ -58,18 +58,18 @@ impl PageRenderer<'_> {
     /// Image `XObjects` are blitted directly.  Form `XObjects` are executed
     /// recursively via [`Self::do_form_xobject`].
     pub(super) fn do_xobject(&mut self, name: &[u8]) {
-        if let Some(oc) = self.resources.xobject_optional_content(name)
+        if let Some(oc) = self.stream.resources.xobject_optional_content(name)
             && !self.oc_visible(&oc)
         {
             self.trace_hidden(name);
             return;
         }
         // Try Form first (cheap dict lookup, no pixel decoding).
-        if let Some((id, own_resources)) = self.resources.form_xobject_entry(name) {
+        if let Some((id, own_resources)) = self.stream.resources.form_xobject_entry(name) {
             let key = (
                 id,
                 (!own_resources)
-                    .then(|| self.resources.color_space_source())
+                    .then(|| self.stream.resources.color_space_source())
                     .flatten(),
             );
             let kept = self.form_memo.borrow().get(&key);
@@ -77,19 +77,19 @@ impl PageRenderer<'_> {
                 self.run_form_xobject(&kept.form, FormContent::Kept(&kept.ops));
                 return;
             }
-            if let Some(form) = self.resources.form_from_stream_id(id) {
+            if let Some(form) = self.stream.resources.form_from_stream_id(id) {
                 self.run_form_xobject(&form, FormContent::Stream(key));
                 return;
             }
         }
-        self.record_intent(self.resources.xobject_intent(name));
+        self.record_intent(self.stream.resources.xobject_intent(name));
         self.trace_image_xobject(name);
         let draw_size = image_draw_size(&self.gstate.current().ctm);
-        let key = self.resources.xobject_id(name).map(|id| ImageKey {
+        let key = self.stream.resources.xobject_id(name).map(|id| ImageKey {
             id,
             context: self.default_spaces_context(),
             depth: self.target.canvas.kind().depth(),
-            target: self.painting_target(self.resources.xobject_intent(name)),
+            target: self.painting_target(self.stream.resources.xobject_intent(name)),
         });
         let Some(key) = key else {
             let (resolution, _) = self.decode_image_xobject(name, draw_size);
@@ -231,10 +231,10 @@ impl PageRenderer<'_> {
         #[cfg(feature = "gpu-icc")]
         let icc_counts = crate::resources::image::DeviceIccCounts::default();
         let keep_tints = self.keeps_tints();
-        let target = self.painting_target(self.resources.xobject_intent(name));
+        let target = self.painting_target(self.stream.resources.xobject_intent(name));
         let mut ctx = crate::resources::image::ImageDecodeCtx {
-            doc: self.resources.doc(),
-            color_spaces: self.resources.color_space_dict(),
+            doc: self.stream.resources.doc(),
+            color_spaces: self.stream.resources.color_space_dict(),
             tint_budget: Some(&self.tint_budget),
             #[cfg(feature = "nvjpeg")]
             nvjpeg: self.nvjpeg.as_mut(),
@@ -268,7 +268,7 @@ impl PageRenderer<'_> {
             target,
             depth: self.target.canvas.kind().depth(),
         };
-        let resolution = self.resources.image(request, &mut ctx);
+        let resolution = self.stream.resources.image(request, &mut ctx);
         #[cfg(feature = "gpu-icc")]
         self.diag.add_device_icc(&icc_counts);
         (resolution, self.tint_budget.curtailments() == curtailed)
@@ -360,7 +360,7 @@ impl PageRenderer<'_> {
             self.refuse_device("transparency group");
             return;
         }
-        if self.form_depth >= MAX_FORM_DEPTH {
+        if self.stream.form_depth >= MAX_FORM_DEPTH {
             self.record_form_too_deep(form.resources_id);
             return;
         }
@@ -369,7 +369,7 @@ impl PageRenderer<'_> {
         if self.budget_exceeded.is_some() {
             return;
         }
-        if self.active_forms.contains(&form.resources_id) {
+        if self.stream.active_forms.contains(&form.resources_id) {
             log::warn!(
                 "rasterrocket-interp: Form XObject ({}, {}) invokes itself — recursive Do skipped",
                 form.resources_id.0,
@@ -377,7 +377,6 @@ impl PageRenderer<'_> {
             );
             return;
         }
-        self.active_forms.push(form.resources_id);
         self.trace_form(form);
 
         // Capture the parent's compositing state before saving, so the group is
@@ -388,7 +387,6 @@ impl PageRenderer<'_> {
 
         // Save graphics state (equivalent to `q`).
         self.gstate.save();
-        self.form_depth += 1;
 
         // Concatenate the form's Matrix onto the current CTM.
         // PDF §8.10.1: the form's /Matrix maps form space to the parent user
@@ -399,15 +397,14 @@ impl PageRenderer<'_> {
         let old_ctm = self.gstate.current().ctm;
         let form_ctm = ctm_multiply(&form.matrix, &old_ctm);
         self.gstate.current_mut().ctm = form_ctm;
-        let parent_pattern_ctm = std::mem::replace(&mut self.pattern_ctm, form_ctm);
+        // The form executes in a stream context of its own: its resources,
+        // one form deeper, with the form active; the parent's context is
+        // restored whole when the form ends.
+        let parent_stream = self.replace_stream(self.stream.for_form(form, form_ctm));
         // PDF §8.10.1: the form's BBox, in form space, clips its content.
         if let Some(bbox) = form.bbox {
             self.clip_to_user_rect(&bbox, true);
         }
-
-        // Switch to the form's resource context, keeping the parent for restore.
-        let child_resources = self.resources.for_form(form);
-        let parent_resources = std::mem::replace(&mut self.resources, child_resources);
 
         // Transparency group: render into an intermediate bitmap, then
         // composite it back onto the page.  A group bitmap the allocator
@@ -487,11 +484,8 @@ impl PageRenderer<'_> {
             });
         }
 
-        // Restore resources and graphics state.
-        self.resources = parent_resources;
-        self.pattern_ctm = parent_pattern_ctm;
-        self.form_depth -= 1;
-        let _ = self.active_forms.pop();
+        // Restore the parent's stream context and graphics state.
+        self.stream = parent_stream;
         self.gstate.restore();
         self.trace_close(Some("form end"));
     }
@@ -507,7 +501,7 @@ impl PageRenderer<'_> {
         }
         // The resources in effect, apart from the renderer the operators
         // are executed on.
-        let resources = self.resources.inherited();
+        let resources = self.stream.resources.inherited();
         let components = |name: &[u8]| resources.inline_image_components(name);
         let operators = || Operators::new(&form.content).with_inline_components(Some(&components));
         if let FormContent::Stream(key) = source

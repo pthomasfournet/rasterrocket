@@ -113,7 +113,7 @@ impl PageRenderer<'_> {
     /// resolution, the device decoding only at full resolution.
     #[cfg(feature = "nvjpeg2k")]
     pub(super) fn nvjpeg2k_offered(&self, name: &[u8], draw_size: Option<(u32, u32)>) -> bool {
-        self.resources.xobject_takes_device_jpx(
+        self.stream.resources.xobject_takes_device_jpx(
             name,
             draw_size,
             self.nvjpeg2k_supply.jpx_threshold(),

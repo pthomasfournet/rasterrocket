@@ -118,7 +118,7 @@ impl PageRenderer<'_> {
         if let Some(name) = pattern {
             out.push_str("pattern");
             push_name(out, name);
-            if let Some(key) = self.resources.pattern_key(name) {
+            if let Some(key) = self.stream.resources.pattern_key(name) {
                 push_key(out, &key);
             }
             if !components.is_empty() {
@@ -325,9 +325,12 @@ impl PageRenderer<'_> {
         }
         let mut out = String::from("image ");
         push_name(&mut out, name);
-        let dict = self.resources.xobject_id(name).and_then(|id| {
+        let dict = self.stream.resources.xobject_id(name).and_then(|id| {
             let _ = write!(out, "({} {} R)", id.0, id.1);
-            crate::resources::resolve_stream_dict(self.resources.doc(), &Object::Reference(id))
+            crate::resources::resolve_stream_dict(
+                self.stream.resources.doc(),
+                &Object::Reference(id),
+            )
         });
         self.push_image(&mut out, dict.as_ref());
         self.trace_line(&out);
@@ -422,7 +425,7 @@ impl PageRenderer<'_> {
         }
         let mut out = String::from("sh ");
         push_name(&mut out, name);
-        if let Some(key) = self.resources.shading_key(name) {
+        if let Some(key) = self.stream.resources.shading_key(name) {
             push_key(&mut out, &key);
         }
         out.push_str(" ctm=[");

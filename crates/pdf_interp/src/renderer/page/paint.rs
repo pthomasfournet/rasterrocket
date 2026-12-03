@@ -119,7 +119,7 @@ impl PageRenderer<'_> {
     /// canvas it is its sRGB conversion, like every other colour.  An
     /// `Indexed` colour resolves as its palette entry in the base space.
     pub(super) fn color_for_components(&mut self, cs: &ColorSpace, comps: &[f64]) -> RasterColor {
-        let doc = self.resources.doc();
+        let doc = self.stream.resources.doc();
         let depth = self.target.canvas.kind().depth();
         let target = self.colour_target();
         let srgb = |space: &ColorSpace| space.convert_to_srgb(doc, target, comps, depth);

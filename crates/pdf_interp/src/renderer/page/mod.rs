@@ -23,6 +23,8 @@
 //! - `annotations` — annotation appearances, stored and synthesised.
 //! - `target` — the paint target: the canvas, working space, ink setup, ink
 //!   map and group context paints land on.
+//! - `stream` — the stream context: the resources, nesting and marked
+//!   content of the content stream being executed.
 //!
 //! # What is implemented
 //!
@@ -86,6 +88,7 @@ mod pixel_rect;
 mod shading_paint;
 mod soft_mask;
 mod space_convert;
+mod stream;
 mod target;
 mod text;
 mod text_census;
@@ -115,6 +118,7 @@ pub use finished::FinishedCanvas;
 #[cfg(feature = "cache")]
 pub(crate) use image_reduce::draw_reduces;
 use paint::components_to_color;
+use stream::StreamContext;
 use target::{GroupContext, PaintTarget};
 pub use trace::PaintTrace;
 pub use view::PageView;
@@ -138,7 +142,7 @@ use super::font_cache::{DocumentFonts, FontCache};
 use super::gstate::{Ctm, GStateStack};
 use crate::PageGeometry;
 use crate::content::{Operator, Operators};
-use crate::resources::{IMAGE_FILTER_COUNT, PageResources};
+use crate::resources::IMAGE_FILTER_COUNT;
 use crate::separation::{CanvasRequest, InkSetup};
 #[cfg(any(feature = "gpu-icc", feature = "cache"))]
 use gpu::GpuCtx;
@@ -363,30 +367,17 @@ pub struct PageRenderer<'doc> {
     /// Fill, stroke and clip paths with exact-area coverage; `false`
     /// scan-converts them at pixel centres.
     vector_antialias: bool,
-    /// Resource accessor for the current page or innermost form.
-    pub(super) resources: PageResources<'doc>,
+    /// The resources, pattern matrix, nesting and marked content of the
+    /// content stream being executed.
+    stream: StreamContext<'doc>,
     /// The page `/Rotate`, clockwise degrees, normalised to 0, 90, 180 or 270.
     rotate_cw: u16,
-    /// Current Form `XObject` nesting depth (0 = top-level page).
-    form_depth: u32,
-    /// The form `XObject` streams being executed, outermost first.  A form
-    /// already on this stack is not entered again.
-    active_forms: Vec<ObjectId>,
-    /// Current tiling-pattern nesting depth (0 = top-level page).  Spawned
-    /// tile renderers carry this incremented; capped at `MAX_PATTERN_DEPTH`
-    /// to break self-referential pattern cycles (see `resolve_fill_pattern`).
-    pub(super) pattern_depth: u32,
     /// The number of canvases set aside for a group's or a soft mask's
     /// canvas and not yet restored: 0 between operators of the page's own
     /// content, so the canvas is the page's.
     canvas_swaps: u32,
     /// The page's initial CTM: user space to the whole page's device space.
     initial_ctm: Ctm,
-    /// The matrix from the default coordinate space of the content stream
-    /// being executed to the device (PDF §8.7.3.1): the page's initial CTM,
-    /// a form's CTM once its `Matrix` is applied, or a pattern tile's CTM.
-    /// A shading pattern's `Matrix` is concatenated onto it.
-    pub(super) pattern_ctm: Ctm,
     /// The page group the page is painted as (see [`mod@crate::page_group`]):
     /// the bitmap is then transparent and is composited onto white by
     /// [`finish`](Self::finish).  `None` paints onto opaque white directly.
@@ -456,10 +447,6 @@ pub struct PageRenderer<'doc> {
     warned_unknown_ops_capped: bool,
     /// Per-filter blit counts used to compute `diag.dominant_filter`.
     filter_counts: [u32; IMAGE_FILTER_COUNT],
-    /// Open marked-content sequences of the content stream being executed.
-    /// Each content stream starts with none open (see
-    /// [`execute_content_stream`](Self::execute_content_stream)).
-    marked_content: operators::MarkedContent,
     /// The document's optional-content configuration, resolved for the
     /// [`RenderPurpose::View`](crate::RenderPurpose::View) purpose on first
     /// use unless [`set_optional_content`](Self::set_optional_content)
@@ -797,14 +784,10 @@ impl<'doc> PageRenderer<'doc> {
             font_cache: FontCache::new(Arc::default(), true),
             text_antialias: true,
             vector_antialias: true,
-            resources: PageResources::new(doc, page_id),
-            form_depth: 0,
-            active_forms: Vec::new(),
+            stream: StreamContext::page(doc, page_id, initial_ctm),
             rotate_cw,
-            pattern_depth: 0,
             canvas_swaps: 0,
             initial_ctm,
-            pattern_ctm: initial_ctm,
             page_group: group,
             group_pool: Vec::new(),
             group_rgb: Vec::new(),
@@ -831,7 +814,6 @@ impl<'doc> PageRenderer<'doc> {
             warned_unknown_ops: std::collections::HashSet::new(),
             warned_unknown_ops_capped: false,
             filter_counts: [0u32; IMAGE_FILTER_COUNT],
-            marked_content: operators::MarkedContent::default(),
             optional_content: std::cell::OnceCell::new(),
             #[cfg(feature = "nvjpeg")]
             nvjpeg: None,
@@ -892,7 +874,7 @@ impl<'doc> PageRenderer<'doc> {
     /// and the page resolves its fonts itself.
     pub fn set_document_fonts(&mut self, fonts: Arc<DocumentFonts>) {
         self.require_unstarted("set_document_fonts");
-        if !fonts.bind(self.resources.doc()) {
+        if !fonts.bind(self.stream.resources.doc()) {
             log::warn!(
                 "rasterrocket-interp: the document font store serves another document — \
                  resolving this page's fonts without it"
@@ -911,7 +893,7 @@ impl<'doc> PageRenderer<'doc> {
     /// and the page decodes its images itself.
     pub fn set_document_images(&mut self, images: Arc<super::DocumentImages>) {
         self.require_unstarted("set_document_images");
-        if !images.bind(self.resources.doc()) {
+        if !images.bind(self.stream.resources.doc()) {
             log::warn!(
                 "rasterrocket-interp: the document image store serves another document — \
                  decoding this page's images without it"
@@ -1020,7 +1002,7 @@ impl<'doc> PageRenderer<'doc> {
     pub(super) fn optional_content(&self) -> &Arc<crate::OptionalContent> {
         self.optional_content.get_or_init(|| {
             Arc::new(crate::OptionalContent::new(
-                self.resources.doc(),
+                self.stream.resources.doc(),
                 crate::RenderPurpose::View,
             ))
         })
@@ -1029,7 +1011,8 @@ impl<'doc> PageRenderer<'doc> {
     /// Whether content governed by the optional content group or
     /// membership dictionary `oc` is visible.
     pub(super) fn oc_visible(&self, oc: &pdf::Object) -> bool {
-        self.optional_content().is_visible(self.resources.doc(), oc)
+        self.optional_content()
+            .is_visible(self.stream.resources.doc(), oc)
     }
 
     /// Why the render stopped early, if it did.
@@ -1149,7 +1132,7 @@ impl<'doc> PageRenderer<'doc> {
         let view = Self::unit_view(width, height);
         let mut child = Self::with_canvas(
             &view,
-            self.resources.doc(),
+            self.stream.resources.doc(),
             context,
             canvas,
             None,
@@ -1165,9 +1148,7 @@ impl<'doc> PageRenderer<'doc> {
         // Nesting is counted per page, across child renderers: a form, glyph
         // or pattern entered inside a cell or glyph is one level deeper than
         // its parent's, and a form active in the parent is not re-entered.
-        child.form_depth = self.form_depth;
-        child.active_forms.clone_from(&self.active_forms);
-        child.pattern_depth = self.pattern_depth;
+        child.stream = self.stream.for_child(context, child.initial_ctm);
         Some(child)
     }
 
@@ -1511,10 +1492,10 @@ impl<'doc> PageRenderer<'doc> {
     /// current one (see [`Self::execute_content_stream`]).
     fn execute_nested_stream(&mut self, execute: impl FnOnce(&mut Self)) {
         let scope = self.gstate.enter_stream();
-        let enclosing = std::mem::take(&mut self.marked_content);
+        let enclosing = std::mem::take(&mut self.stream.marked_content);
         execute(self);
         self.text_tail = None;
-        self.marked_content = enclosing;
+        self.stream.marked_content = enclosing;
         self.gstate.leave_stream(scope);
     }
 
@@ -1525,7 +1506,7 @@ impl<'doc> PageRenderer<'doc> {
     /// resources has its data length computed through them.  The budget and
     /// the deadline of [`Self::execute`] apply.
     pub fn execute_page_content(&mut self, content: &[u8]) {
-        let resources = self.resources.inherited();
+        let resources = self.stream.resources.inherited();
         let components = |name: &[u8]| resources.inline_image_components(name);
         self.execute_stream(Operators::new(content).with_inline_components(Some(&components)));
     }
@@ -1557,7 +1538,7 @@ impl<'doc> PageRenderer<'doc> {
         self.pending_clip = None;
         self.text_clip = None;
         self.text_tail = None;
-        self.marked_content = operators::MarkedContent::default();
+        self.stream.marked_content = operators::MarkedContent::default();
         #[cfg(device_pages)]
         if self.device_refused() {
             return;

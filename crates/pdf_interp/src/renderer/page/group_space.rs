@@ -280,7 +280,8 @@ impl<'doc> PageRenderer<'doc> {
         let profile = match (space, &parent) {
             (Some(s @ GroupSpace::Cmyk { profile: Some(id) }), CanvasSpace::Rgb(working)) => {
                 let separates =
-                    GroupInk::load(self.resources.doc(), id, self.group_press(*working)).is_some();
+                    GroupInk::load(self.stream.resources.doc(), id, self.group_press(*working))
+                        .is_some();
                 if !separates {
                     self.diag.approximated_group_spaces.record(s);
                 }
@@ -306,7 +307,7 @@ impl<'doc> PageRenderer<'doc> {
         if let Some((_, group)) = self.group_rgb.iter().find(|(k, _)| *k == key) {
             return group.clone();
         }
-        let group = GroupRgb::load(self.resources.doc(), space, self.target.space);
+        let group = GroupRgb::load(self.stream.resources.doc(), space, self.target.space);
         self.group_rgb.push((key, group.clone()));
         group
     }
@@ -314,8 +315,8 @@ impl<'doc> PageRenderer<'doc> {
     /// `space` with a device RGB space replaced by the default RGB space
     /// of the resources in effect, when they name one.
     fn resolve_group_space(&self, space: GroupSpace) -> GroupSpace {
-        space.with_default_rgb(self.resources.doc(), || {
-            self.resources.device_space(ColorSpace::DeviceRgb)
+        space.with_default_rgb(self.stream.resources.doc(), || {
+            self.stream.resources.device_space(ColorSpace::DeviceRgb)
         })
     }
 
@@ -349,7 +350,7 @@ impl<'doc> PageRenderer<'doc> {
         match (&target.space, self.canvas_space()) {
             (CanvasSpace::Ink, CanvasSpace::Rgb(working)) => {
                 let group = target.profile.and_then(|id| {
-                    GroupInk::load(self.resources.doc(), id, self.group_press(working))
+                    GroupInk::load(self.stream.resources.doc(), id, self.group_press(working))
                 });
                 let (separator, space) = group
                     .map_or((Separator::Model, WorkingSpace::Srgb), |g| {
@@ -402,7 +403,7 @@ impl<'doc> PageRenderer<'doc> {
     fn ink_colour(&self) -> InkColour<'doc> {
         InkColour::of(
             &self.target.ink.separator,
-            self.resources.doc(),
+            self.stream.resources.doc(),
             self.colour_target(),
         )
     }
@@ -559,7 +560,7 @@ impl<'doc> PageRenderer<'doc> {
         let separator = self.separator(false);
         let colour = InkColour::of(
             &source.separator,
-            self.resources.doc(),
+            self.stream.resources.doc(),
             self.colour_target(),
         );
         let map = map.borrow();

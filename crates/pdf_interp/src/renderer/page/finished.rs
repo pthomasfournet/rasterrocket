@@ -75,7 +75,11 @@ impl<'doc> PageRenderer<'doc> {
         }
         let target = ColourTarget::new(ColourIntent::INITIAL, self.finish_space);
         InkFinish::Rgb {
-            colour: InkColour::of(&self.target.ink.separator, self.resources.doc(), target),
+            colour: InkColour::of(
+                &self.target.ink.separator,
+                self.stream.resources.doc(),
+                target,
+            ),
             space: self.finish_space,
         }
     }

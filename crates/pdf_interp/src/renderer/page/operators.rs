@@ -58,26 +58,27 @@ impl PageRenderer<'_> {
         match op {
             Operator::BeginOptionalContent(key) => {
                 let visible = self
+                    .stream
                     .resources
                     .property(key)
                     .is_none_or(|oc| self.oc_visible(&oc));
-                if !visible && !self.marked_content.hidden() {
+                if !visible && !self.stream.marked_content.hidden() {
                     self.trace_hidden(key);
                 }
-                self.marked_content.open(visible);
+                self.stream.marked_content.open(visible);
                 return;
             }
             Operator::BeginMarkedContent => {
-                self.marked_content.open(true);
+                self.stream.marked_content.open(true);
                 return;
             }
             Operator::EndMarkedContent => {
-                self.marked_content.close();
+                self.stream.marked_content.close();
                 return;
             }
             _ => {}
         }
-        if self.marked_content.hidden() {
+        if self.stream.marked_content.hidden() {
             return;
         }
         #[cfg(device_pages)]
@@ -154,7 +155,7 @@ impl PageRenderer<'_> {
                 self.gstate.current_mut().dash = (dashes.clone(), *phase);
             }
             Operator::SetExtGState(name) => {
-                if let Some(params) = self.resources.ext_gstate(name) {
+                if let Some(params) = self.stream.resources.ext_gstate(name) {
                     self.apply_ext_gstate(&params);
                 }
             }
@@ -178,7 +179,7 @@ impl PageRenderer<'_> {
                 // colour to the space's initial colour and clears any
                 // pattern.  The declared space interprets later `sc`/`scn`
                 // operands and an uncoloured pattern's tint (§8.7.3.3).
-                let cs = self.resources.color_space(name);
+                let cs = self.stream.resources.color_space(name);
                 let initial = cs.initial_components();
                 self.set_fill_colour(cs, &initial);
             }
@@ -203,7 +204,7 @@ impl PageRenderer<'_> {
             }
             Operator::SetStrokeColorSpace(name) => {
                 // Mirror of SetFillColorSpace; see comment above.
-                let cs = self.resources.color_space(name);
+                let cs = self.stream.resources.color_space(name);
                 let initial = cs.initial_components();
                 self.set_stroke_colour(cs, &initial);
             }
@@ -372,7 +373,7 @@ impl PageRenderer<'_> {
                 let key = super::image_memo::ImageMemo::inline_key(
                     self.target.canvas.kind().depth(),
                     target,
-                    self.resources.color_space_source(),
+                    self.stream.resources.color_space_source(),
                     params,
                     data,
                 );
@@ -387,12 +388,12 @@ impl PageRenderer<'_> {
                     self.blit_image(&decoded, None);
                     return;
                 }
-                let color_spaces = self.resources.color_space_dict();
+                let color_spaces = self.stream.resources.color_space_dict();
                 #[cfg(feature = "gpu-icc")]
                 let icc_counts = crate::resources::image::DeviceIccCounts::default();
                 let keep_tints = self.keeps_tints();
                 let mut ctx = crate::resources::image::ImageDecodeCtx {
-                    doc: self.resources.doc(),
+                    doc: self.stream.resources.doc(),
                     color_spaces,
                     tint_budget: Some(&self.tint_budget),
                     #[cfg(feature = "nvjpeg")]
@@ -489,11 +490,11 @@ impl PageRenderer<'_> {
     /// recorded as missing.
     fn set_text_state(&mut self, op: &Operator) {
         if let Operator::SetFont { name, .. } = op
-            && self.resources.font_entry(name).is_none()
+            && self.stream.resources.font_entry(name).is_none()
         {
             self.record_missing_font(name);
         }
-        let (font_cache, resources) = (&mut self.font_cache, &self.resources);
+        let (font_cache, resources) = (&mut self.font_cache, &self.stream.resources);
         let applied = self
             .gstate
             .current_mut()

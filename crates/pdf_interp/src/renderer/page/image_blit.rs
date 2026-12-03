@@ -291,7 +291,7 @@ impl PageRenderer<'_> {
         self.target
             .ink_map
             .borrow_mut()
-            .plan(self.resources.doc(), &tints.space, &separator)
+            .plan(self.stream.resources.doc(), &tints.space, &separator)
     }
 
     /// The bitmap images are sampled onto: this renderer's window of the

@@ -73,7 +73,7 @@ impl PageRenderer<'_> {
         backdrop: &[f64],
         transfer: Option<&pdf::Object>,
     ) -> Option<SoftMaskPlane> {
-        let form = self.resources.form_from_stream_id(group)?;
+        let form = self.stream.resources.form_from_stream_id(group)?;
         // A mask group yields mask values, not printed colorants, so it is
         // painted in its own space, whatever the page's canvas and working
         // space: its luminosity is that of its colours (ISO 32000-1
@@ -140,7 +140,7 @@ impl PageRenderer<'_> {
         self.canvas_swaps -= 1;
         self.gstate.restore();
 
-        let function = transfer.map(|f| Function::load(self.resources.doc(), f));
+        let function = transfer.map(|f| Function::load(self.stream.resources.doc(), f));
         let reduce = match (luminosity, cmyk) {
             (true, true) => Reduce::DeviceGray(mask_backdrop_ink(backdrop)),
             (true, false) => {
@@ -178,7 +178,7 @@ impl PageRenderer<'_> {
 
     /// The colour space of the mask group `group`, its `/Group /CS`.
     fn mask_group_space(&self, group: pdf::ObjectId) -> Option<colorspace::ColorSpace> {
-        let doc = self.resources.doc();
+        let doc = self.stream.resources.doc();
         doc.get_object(group).ok().and_then(|obj| {
             let group_dict = obj.as_stream()?.dict.get(b"Group")?;
             let cs = resolve_dict(doc, group_dict)?.get(b"CS")?.clone();
@@ -192,7 +192,7 @@ impl PageRenderer<'_> {
     /// `BC`'s component count reads `BC` by its count (see
     /// [`backdrop_rgb`]).
     fn mask_backdrop_rgb(&self, space: Option<&colorspace::ColorSpace>, bc: &[f64]) -> Srgb {
-        let doc = self.resources.doc();
+        let doc = self.stream.resources.doc();
         match space {
             Some(space) if !bc.is_empty() && space.ncomponents() == bc.len() => {
                 let target = crate::ColourTarget::new(

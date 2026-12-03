@@ -74,8 +74,8 @@ impl PageRenderer<'_> {
         // The CharProcs resolve their named resources in the font's own
         // `/Resources` when it has them, else in the resources in effect.
         let parent_resources = t3.resources.map(|id| {
-            let child = self.resources.for_context(id);
-            std::mem::replace(&mut self.resources, child)
+            let child = self.stream.resources.for_context(id);
+            std::mem::replace(&mut self.stream.resources, child)
         });
         // The CharProc's glyph space maps to text space through
         // `FontMatrix × [Tfs×Th 0 0 Tfs 0 Ts]` (PDF §9.4.4 with §9.6.5's
@@ -111,7 +111,7 @@ impl PageRenderer<'_> {
             tm = translate_text_x(tm, tx_adv);
         }
         if let Some(parent) = parent_resources {
-            self.resources = parent;
+            self.stream.resources = parent;
         }
 
         // Write updated text matrix back.
@@ -122,7 +122,7 @@ impl PageRenderer<'_> {
     /// glyph-to-device matrix `charproc_ctm`, in a graphics state saved
     /// around it.
     fn paint_type3_glyph(&mut self, byte: u8, glyph: &Type3Glyph, charproc_ctm: [f64; 6]) {
-        if self.form_depth >= MAX_FORM_DEPTH {
+        if self.stream.form_depth >= MAX_FORM_DEPTH {
             log::warn!(
                 "rasterrocket-interp: Type 3 CharProc depth {MAX_FORM_DEPTH} exceeded — \
                  glyph 0x{byte:02X} not painted (text position still advances)"
@@ -130,7 +130,7 @@ impl PageRenderer<'_> {
             return;
         }
         self.gstate.save();
-        self.form_depth += 1;
+        self.stream.form_depth += 1;
         self.gstate.current_mut().ctm = charproc_ctm;
         // Reset text state inside charproc (PDF §9.6.5 — charproc is a
         // fresh graphics state, not a text object).
@@ -138,7 +138,7 @@ impl PageRenderer<'_> {
 
         self.without_glyph_census(|r| r.without_trace(|r| r.execute_content_stream(&glyph.ops)));
 
-        self.form_depth -= 1;
+        self.stream.form_depth -= 1;
         self.gstate.restore();
     }
 
@@ -167,7 +167,7 @@ impl PageRenderer<'_> {
         if gs.fill_pattern.is_some() || gs.fill_alpha != 255 || gs.blend_mode != BlendMode::Normal {
             return false;
         }
-        if self.form_depth >= MAX_FORM_DEPTH {
+        if self.stream.form_depth >= MAX_FORM_DEPTH {
             return false;
         }
         let [m0, m1, m2, m3, tx, ty] = charproc_ctm;
@@ -244,10 +244,10 @@ impl PageRenderer<'_> {
         frame: &GlyphFrame,
     ) -> Option<CachedGlyph> {
         let (width, height) = (frame.width, frame.height);
-        let context = self.resources.resource_context_id();
+        let context = self.stream.resources.resource_context_id();
         let mut child = self.try_child(CanvasKind::Rgb, width, height, context)?;
-        child.form_depth = self.form_depth + 1;
-        child.resources = self.resources.inherited();
+        child.stream.form_depth = self.stream.form_depth + 1;
+        child.stream.resources = self.stream.resources.inherited();
         child.gstate.current_mut().ctm = frame.child_ctm;
         child.execute(&glyph.ops);
         child.fold_child_into(self);
@@ -438,7 +438,8 @@ mod tests {
         )
         .unwrap();
         let mut renderer = PageRenderer::new(32, 32, &doc, (4, 0));
-        renderer.resources = renderer
+        renderer.stream.resources = renderer
+            .stream
             .resources
             .with_resources((0, 0), resources.as_dict().unwrap());
         renderer.execute(&crate::content::parse(b"BT /T 16 Tf 4 4 Td (A) Tj ET"));

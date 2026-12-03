@@ -467,7 +467,7 @@ impl PageRenderer<'_> {
     /// drawn (see [`Self::record_intent`]).  A cell not yet run on the
     /// page runs once on a one-pixel canvas to find them.
     pub(super) fn record_cell_intents(&mut self, name: &[u8]) {
-        if self.pattern_depth >= MAX_PATTERN_DEPTH {
+        if self.stream.pattern_depth >= MAX_PATTERN_DEPTH {
             return;
         }
         let Some(tiling) = self.memo_tiling_cell(name) else {
@@ -479,9 +479,9 @@ impl PageRenderer<'_> {
             else {
                 return;
             };
-            child.pattern_depth = self.pattern_depth.saturating_add(1);
+            child.stream.pattern_depth = self.stream.pattern_depth.saturating_add(1);
             if !tiling.desc.has_own_resources {
-                child.resources = self.resources.inherited();
+                child.stream.resources = self.stream.resources.inherited();
             }
             child.execute_content_stream(&tiling.ops);
             child.fold_budget_into(self);
@@ -548,7 +548,7 @@ impl PageRenderer<'_> {
         // above its parent's (see `render_cells`), so the cap bounds the
         // recursion of a pattern whose content paints with a pattern,
         // itself included.
-        if self.pattern_depth >= MAX_PATTERN_DEPTH {
+        if self.stream.pattern_depth >= MAX_PATTERN_DEPTH {
             log::warn!(
                 "rasterrocket-interp: Pattern /{} nesting depth {MAX_PATTERN_DEPTH} exceeded — skipping",
                 String::from_utf8_lossy(name),
@@ -567,7 +567,7 @@ impl PageRenderer<'_> {
             && !gs.fill_pattern_components.is_empty()
         {
             Some(resolve_pattern_tint(
-                self.resources.doc(),
+                self.stream.resources.doc(),
                 self.colour_target(),
                 &gs.fill_color_space,
                 &gs.fill_pattern_components,
@@ -582,7 +582,7 @@ impl PageRenderer<'_> {
         // device pixels: the lattice is placed there, and moved onto the
         // window by whole pixels last, so a window stamps the cells where
         // the page does.
-        let pat_ctm = ctm_multiply(&desc.matrix, &self.pattern_ctm);
+        let pat_ctm = ctm_multiply(&desc.matrix, &self.stream.pattern_ctm);
         let device = flip_y(&pat_ctm, f64::from(self.page_height));
         let geometry = match CellGeometry::new(&device, desc) {
             Ok(geometry) => geometry,
@@ -605,7 +605,7 @@ impl PageRenderer<'_> {
             desc.stream_id,
             &device,
             tint.as_ref(),
-            (!desc.has_own_resources).then(|| self.resources.identity()),
+            (!desc.has_own_resources).then(|| self.stream.resources.identity()),
             (kind, self.target.space, &self.target.ink),
         );
         match kind {
@@ -820,7 +820,7 @@ impl PageRenderer<'_> {
         // and deadline, which the parent cannot check while the cell runs.
         let mut child = self.try_child(P::KIND, width, height, desc.stream_id)?;
         // One level deeper, bounded by MAX_PATTERN_DEPTH.
-        child.pattern_depth = self.pattern_depth.saturating_add(1);
+        child.stream.pattern_depth = self.stream.pattern_depth.saturating_add(1);
         if self.simulates_overprint()
             && let Err(e) = child.target.canvas.track_painted()
         {
@@ -831,12 +831,12 @@ impl PageRenderer<'_> {
         // A pattern without resources of its own inherits the resources in
         // effect, whichever dictionary they came from.
         if !desc.has_own_resources {
-            child.resources = self.resources.inherited();
+            child.stream.resources = self.stream.resources.inherited();
         }
 
         for placement in placements {
             let ctm = flip_y(placement, f64::from(height));
-            child.pattern_ctm = ctm;
+            child.stream.pattern_ctm = ctm;
             child.gstate.save();
             let gs = child.gstate.current_mut();
             gs.ctm = ctm;
@@ -989,7 +989,8 @@ mod tests {
         )
         .unwrap();
         let mut renderer = PageRenderer::new(8, 8, &doc, (4, 0));
-        renderer.resources = renderer
+        renderer.stream.resources = renderer
+            .stream
             .resources
             .with_resources((0, 0), resources.as_dict().unwrap());
         renderer.execute(&crate::content::parse(b"/Pattern cs /P scn 0 0 8 8 re f"));

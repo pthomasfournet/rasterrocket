@@ -2047,7 +2047,8 @@ fn a_form_is_kept_per_colour_space_dictionary() {
     };
     let (rgb, gray) = (set(b"7 0 R"), set(b"8 0 R"));
     let mut renderer = PageRenderer::new(8, 8, &doc, (4, 0));
-    renderer.resources = renderer
+    renderer.stream.resources = renderer
+        .stream
         .resources
         .with_resources((0, 0), rgb.as_dict().unwrap());
     renderer.execute(&crate::content::parse(b"/F Do /F Do"));
@@ -2056,7 +2057,8 @@ fn a_form_is_kept_per_colour_space_dictionary() {
         [0, 255, 0],
         "RGB under the first set"
     );
-    renderer.resources = renderer
+    renderer.stream.resources = renderer
+        .stream
         .resources
         .with_resources((0, 0), gray.as_dict().unwrap());
     renderer.execute(&crate::content::parse(b"/F Do /F Do"));
@@ -2071,7 +2073,8 @@ fn a_form_is_kept_per_colour_space_dictionary() {
     );
 
     // Two contexts naming one dictionary share the parse.
-    renderer.resources = renderer
+    renderer.stream.resources = renderer
+        .stream
         .resources
         .with_resources((1, 0), gray.as_dict().unwrap());
     renderer.execute(&crate::content::parse(b"/F Do"));
@@ -2764,16 +2767,16 @@ fn child_renderer_inherits_nesting() {
 
     let doc = empty_doc();
     let mut parent = PageRenderer::new(1, 1, &doc, (1, 0));
-    parent.form_depth = MAX_FORM_DEPTH - 1;
-    parent.active_forms = vec![(7, 0), (9, 0)];
-    parent.pattern_depth = 3;
+    parent.stream.form_depth = MAX_FORM_DEPTH - 1;
+    parent.stream.active_forms = vec![(7, 0), (9, 0)];
+    parent.stream.pattern_depth = 3;
 
     let child = parent
         .try_child(CanvasKind::Rgb, 4, 4, (1, 0))
         .expect("a 4×4 child canvas");
-    assert_eq!(child.form_depth, MAX_FORM_DEPTH - 1);
-    assert_eq!(child.active_forms, [(7, 0), (9, 0)]);
-    assert_eq!(child.pattern_depth, 3);
+    assert_eq!(child.stream.form_depth, MAX_FORM_DEPTH - 1);
+    assert_eq!(child.stream.active_forms, [(7, 0), (9, 0)]);
+    assert_eq!(child.stream.pattern_depth, 3);
 }
 
 /// A content stream executed as it is read paints what the same operators

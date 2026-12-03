@@ -62,7 +62,7 @@ const NO_VIEW: i64 = 1 << 5;
 ///
 /// Call this after `execute` and before `finish`.
 pub(super) fn render_annotations(renderer: &mut PageRenderer<'_>, page_id: ObjectId) {
-    let doc = renderer.resources.doc();
+    let doc = renderer.stream.resources.doc();
     let Ok(page_dict) = doc.get_dictionary(page_id) else {
         log::warn!(
             "rasterrocket-interp: render_annotations: page object ({}, {}) is not a dictionary — \
@@ -142,7 +142,7 @@ fn render_one_annotation(
     id: Option<ObjectId>,
     form: Option<&widget::AcroForm>,
 ) {
-    let doc = renderer.resources.doc();
+    let doc = renderer.stream.resources.doc();
     let flags = DictView::new(doc, annot).i64(b"F").unwrap_or(0);
     if !shown_for(flags, renderer.optional_content().purpose()) {
         return;
@@ -224,7 +224,7 @@ fn render_one_annotation(
         return;
     };
 
-    let Some(mut form) = renderer.resources.form_from_stream_id(stream_id) else {
+    let Some(mut form) = renderer.stream.resources.form_from_stream_id(stream_id) else {
         return;
     };
     form.matrix = ctm_multiply(
@@ -264,7 +264,7 @@ fn draw_synthesized(
         content: appearance.content,
         matrix,
         bbox: Some(appearance.bbox),
-        resources_id: id.unwrap_or_else(|| renderer.resources.resource_context_id()),
+        resources_id: id.unwrap_or_else(|| renderer.stream.resources.resource_context_id()),
         has_own_resources: false,
         transparency: None,
     };
@@ -336,10 +336,10 @@ fn with_resources<R>(
 ) -> R {
     // The default resources are no object's `/Resources`; object 0, which
     // no document defines, identifies them to the font cache.
-    let dr = renderer.resources.with_resources((0, 0), resources);
-    let page_resources = std::mem::replace(&mut renderer.resources, dr);
+    let dr = renderer.stream.resources.with_resources((0, 0), resources);
+    let page_resources = std::mem::replace(&mut renderer.stream.resources, dr);
     let result = f(renderer);
-    renderer.resources = page_resources;
+    renderer.stream.resources = page_resources;
     result
 }
 
@@ -352,7 +352,7 @@ fn draw_widget(
     rect: [f64; 4],
     id: Option<ObjectId>,
 ) {
-    let doc = renderer.resources.doc();
+    let doc = renderer.stream.resources.doc();
     let resources = widget::resources(doc, form, field);
     let (local, matrix) = rotated_box(rect, field.rotation());
     draw_text_appearance(renderer, &resources, id, None, |ts| {
@@ -404,7 +404,7 @@ fn draw_free_text(
     id: Option<ObjectId>,
     no_rotate_rect: Option<[f64; 4]>,
 ) {
-    let doc = renderer.resources.doc();
+    let doc = renderer.stream.resources.doc();
     let free_text = free_text::FreeText::of(doc, annot, rect, form);
     let resources = text::resources(
         doc,
@@ -425,7 +425,7 @@ fn draw_line(
     id: Option<ObjectId>,
     no_rotate_rect: Option<[f64; 4]>,
 ) {
-    let doc = renderer.resources.doc();
+    let doc = renderer.stream.resources.doc();
     let Some(line) = line::Line::of(doc, annot) else {
         return;
     };
