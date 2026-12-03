@@ -28,7 +28,7 @@
 //!   and Intel iGPU/discrete hardware.  Requires `libva.so.2` and `libva-drm.so.2`
 //!   at link time.
 
-#[cfg(any(feature = "gpu-deskew", feature = "nvjpeg2k"))]
+#[cfg(any(feature = "gpu-deskew", feature = "nvjpeg2k", feature = "nvjpeg"))]
 pub(crate) mod cuda;
 
 pub mod backend;

@@ -1,29 +1,9 @@
-//! The CUDA runtime and nvJPEG2000 surface the decoder calls: the types
-//! and constants of `nvjpeg2k.h` it uses, and the exception-safe shims.
+//! The nvJPEG2000 surface the decoder calls: the types and constants of
+//! `nvjpeg2k.h` it uses, and the exception-safe shims.
 
 use std::ffi::c_void;
 
 use crate::cuda::CUstream;
-
-// ── CUDA runtime API ──────────────────────────────────────────────────────────
-//
-// cudaMalloc / cudaFree are shared via crate::cuda::DeviceBuf.
-// cudaMemcpy2D is used directly here for D→H component copies.
-
-/// `cudaMemcpyDeviceToHost = 2` — direction flag for `cudaMemcpy2D`.
-pub(super) const CUDAMEMCPY_D2H: i32 = 2;
-
-unsafe extern "C" {
-    pub(super) fn cudaMemcpy2D(
-        dst: *mut c_void,
-        dpitch: usize,
-        src: *const c_void,
-        spitch: usize,
-        width: usize,
-        height: usize,
-        kind: i32,
-    ) -> i32;
-}
 
 // ── nvJPEG2000 FFI declarations ───────────────────────────────────────────────
 //

@@ -3,7 +3,7 @@
 //! Wraps the NVIDIA nvJPEG2000 library (installed at
 //! `/usr/lib/x86_64-linux-gnu/libnvjpeg2k/13/`) to decode JPEG 2000 bitstreams
 //! on the GPU, then copies the finished planar component planes back to host
-//! memory via `cudaMemcpy2D`.
+//! memory via `cuMemcpy2D`.
 //!
 //! PDF's `JPXDecode` filter embeds either raw `.j2k` codestreams or full JP2
 //! container files; `nvjpeg2kStreamParse` auto-detects both.
@@ -17,8 +17,8 @@
 //!
 //! | | nvJPEG | nvJPEG2000 |
 //! |---|---|---|
-//! | Output memory | Host pinned (`cuMemAllocHost`) | Device (`cudaMalloc`) |
-//! | Copy to host | `to_vec()` directly | `cudaMemcpy2D` per component |
+//! | Output memory | Host pinned (`cuMemAllocHost`) | Device (`cuMemAlloc`) |
+//! | Copy to host | `to_vec()` directly | `cuMemcpy2D` per component |
 //! | Image layout | Interleaved (RGBRGB…) | Planar — one ptr per component |
 //! | Handle create | `nvjpegCreateEx(backend, …)` | `nvjpeg2kCreateSimple` |
 //! | Backends | HARDWARE or DEFAULT | DEFAULT only |
@@ -40,17 +40,19 @@ use std::ptr;
 
 // ── CUDA driver API ───────────────────────────────────────────────────────────
 
+use cudarc::driver::sys::{self, CUmemorytype};
+
 use crate::cuda::{
-    CUstream, DeviceBuf, cuCtxSetCurrent, cuDevicePrimaryCtxRelease, cuStreamDestroy,
-    cuStreamSynchronize, init_primary_ctx_and_stream,
+    CUcontext, CUstream, DeviceBuf, code, init_primary_ctx_and_stream, release_primary,
+    set_current, stream_destroy, stream_synchronize,
 };
 
 mod ffi;
 
 use ffi::{
-    CUDAMEMCPY_D2H, NVJPEG2K_STATUS_BAD_JPEG, NVJPEG2K_STATUS_IMPLEMENTATION_NOT_SUPPORTED,
+    NVJPEG2K_STATUS_BAD_JPEG, NVJPEG2K_STATUS_IMPLEMENTATION_NOT_SUPPORTED,
     NVJPEG2K_STATUS_SUCCESS, NVJPEG2K_UINT8, NVJPEG2K_UINT16, Nvjpeg2kImage,
-    Nvjpeg2kImageComponentInfo, Nvjpeg2kImageInfo, cudaMemcpy2D, nvjpeg2k_shim_create_simple,
+    Nvjpeg2kImageComponentInfo, Nvjpeg2kImageInfo, nvjpeg2k_shim_create_simple,
     nvjpeg2k_shim_decode, nvjpeg2k_shim_decode_state_create, nvjpeg2k_shim_decode_state_destroy,
     nvjpeg2k_shim_destroy, nvjpeg2k_shim_stream_create, nvjpeg2k_shim_stream_destroy,
     nvjpeg2k_shim_stream_get_image_component_info, nvjpeg2k_shim_stream_get_image_info,
@@ -82,12 +84,8 @@ pub enum NvJpeg2kError {
     Nvjpeg2kStatus(i32),
     /// CUDA driver API error (`CUresult`).
     CudaError(i32),
-    /// CUDA runtime API error (`cudaError_t`).
-    ///
-    /// From `cudaMalloc` or `cudaMemcpy2D`.  Common codes (shared with driver):
-    /// - 2: `cudaErrorMemoryAllocation`
-    /// - 35: `cudaErrorInsufficientDriver`
-    /// - 100: `cudaErrorNoDevice`
+    /// An allocation of the decode's device buffers or their copy to the
+    /// host failed, with the driver's `CUresult` (2: out of memory).
     CudartError(i32),
     /// Component count is not 1 (Gray) or 3 (RGB); CMYK, Gray+Alpha, LAB, and
     /// N-channel images fall through to the CPU JPEG 2000 path.
@@ -143,7 +141,7 @@ impl std::fmt::Display for NvJpeg2kError {
                 };
                 write!(f, "CUDA driver error {code} ({name})")
             }
-            Self::CudartError(code) => write!(f, "CUDA runtime error {code}"),
+            Self::CudartError(code) => write!(f, "CUDA memory error {code}"),
             Self::UnsupportedComponents(n) => {
                 write!(
                     f,
@@ -450,7 +448,7 @@ impl NvJpeg2k {
                 .checked_mul(ci.component_height as usize)
                 .ok_or(NvJpeg2kError::Overflow)?;
             let buf = DeviceBuf::alloc(size).map_err(NvJpeg2kError::CudartError)?;
-            pixel_ptrs.push(buf.ptr);
+            pixel_ptrs.push(buf.ptr());
             pitches.push(pitch);
             dev_bufs.push(buf);
         }
@@ -486,7 +484,7 @@ impl NvJpeg2k {
         // been enqueued and could write into `dev_bufs` after we free them unless
         // we wait for the stream to drain.
         // SAFETY: cu_stream is valid.
-        let sync_code = unsafe { cuStreamSynchronize(cu_stream) };
+        let sync_code = unsafe { stream_synchronize(cu_stream) };
 
         if status != NVJPEG2K_STATUS_SUCCESS {
             // Decode failed.  Report any additional stream sync failure via the
@@ -549,24 +547,33 @@ impl NvJpeg2k {
             let pitch = cw * size_of::<S>();
             let mut host = vec![S::zeroed(); plane_len];
 
-            // SAFETY: buf.ptr is valid device memory of exactly pitch*ch bytes,
+            let copy = sys::CUDA_MEMCPY2D {
+                srcXInBytes: 0,
+                srcY: 0,
+                srcMemoryType: CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                srcHost: ptr::null(),
+                srcDevice: buf.dptr,
+                srcArray: ptr::null_mut(),
+                srcPitch: pitch, // the pitch nvjpeg2k was told to use
+                dstXInBytes: 0,
+                dstY: 0,
+                dstMemoryType: CUmemorytype::CU_MEMORYTYPE_HOST,
+                dstHost: host.as_mut_ptr().cast::<c_void>(),
+                dstDevice: 0,
+                dstArray: ptr::null_mut(),
+                dstPitch: pitch, // host, tightly packed
+                WidthInBytes: pitch,
+                Height: ch,
+            };
+            // SAFETY: buf.dptr is valid device memory of exactly pitch*ch bytes,
             // allocated in Phase 3 and written by nvjpeg2kDecode.
             // host.as_mut_ptr() is valid for plane_len samples == pitch*ch bytes.
-            // The CUDA stream was synchronised by cuStreamSynchronize in decode()
-            // immediately before this function is called — the GPU write is complete.
-            let code = unsafe {
-                cudaMemcpy2D(
-                    host.as_mut_ptr().cast::<c_void>(),
-                    pitch, // destination pitch (host, tightly packed)
-                    buf.ptr.cast::<c_void>(),
-                    pitch, // source pitch (the pitch we told nvjpeg2k to use)
-                    pitch, // width in bytes to copy per row
-                    ch,    // number of rows
-                    CUDAMEMCPY_D2H,
-                )
-            };
-            if code != 0 {
-                return Err(NvJpeg2kError::CudartError(code));
+            // The CUDA stream was synchronised in decode() immediately before
+            // this function is called — the GPU write is complete.  The copy
+            // is synchronous with respect to the host.
+            let r = code(unsafe { sys::cuMemcpy2D_v2(&raw const copy) });
+            if r != 0 {
+                return Err(NvJpeg2kError::CudartError(r));
             }
             host_planes.push(host);
         }
@@ -657,7 +664,7 @@ pub struct NvJpeg2kDecoder {
     /// Raw CUDA device handle (i32 ordinal).
     device: i32,
     /// Retained primary context for `device`.
-    cu_ctx: *mut c_void,
+    cu_ctx: CUcontext,
     /// CUDA stream created in `cu_ctx`.
     stream: CUstream,
 }
@@ -696,9 +703,9 @@ impl NvJpeg2kDecoder {
             // Rebind context first: nvjpeg2kCreateSimple may have pushed its own
             // internal context, leaving the primary context no longer current.
             unsafe {
-                let _ = cuCtxSetCurrent(init.cu_ctx);
-                let _ = cuStreamDestroy(init.stream);
-                let _ = cuDevicePrimaryCtxRelease(init.device);
+                let _ = set_current(init.cu_ctx);
+                let _ = stream_destroy(init.stream);
+                let _ = release_primary(init.device);
             }
         })?;
 
@@ -725,7 +732,7 @@ impl NvJpeg2kDecoder {
     /// - [`NvJpeg2kError::UnsupportedComponents`] or
     ///   [`NvJpeg2kError::SubSampledComponents`] if the image geometry is not
     ///   supported by the GPU path (falls back to CPU at the call site).
-    /// - [`NvJpeg2kError::CudartError`] if `cudaMemcpy2D` fails during D→H copy.
+    /// - [`NvJpeg2kError::CudartError`] if the D→H copy fails.
     pub fn decode_sync(&mut self, data: &[u8]) -> Result<DecodedJpeg2k> {
         self.decode_sync_as(data)
     }
@@ -745,13 +752,13 @@ impl NvJpeg2kDecoder {
     fn decode_sync_as<S: Jpeg2kSample>(&mut self, data: &[u8]) -> Result<DecodedJpeg2k<S>> {
         // Rebind primary context — necessary when called across thread-pool threads.
         // SAFETY: cu_ctx is valid for the lifetime of this struct.
-        let r = unsafe { cuCtxSetCurrent(self.cu_ctx) };
+        let r = unsafe { set_current(self.cu_ctx) };
         if r != 0 {
             return Err(NvJpeg2kError::CudaError(r));
         }
 
         // decode() handles both the async GPU work and the stream synchronise
-        // internally (sync is required before cudaMemcpy2D).
+        // internally (sync is required before the copy to the host).
         self.dec.decode(data, self.stream)
     }
 }
@@ -764,18 +771,18 @@ impl Drop for NvJpeg2kDecoder {
         // SAFETY: cu_ctx is valid; we hold the primary-context retain.
         unsafe {
             // 1. Bind context so CUDA calls below land in the right context.
-            let _ = cuCtxSetCurrent(self.cu_ctx);
+            let _ = set_current(self.cu_ctx);
 
             // 2. Destroy nvJPEG2000 handle/state/stream (ManuallyDrop — runs Drop<NvJpeg2k>).
             ManuallyDrop::drop(&mut self.dec);
 
             // 3. Destroy the CUDA stream.
             if !self.stream.is_null() {
-                let _ = cuStreamDestroy(self.stream);
+                let _ = stream_destroy(self.stream);
             }
 
             // 4. Release our retain of the primary context.
-            let _ = cuDevicePrimaryCtxRelease(self.device);
+            let _ = release_primary(self.device);
         }
     }
 }

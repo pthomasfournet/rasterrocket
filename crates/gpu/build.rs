@@ -321,22 +321,20 @@ fn main() {
         );
     }
 
+    // The CUDA driver library (libcuda) is not linked: every driver call
+    // goes through cudarc, which loads it at run time.
+
     // nvJPEG: libnvjpeg.so ships with the CUDA toolkit.
-    // On Linux this is provided by the NVIDIA driver, typically at
-    // /usr/lib/x86_64-linux-gnu/libcuda.so.1 (driver-managed symlink).
     if env::var("CARGO_FEATURE_NVJPEG").is_ok() {
         link_lib_in_dir(&cuda_lib_dirs, "nvjpeg", "nvjpeg");
-        println!("cargo:rustc-link-lib=dylib=cuda");
     }
 
     // nvJPEG2000: libnvjpeg2k.so lives in a non-standard path (not in the CUDA
-    // toolkit tree) and requires cudart for cudaMalloc / cudaMemcpy2D.
+    // toolkit tree).  cudart is the runtime the library uses, which the
+    // decoder initialises (`cudaFree(NULL)`).
     if env::var("CARGO_FEATURE_NVJPEG2K").is_ok() {
         link_lib_in_dir(&nvjpeg2k_lib_dirs(&cuda_lib_dirs), "nvjpeg2k", "nvjpeg2k");
-        // cudart provides cudaMalloc / cudaFree / cudaMemcpy2D (runtime API).
         link_lib_in_dir(&cuda_lib_dirs, "cudart", "nvjpeg2k");
-        // cuStreamSynchronize / cuCtxSetCurrent live in libcuda.so (driver).
-        println!("cargo:rustc-link-lib=dylib=cuda");
 
         // Compile the C++ exception-boundary shim.  nvjpeg2k throws C++
         // exceptions on malformed codestreams; those cannot propagate through
@@ -373,14 +371,12 @@ fn main() {
     }
 
     // GPU deskew: CUDA NPP geometry library (nppiRotate_8u_C1R_Ctx lives in
-    // libnppig, which needs NPP's core library libnppc).  cudart and the
-    // driver are also required for cudaMemcpyAsync, the device attributes
-    // the NPP stream context is filled from, and cuStreamSynchronize.
+    // libnppig, which needs NPP's core library libnppc), and cudart, the
+    // runtime NPP uses, which the rotator initialises (`cudaFree(NULL)`).
     if env::var("CARGO_FEATURE_GPU_DESKEW").is_ok() {
         for lib in ["nppig", "nppc", "cudart"] {
             link_lib_in_dir(&cuda_lib_dirs, lib, "gpu-deskew");
         }
-        println!("cargo:rustc-link-lib=dylib=cuda");
     }
 
     // Allow `cfg(ptx_placeholder)` so `GpuCtx::init` can short-circuit
