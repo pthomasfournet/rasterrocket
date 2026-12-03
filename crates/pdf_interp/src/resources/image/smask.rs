@@ -260,6 +260,7 @@ fn decode_mask_stream(
         None,
     )
     .map(|decoded| decoded.image)
+    .map_err(String::from)
 }
 
 /// A mask buffer that could not be allocated.

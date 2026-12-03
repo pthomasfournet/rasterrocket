@@ -7,16 +7,28 @@ use pdf::{Document, Object};
 
 use crate::resources::image::Bilevel;
 use crate::resources::image::colorspace::{Layout, Samples};
+use crate::resources::image::error::{Codec, DecodeError};
 
 // ── JBIG2Decode ──────────────────────────────────────────────────────────────
 
-/// The decoded `JBIG2Globals` stream of a document; `None` inside for one
-/// that is unreadable, which an image is decoded without.
-struct Jbig2Globals(Option<hayro_jbig2::Globals>);
+/// The decoded `JBIG2Globals` stream of a document.
+enum Jbig2Globals {
+    /// The stream's segments.
+    Parsed(hayro_jbig2::Globals),
+    /// A stream that cannot be read, which an image is decoded without.
+    Unreadable,
+    /// A stream whose segments do not parse, which fails the image: the
+    /// parser's error.
+    Malformed(String),
+}
 
 impl pdf::Derived for Jbig2Globals {
     fn heap_bytes(&self) -> usize {
-        self.0.as_ref().map_or(0, hayro_jbig2::Globals::heap_bytes)
+        match self {
+            Self::Parsed(g) => g.heap_bytes(),
+            Self::Unreadable => 0,
+            Self::Malformed(why) => why.capacity(),
+        }
     }
 }
 
@@ -30,6 +42,13 @@ impl pdf::Derived for Jbig2Globals {
 /// grayscale images) or 0x00 = paint, 0xFF = transparent (for `ImageMask`).
 /// JBIG2 convention is 0 = white, 1 = black, inverted here to the image
 /// pipeline's convention.
+///
+/// # Errors
+/// [`DecodeError::Codec`] for a stream, or a `JBIG2Globals` stream, that
+/// does not parse or decode, or decodes to a bitmap of other dimensions
+/// than its page header's; [`DecodeError::OverBudget`] for a page over the
+/// decode budget; [`DecodeError::Allocation`] when the samples cannot be
+/// allocated.
 pub(in crate::resources::image) fn decode_jbig2(
     doc: &Document,
     data: &[u8],
@@ -37,7 +56,7 @@ pub(in crate::resources::image) fn decode_jbig2(
     height: u32,
     is_mask: bool,
     parms: Option<&Object>,
-) -> Option<Samples> {
+) -> Result<Samples, DecodeError> {
     // Resolve the optional JBIG2Globals stream from DecodeParms.  Its
     // segments are decoded once per document and shared by every image
     // that refers to the stream.
@@ -47,22 +66,19 @@ pub(in crate::resources::image) fn decode_jbig2(
         .and_then(|d| d.get(b"JBIG2Globals"))
     {
         None => None,
-        // `Some(None)` is an unreadable globals stream, which the image is
-        // decoded without; `None` is a globals stream that fails to parse,
-        // which fails the image.
-        Some(&Object::Reference(id)) => Some(doc.derived(id, || {
+        Some(&Object::Reference(id)) => doc.derived(id, || {
             let Some(g_bytes) = doc
                 .get_object(id)
                 .ok()
                 .and_then(|g| g.as_stream()?.decompressed_content().ok())
             else {
-                return Some(Jbig2Globals(None));
+                return Some(Jbig2Globals::Unreadable);
             };
-            hayro_jbig2::Globals::new(&g_bytes, &settings)
-                .map_err(|e| log::warn!("image: JBIG2Decode globals parse error: {e}"))
-                .ok()
-                .map(|g| Jbig2Globals(Some(g)))
-        })?),
+            Some(match hayro_jbig2::Globals::new(&g_bytes, &settings) {
+                Ok(g) => Jbig2Globals::Parsed(g),
+                Err(e) => Jbig2Globals::Malformed(e.to_string()),
+            })
+        }),
         Some(_) => {
             // PDF spec requires JBIG2Globals to be an indirect reference to
             // a stream object; any other form is malformed.
@@ -73,13 +89,18 @@ pub(in crate::resources::image) fn decode_jbig2(
             None
         }
     };
-    let img = hayro_jbig2::Page::new_embedded(
-        data,
-        globals.as_deref().and_then(|g| g.0.as_ref()),
-        &settings,
-    )
-    .map_err(|e| log::warn!("image: JBIG2Decode parse error: {e}"))
-    .ok()?;
+    let globals = match globals.as_deref() {
+        Some(Jbig2Globals::Parsed(g)) => Some(g),
+        Some(Jbig2Globals::Malformed(why)) => {
+            return Err(DecodeError::codec(
+                Codec::Jbig2,
+                format!("JBIG2Globals parse error: {why}"),
+            ));
+        }
+        Some(Jbig2Globals::Unreadable) | None => None,
+    };
+    let img = hayro_jbig2::Page::new_embedded(data, globals, &settings)
+        .map_err(|e| DecodeError::codec(Codec::Jbig2, format!("parse error: {e}")))?;
 
     let jw = img.width();
     let jh = img.height();
@@ -93,27 +114,26 @@ pub(in crate::resources::image) fn decode_jbig2(
 
     // The page size of the stream, not the dictionary's, sizes the
     // decoder's bitmap and the collected samples.
-    if let Err(e) = crate::resources::image::decode_budget(jw, jh, 1) {
-        log::warn!("image: JBIG2Decode page {e}");
-        return None;
-    }
+    crate::resources::image::decode_budget(jw, jh, 1)
+        .map_err(|e| DecodeError::OverBudget(format!("JBIG2Decode page {e}")))?;
     let mut ctx = hayro_jbig2::DecoderContext::default();
     let bitmap = img
         .decode(&mut ctx)
-        .map_err(|e| log::warn!("image: JBIG2Decode decode error: {e}"))
-        .ok()?;
+        .map_err(|e| DecodeError::codec(Codec::Jbig2, format!("decode error: {e}")))?;
     if (bitmap.width(), bitmap.height()) != (jw, jh) {
-        log::warn!(
-            "image: JBIG2Decode produced a {}×{} bitmap, expected {jw}×{jh} — skipping",
-            bitmap.width(),
-            bitmap.height()
-        );
-        return None;
+        return Err(DecodeError::codec(
+            Codec::Jbig2,
+            format!(
+                "produced a {}×{} bitmap, expected {jw}×{jh}",
+                bitmap.width(),
+                bitmap.height()
+            ),
+        ));
     }
     // Both output conventions share one polarity: `ImageColorSpace::Gray`
     // (0x00 = black) and `ImageColorSpace::Mask` (0x00 = paint) take JBIG2
     // black (1) to 0x00 and white (0) to 0xFF.
-    let mut bits = Bilevel::new(jw, jh, 0x00, 0xFF)?;
+    let mut bits = Bilevel::new(jw, jh, 0x00, 0xFF).ok_or(DecodeError::Allocation)?;
     for (y, row) in bitmap.rows().enumerate() {
         pack_row(row, jw, bits.row_mut(y));
     }
@@ -123,7 +143,7 @@ pub(in crate::resources::image) fn decode_jbig2(
     } else {
         Layout::Color(1)
     };
-    Some(Samples::bilevel(layout, bits))
+    Ok(Samples::bilevel(layout, bits))
 }
 
 /// Pack a JBIG2 row (32-bit words, first pixel in the most significant
@@ -197,15 +217,25 @@ mod tests {
     }
 
     #[test]
-    fn jbig2_decode_invalid_data_returns_none() {
-        // Corrupt/empty JBIG2 data must not panic — it must return None.
+    fn jbig2_decode_invalid_data_fails() {
+        // Corrupt JBIG2 data fails with the codec's cause, without a panic.
         let doc = crate::test_helpers::empty_doc();
         let result = decode_jbig2(&doc, b"\x00\x01\x02\x03", 4, 4, false, None);
-        assert!(result.is_none());
+        assert!(
+            matches!(
+                result,
+                Err(DecodeError::Codec {
+                    codec: Codec::Jbig2,
+                    ..
+                })
+            ),
+            "{:?}",
+            result.err()
+        );
     }
 
     #[test]
-    fn jbig2_decode_oversized_page_returns_none() {
+    fn jbig2_decode_oversized_page_fails() {
         // A page information segment declaring a 2^32 × 2^28 page: the
         // decoder rejects the bitmap, and no buffer of the declared size is
         // reserved before it does.
@@ -221,11 +251,11 @@ mod tests {
         data.extend_from_slice(&[0; 8]); // resolutions unknown
         data.extend_from_slice(&[0x00, 0x00, 0x00]); // flags, striping
         let doc = crate::test_helpers::empty_doc();
-        assert!(decode_jbig2(&doc, &data, 4, 4, false, None).is_none());
+        assert!(decode_jbig2(&doc, &data, 4, 4, false, None).is_err());
     }
 
     #[test]
-    fn jbig2_page_over_the_decode_budget_returns_none() {
+    fn jbig2_page_over_the_decode_budget_fails() {
         // A 65 535 × 65 535 page, within the decoder's limits but 4 GiB of
         // samples, under a dictionary that declares 4 × 4: the stream's
         // page size is held to the budget before the decoder allocates.
@@ -241,6 +271,11 @@ mod tests {
         data.extend_from_slice(&[0; 8]); // resolutions unknown
         data.extend_from_slice(&[0x00, 0x00, 0x00]); // flags, striping
         let doc = crate::test_helpers::empty_doc();
-        assert!(decode_jbig2(&doc, &data, 4, 4, false, None).is_none());
+        let result = decode_jbig2(&doc, &data, 4, 4, false, None);
+        assert!(
+            matches!(result, Err(DecodeError::OverBudget(_))),
+            "{:?}",
+            result.err()
+        );
     }
 }

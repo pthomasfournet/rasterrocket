@@ -4,6 +4,7 @@
 #[cfg(feature = "cache")]
 use crate::resources::image::ImageData;
 use crate::resources::image::colorspace::{Layout, Samples};
+use crate::resources::image::error::{Codec, DecodeError};
 
 #[cfg(test)]
 mod color_transform_tests;
@@ -40,6 +41,11 @@ use gpu::cache::{
 /// three components are YCbCr and four CMYK, the entry's defaults of 1 and
 /// 0, except that three components identified `R`, `G`, `B` with no JFIF
 /// segment are RGB.
+///
+/// # Errors
+/// [`DecodeError::Codec`] for a stream without a usable frame header, of
+/// a component count other than 1, 3 or 4, or that the decoder refuses;
+/// [`DecodeError::OverBudget`] for a frame over the decode budget.
 #[expect(
     clippy::too_many_lines,
     reason = "GPU dispatch paths (nvjpeg, vaapi) plus the CPU decode path are each short; \
@@ -66,7 +72,7 @@ pub(in crate::resources::image) fn decode_dct(
     ctx: &mut crate::resources::image::ImageDecodeCtx<'_>,
     color_transform: Option<bool>,
     #[cfg(feature = "cache")] cache_ctx: Option<&DctCacheCtx<'_>>,
-) -> Option<Samples> {
+) -> Result<Samples, DecodeError> {
     use zune_core::bytestream::ZCursor;
     use zune_core::colorspace::ColorSpace as ZColorSpace;
     use zune_core::options::DecoderOptions;
@@ -102,7 +108,7 @@ pub(in crate::resources::image) fn decode_dct(
     #[cfg(feature = "cache")]
     let cache_miss_hash: Option<ContentHash> = match cache_ctx {
         Some(ctx) => match try_decode_dct_cached_lookup(data, pdf_w, pdf_h, ctx) {
-            Ok(img) => return Some(img),
+            Ok(img) => return Ok(img),
             Err(hash) => Some(hash),
         },
         None => None,
@@ -136,7 +142,7 @@ pub(in crate::resources::image) fn decode_dct(
             && area_above_threshold
             && let Some(img) = decode_dct_gpu_path(data, pdf_w, pdf_h, dec)
         {
-            return Some(img);
+            return Ok(img);
         }
     }
 
@@ -158,30 +164,32 @@ pub(in crate::resources::image) fn decode_dct(
         }
         && let Some(img) = decode_dct_queue_path(data, pdf_w, pdf_h, handle)
     {
-        return Some(img);
+        return Ok(img);
     }
 
     // ── CPU path ──────────────────────────────────────────────────────────────
     let Some(sof) = jpeg_sof(data) else {
-        log::warn!("image: DCTDecode: not a valid JPEG stream");
-        return None;
+        return Err(DecodeError::codec(Codec::Dct, "not a valid JPEG stream"));
     };
     if stream::height_unknown(sof.height) {
         // The repair takes such a frame's height from `/Height` when the
         // widths agree; otherwise the line count, and with it the extent of
         // the image the page maps the samples onto, is unknown.
-        log::warn!(
-            "image: DCTDecode: frame height {:#06X} (unknown) and width {} differs from /Width {pdf_w}",
-            sof.height,
-            sof.width
-        );
-        return None;
+        return Err(DecodeError::codec(
+            Codec::Dct,
+            format!(
+                "frame height {:#06X} (unknown) and width {} differs from /Width {pdf_w}",
+                sof.height, sof.width
+            ),
+        ));
     }
     let components = match sof.components {
         n @ (1 | 3 | 4) => n,
         n => {
-            log::warn!("image: DCTDecode: unexpected component count {n}");
-            return None;
+            return Err(DecodeError::codec(
+                Codec::Dct,
+                format!("unexpected component count {n}"),
+            ));
         }
     };
     // The frame header's dimensions, not the dictionary's, size the decode,
@@ -190,10 +198,8 @@ pub(in crate::resources::image) fn decode_dct(
     // The coefficients a decoder holds whole (a progressive frame, a
     // sequential one coded in several scans) get what the samples leave.
     let (sof_w, sof_h) = (u32::from(sof.width), u32::from(sof.height));
-    if let Err(e) = crate::resources::image::decode_budget(sof_w, sof_h, usize::from(components)) {
-        log::warn!("image: DCTDecode: {e}");
-        return None;
-    }
+    crate::resources::image::decode_budget(sof_w, sof_h, usize::from(components))
+        .map_err(|e| DecodeError::OverBudget(format!("DCTDecode: {e}")))?;
     let coefficient_budget = crate::resources::image::MAX_DECODED_BYTES.saturating_sub(
         crate::resources::image::decoded_bytes(sof_w, sof_h, usize::from(components)),
     );
@@ -222,16 +228,14 @@ pub(in crate::resources::image) fn decode_dct(
     if components > 1 {
         decoder
             .decode_headers()
-            .map_err(|e| log::warn!("image: DCTDecode header error: {e}"))
-            .ok()?;
+            .map_err(|e| DecodeError::codec(Codec::Dct, format!("header error: {e}")))?;
         if decoder.adobe_transform().is_none()
             && let Some(input) =
                 color_transform.and_then(|transform| forced_input(components, transform))
         {
             decoder
                 .set_input_colorspace(input)
-                .map_err(|e| log::warn!("image: DCTDecode: /ColorTransform: {e}"))
-                .ok()?;
+                .map_err(|e| DecodeError::codec(Codec::Dct, format!("/ColorTransform: {e}")))?;
         }
     }
 
@@ -245,8 +249,7 @@ pub(in crate::resources::image) fn decode_dct(
 
     let mut pixels = decoder
         .decode()
-        .map_err(|e| log::warn!("image: DCTDecode decode error: {e}"))
-        .ok()?;
+        .map_err(|e| DecodeError::codec(Codec::Dct, format!("decode error: {e}")))?;
     let intact_rows = decoder.intact_rows();
     let partial = (intact_rows < usize::from(sof.height)).then(|| {
         format!(
@@ -259,16 +262,17 @@ pub(in crate::resources::image) fn decode_dct(
         ycck_to_adobe_cmyk(&mut pixels);
     }
 
-    let jpeg_info = decoder.info().or_else(|| {
-        log::warn!("image: DCTDecode: JPEG info unavailable after decode");
-        None
-    })?;
+    let jpeg_info = decoder
+        .info()
+        .ok_or_else(|| DecodeError::codec(Codec::Dct, "JPEG info unavailable after decode"))?;
     let jw = u32::from(jpeg_info.width);
     let jh = u32::from(jpeg_info.height);
 
     if jw == 0 || jh == 0 {
-        log::warn!("image: DCTDecode: JPEG reported zero dimensions {jw}×{jh}");
-        return None;
+        return Err(DecodeError::codec(
+            Codec::Dct,
+            format!("JPEG reported zero dimensions {jw}×{jh}"),
+        ));
     }
 
     // Validate the pixel buffer length against the dimensions used below.
@@ -278,12 +282,13 @@ pub(in crate::resources::image) fn decode_dct(
         .checked_mul(jh as usize)
         .and_then(|n| n.checked_mul(usize::from(components)));
     if expected_pixels.is_none_or(|e| pixels.len() < e) {
-        log::warn!(
-            "image: DCTDecode: pixel buffer length {} inconsistent with \
-             {jw}×{jh}×{components} — skipping",
-            pixels.len()
-        );
-        return None;
+        return Err(DecodeError::codec(
+            Codec::Dct,
+            format!(
+                "pixel buffer length {} inconsistent with {jw}×{jh}×{components}",
+                pixels.len()
+            ),
+        ));
     }
 
     if jw != pdf_w || jh != pdf_h {
@@ -297,7 +302,7 @@ pub(in crate::resources::image) fn decode_dct(
         // An incomplete decode is not cached: a later hit would draw it
         // without reporting that the page is incomplete.
         cpu.partial = partial;
-        return Some(cpu);
+        return Ok(cpu);
     }
 
     // Insert into the cache so the next render of this PDF
@@ -306,9 +311,9 @@ pub(in crate::resources::image) fn decode_dct(
     // the hash from the lookup-miss path to skip a second BLAKE3.
     #[cfg(feature = "cache")]
     if let (Some(ctx), Some(hash)) = (cache_ctx, cache_miss_hash) {
-        return Some(try_decode_dct_cached_insert(cpu, hash, ctx));
+        return Ok(try_decode_dct_cached_insert(cpu, hash, ctx));
     }
-    Some(cpu)
+    Ok(cpu)
 }
 
 /// The `/ColorTransform` entry of a `DCTDecode` filter's parameters `parms`

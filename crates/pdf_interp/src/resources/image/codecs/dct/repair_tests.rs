@@ -33,6 +33,7 @@ fn decode(data: &[u8], pdf_w: u32, pdf_h: u32) -> Option<Samples> {
         #[cfg(feature = "cache")]
         None,
     )
+    .ok()
 }
 
 fn pixels(s: &Samples) -> &[u8] {

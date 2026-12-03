@@ -16,6 +16,7 @@ use super::codecs::{
     JpxOptions, dct_color_transform, decode_ccitt, decode_dct, decode_jbig2, decode_jpx,
 };
 use super::colorspace::{ImageColour, KeySamples, Samples};
+use super::error::{Codec, DecodeError};
 use super::filters::{image_filter_chain, is_transport_filter, terminal_decode_parms};
 use super::raw::{apply_stencil_decode, decode_raw};
 use super::smask::{colour_key_mask, colour_key_mask_with};
@@ -105,13 +106,17 @@ pub(super) struct DecodedStream {
 /// `draw_size` is the device-pixel extent the image is drawn at, for a
 /// codec that can reconstruct at reduced resolution and for the device
 /// decoders that decline a reduced draw; `None` decodes in full.  `dct_cache` selects the device image cache entry of a
-/// `DCTDecode` stream.  The error string names the stage that failed.
+/// `DCTDecode` stream.
+///
+/// # Errors
+/// The [`DecodeError`] of the stage that failed: a transport filter, the
+/// codec, or the colour conversion.
 pub(super) fn decode_image_stream(
     ctx: &mut ImageDecodeCtx<'_>,
     src: &ImageStream<'_>,
     draw_size: Option<(u32, u32)>,
     #[cfg(feature = "cache")] dct_cache: Option<&super::codecs::DctCacheCtx<'_>>,
-) -> Result<DecodedStream, String> {
+) -> Result<DecodedStream, DecodeError> {
     let doc = ctx.doc;
     let dict = src.dict;
     let (w, h, is_mask) = (src.width, src.height, src.is_mask);
@@ -136,7 +141,7 @@ pub(super) fn decode_image_stream(
                 } else {
                     filter.unwrap_or_default().to_owned()
                 };
-                return Err(format!("{stage}: {e}"));
+                return Err(DecodeError::Transport { stage, cause: e });
             }
         }
     } else {
@@ -175,17 +180,15 @@ pub(super) fn decode_image_stream(
             let samples = decode_jpx(&input, w, h, draw_size, &opts, ctx.nvjpeg2k.as_mut());
             #[cfg(not(feature = "nvjpeg2k"))]
             let samples = decode_jpx(&input, w, h, draw_size, &opts);
-            Some(samples.map_err(|e| format!("JPXDecode: {e}"))?)
+            samples.map_err(|cause| DecodeError::Codec {
+                codec: Codec::Jpx,
+                cause,
+            })
         }
-        Some(other) => return Err(format!("unsupported filter {other:?}")),
+        Some(other) => return Err(DecodeError::UnsupportedFilter(other.to_owned())),
     };
 
-    let mut samples = decoded.ok_or_else(|| match filter {
-        Some(codec @ ("CCITTFaxDecode" | "DCTDecode" | "JPXDecode" | "JBIG2Decode")) => {
-            format!("{codec} decode failed")
-        }
-        _ => "raw/unfiltered decode failed".to_owned(),
-    })?;
+    let mut samples = decoded?;
     let image_filter = ImageFilter::from_filter_str(filter);
 
     // A codec's colour key is compared with its decoded samples; a raw
@@ -215,7 +218,7 @@ pub(super) fn decode_image_stream(
             #[cfg(feature = "gpu-icc")]
             &ctx.icc,
         )
-        .ok_or_else(|| "colour conversion failed".to_owned())?;
+        .ok_or(DecodeError::Conversion)?;
     image.filter = image_filter;
     Ok(DecodedStream {
         image,

@@ -50,6 +50,7 @@ pub(crate) mod bitpack;
 pub(crate) mod codecs;
 pub(crate) mod colorspace;
 pub(crate) mod dispatch;
+mod error;
 mod filters;
 #[cfg(feature = "gpu-icc")]
 pub(crate) mod icc_device;
@@ -109,7 +110,7 @@ pub(crate) mod fuzz_entry {
         is_mask: bool,
         parms: Option<&Object>,
     ) -> bool {
-        codecs::decode_ccitt(data, width, height, is_mask, parms).is_some()
+        codecs::decode_ccitt(data, width, height, is_mask, parms).is_ok()
     }
 
     /// Whether the stream decodes.
@@ -122,6 +123,6 @@ pub(crate) mod fuzz_entry {
         is_mask: bool,
         parms: Option<&Object>,
     ) -> bool {
-        codecs::decode_jbig2(doc, data, width, height, is_mask, parms).is_some()
+        codecs::decode_jbig2(doc, data, width, height, is_mask, parms).is_ok()
     }
 }

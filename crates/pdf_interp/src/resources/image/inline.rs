@@ -92,7 +92,7 @@ pub(crate) fn decode_inline_image(
             kept_tints: ctx.keep_tints,
             intent: ctx.target.intent.intent,
         }),
-        Err(e) => failed(e),
+        Err(e) => failed(e.into()),
     }
 }
 

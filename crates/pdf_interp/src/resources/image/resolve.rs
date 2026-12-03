@@ -117,9 +117,9 @@ pub fn resolve_image(
         dct_cache.as_ref(),
     ) {
         Ok(decoded) => (decoded.image, decoded.partial, decoded.tints),
-        Err(msg) => {
-            log::warn!("image: /{}: {msg}", String::from_utf8_lossy(name));
-            return ImageResolution::DecodeFailed(msg);
+        Err(e) => {
+            log::warn!("image: /{}: {e}", String::from_utf8_lossy(name));
+            return ImageResolution::DecodeFailed(e.into());
         }
     };
 

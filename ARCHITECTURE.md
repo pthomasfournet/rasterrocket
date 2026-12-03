@@ -777,6 +777,8 @@ resources/
     dispatch.rs      — filter chain → samples → colour conversion (images
                        and masks)
     raw.rs           — raw / Flate samples expanded to one byte each
+    error.rs         — DecodeError: why an image's samples were not decoded
+                       (transport filters, filter, depth, budget, codec)
     bitpack.rs       — 1/2/4/16-bpc expansion
     codecs/          — dct/, jpx/ (device.rs: the nvJPEG2000 path),
                        ccitt.rs, jbig2.rs; JPX decodes at
