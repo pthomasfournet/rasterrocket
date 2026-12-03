@@ -70,7 +70,7 @@ impl PageRenderer<'_> {
         let ImageData::Gpu(cached) = &img.data else {
             return None;
         };
-        let cache = &self.cache_state.as_ref()?.cache;
+        let cache = &self.devices.cache_state.as_ref()?.cache;
         let pixels = cache
             .download(cached)
             .map_err(|e| {
@@ -187,7 +187,7 @@ impl PageRenderer<'_> {
             )
         };
         let page = (self.width, self.height);
-        let Some(cache_state) = self.cache_state.as_mut() else {
+        let Some(cache_state) = self.devices.cache_state.as_mut() else {
             // Shouldn't happen: ImageData::Gpu only originates from a
             // wired-in cache.  Defensive check; cheap.
             return BlitOutcome::NotStarted;
@@ -202,7 +202,7 @@ impl PageRenderer<'_> {
             "a 16-bit canvas draws the host copy"
         );
         let rgb_transfer = transfer.as_deref().filter(|_| kind == CanvasKind::Rgb);
-        let gpu_ctx = self.gpu_ctx.as_deref();
+        let gpu_ctx = self.devices.gpu_ctx.as_deref();
         with_canvas!(&mut self.target.canvas, |bitmap| {
             let mut compositor = ImageCompositor::new(bitmap, &paint, separator);
             match kind {

@@ -627,11 +627,15 @@ renderer/
                        whole by a soft mask's group and an other-space group
     stream.rs        — StreamContext: the resources, pattern matrix, form and
                        pattern depths, active forms and marked content of the
-                       content stream being executed, replaced whole by a form
+                       content stream being executed, replaced whole by a form;
+                       with_resources runs a Type 3 glyph or an annotation's
+                       text in other resources and restores them
     shared.rs        — PageShared: the page-wide state every renderer of a
                        page carries (PageMemos, Watchdog, diagnostics, glyph
                        census, trace, warned operators, optional content);
-                       for_child / fold_child for cells and glyphs
+                       for_child / fold_child for cells and glyphs (the
+                       watchdog, image filter counts and the failures a
+                       child can produce fold into the page's)
     canvas.rs        — PageCanvas: an RGB or an ink (DeviceN8 / DeviceN16)
                        bitmap at 8 or 16 bits; with_canvas! dispatch;
                        InkPattern converts sRGB sources (shadings, tiling
@@ -673,7 +677,8 @@ renderer/
     diagnostics.rs   — PageDiagnostics, DevicePage, ImageFailure, RenderAbort
     text_census.rs   — GlyphCounts: shown glyphs by text rendering mode, or
                        by why a glyph cannot mark the page
-    devices.rs       — GPU decoders, kernels and image cache of a renderer
+    devices.rs       — Devices: the GPU decoders, compute backends and image
+                       cache a renderer holds (none on a child renderer)
     text.rs          — show_text: a string's glyph layout, by code or by
                        shaped run
     text_layout.rs   — glyph positions of a shown string and of its shaped

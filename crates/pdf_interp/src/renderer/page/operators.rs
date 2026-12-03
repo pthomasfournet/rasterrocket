@@ -399,22 +399,22 @@ impl PageRenderer<'_> {
                     color_spaces,
                     tint_budget: Some(&self.page.memos.tint),
                     #[cfg(feature = "nvjpeg")]
-                    nvjpeg: self.nvjpeg.as_mut(),
+                    nvjpeg: self.devices.nvjpeg.as_mut(),
                     #[cfg(feature = "vaapi")]
-                    vaapi: self.vaapi_jpeg_queue.as_ref(),
+                    vaapi: self.devices.vaapi_jpeg_queue.as_ref(),
                     #[cfg(feature = "nvjpeg2k")]
                     nvjpeg2k: crate::resources::image::DeviceJpx::new(
-                        &mut self.nvjpeg2k,
+                        &mut self.devices.nvjpeg2k,
                         None,
-                        self.nvjpeg2k_supply.jpx_threshold(),
+                        self.devices.nvjpeg2k_supply.jpx_threshold(),
                     ),
                     #[cfg(feature = "gpu-icc")]
                     icc: crate::resources::image::IccHandles {
-                        gpu_ctx: self.gpu_ctx.as_ref(),
+                        gpu_ctx: self.devices.gpu_ctx.as_ref(),
                         #[cfg(feature = "vulkan")]
-                        vk_backend: self.vk_backend.as_deref(),
+                        vk_backend: self.devices.vk_backend.as_deref(),
                         #[cfg(all(windows, feature = "d3d12"))]
-                        d3d12_backend: self.d3d12_backend.as_deref(),
+                        d3d12_backend: self.devices.d3d12_backend.as_deref(),
                         counts: Some(&icc_counts),
                     },
                     #[cfg(feature = "cache")]

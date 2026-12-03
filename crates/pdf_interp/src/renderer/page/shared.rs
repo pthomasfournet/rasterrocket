@@ -211,17 +211,25 @@ impl PageShared {
     }
 
     /// Fold the state of a finished child renderer into this one: its
-    /// watchdog consumption and breach, and its diagnostics, each image
-    /// failure, deep form, shading failure and missing font once.
+    /// watchdog consumption and breach, its image filter counts, and its
+    /// diagnostics, each image failure, deep form, shading failure and
+    /// missing font once.
     ///
-    /// A child's filter counts and source-resolution hint are measured in
-    /// the child's pixels, not the page's, and its glyphs are not counted;
-    /// the abort reason travels through the watchdog; the content
-    /// failures, form type, unsupported features, device page, output
-    /// intent and unslotted spots are set on the page's own renderer, or
-    /// from the ink map the child shares.
+    /// The diagnostics a child does not produce are not folded: its
+    /// source-resolution hint is measured against the child's own view,
+    /// one point per pixel of its canvas, not the page's box; its glyphs are not counted (its census is
+    /// [`Census::Uncounted`](text_census::Census::Uncounted)); the abort
+    /// reason travels through the watchdog; the dominant filter is derived
+    /// from the folded counts when the page finishes; the unslotted spots
+    /// come from the ink map the child shares; and the content failures,
+    /// form type, unsupported features, device page and output intent
+    /// describe the page's own content streams, document and paint
+    /// recording, and are set on the page's renderer alone.
     pub(super) fn fold_child(&mut self, child: &Self) {
         self.watchdog.fold(&child.watchdog);
+        for (count, &child_count) in self.filter_counts.iter_mut().zip(&child.filter_counts) {
+            *count = count.saturating_add(child_count);
+        }
         let PageDiagnostics {
             aborted: _,
             has_images,

@@ -71,48 +71,48 @@ impl PageRenderer<'_> {
         do_paint: bool,
         (mut census, mut glyph_trace): (Option<&mut GlyphCensus>, Option<&mut String>),
     ) {
-        // The CharProcs resolve their named resources in the font's own
-        // `/Resources` when it has them, else in the resources in effect.
-        let parent_resources = t3.resources.map(|id| {
-            let child = self.stream.resources.for_context(id);
-            std::mem::replace(&mut self.stream.resources, child)
-        });
         // The CharProc's glyph space maps to text space through
         // `FontMatrix × [Tfs×Th 0 0 Tfs 0 Ts]` (PDF §9.4.4 with §9.6.5's
         // `FontMatrix`).
         let text_space = [font_size * horiz_scaling, 0.0, 0.0, font_size, 0.0, rise];
         let glyph_to_text = ctm_multiply(&t3.font_matrix, &text_space);
-        for &byte in bytes {
-            if let Some(census) = census.as_deref_mut() {
-                census.glyph(&tm, t3.glyph(byte).is_some());
-            }
-            if let Some(out) = glyph_trace.as_deref_mut() {
-                let pen = text_to_device(&ctm, &tm, 0.0, rise, self.page_height);
-                let proc = t3.glyph(byte).map(|_| (u32::from(byte), false));
-                super::trace::push_glyph(out, u32::from(byte), proc, pen);
-            }
-            // A code without a CharProc paints nothing but advances by its
-            // width (PDF §9.4.4).
-            if let Some(glyph) = t3.glyph(byte)
-                && do_paint
-            {
-                let charproc_ctm = ctm_multiply(&ctm_multiply(&glyph_to_text, &tm), &ctm);
-                if !self.paint_type3_cached(font_key, byte, glyph, charproc_ctm) {
-                    self.paint_type3_glyph(byte, glyph, charproc_ctm);
+        // The CharProcs resolve their named resources in the font's own
+        // `/Resources` when it has them, else in the resources in effect.
+        let mut show = |r: &mut Self| {
+            for &byte in bytes {
+                if let Some(census) = census.as_deref_mut() {
+                    census.glyph(&tm, t3.glyph(byte).is_some());
                 }
-            }
+                if let Some(out) = glyph_trace.as_deref_mut() {
+                    let pen = text_to_device(&ctm, &tm, 0.0, rise, r.page_height);
+                    let proc = t3.glyph(byte).map(|_| (u32::from(byte), false));
+                    super::trace::push_glyph(out, u32::from(byte), proc, pen);
+                }
+                // A code without a CharProc paints nothing but advances by its
+                // width (PDF §9.4.4).
+                if let Some(glyph) = t3.glyph(byte)
+                    && do_paint
+                {
+                    let charproc_ctm = ctm_multiply(&ctm_multiply(&glyph_to_text, &tm), &ctm);
+                    if !r.paint_type3_cached(font_key, byte, glyph, charproc_ctm) {
+                        r.paint_type3_glyph(byte, glyph, charproc_ctm);
+                    }
+                }
 
-            // Advance the text matrix by the glyph width (PDF §9.4.4).
-            // Widths are in glyph space; `FontMatrix[0]` maps them to text
-            // space.
-            let width = t3.width(byte) * t3.font_matrix[0];
-            let extra = if byte == b' ' { word_spacing } else { 0.0 };
-            let tx_adv = glyph_advance(width, font_size, char_spacing, extra, horiz_scaling);
-            tm = translate_text_x(tm, tx_adv);
-        }
-        if let Some(parent) = parent_resources {
-            self.stream.resources = parent;
-        }
+                // Advance the text matrix by the glyph width (PDF §9.4.4).
+                // Widths are in glyph space; `FontMatrix[0]` maps them to text
+                // space.
+                let width = t3.width(byte) * t3.font_matrix[0];
+                let extra = if byte == b' ' { word_spacing } else { 0.0 };
+                let tx_adv = glyph_advance(width, font_size, char_spacing, extra, horiz_scaling);
+                tm = translate_text_x(tm, tx_adv);
+            }
+            tm
+        };
+        let tm = match t3.resources.map(|id| self.stream.resources.for_context(id)) {
+            Some(resources) => self.with_resources(resources, show),
+            None => show(self),
+        };
 
         // Write updated text matrix back.
         self.gstate.current_mut().text.text_matrix = tm;

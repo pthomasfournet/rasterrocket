@@ -347,16 +347,17 @@ fn draw_text_appearance<'doc>(
     let mut resources = std::borrow::Cow::Borrowed(resources);
     let mut characters = encoder::CharacterFonts::default();
     loop {
-        let page_resources = std::mem::replace(&mut renderer.stream.resources, set);
-        let mut ts = encoder::FontTypesetter::new(renderer, &characters);
-        let appearance = build(&mut ts);
-        let missing = ts.missing_characters();
-        if missing.is_empty()
-            && let Some(appearance) = appearance
-        {
-            draw_synthesized(renderer, appearance, id, no_rotate_rect);
-        }
-        renderer.stream.resources = page_resources;
+        let missing = renderer.with_resources(set, |renderer| {
+            let mut ts = encoder::FontTypesetter::new(renderer, &characters);
+            let appearance = build(&mut ts);
+            let missing = ts.missing_characters();
+            if missing.is_empty()
+                && let Some(appearance) = appearance
+            {
+                draw_synthesized(renderer, appearance, id, no_rotate_rect);
+            }
+            missing
+        });
         if missing.is_empty() {
             return;
         }

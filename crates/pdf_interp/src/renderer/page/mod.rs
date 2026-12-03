@@ -110,8 +110,8 @@ pub use band::PageState;
 use canvas::{CanvasKind, PageCanvas};
 #[cfg(device_pages)]
 pub use device_page::{DeviceFallback, DeviceRecording, device_page_ineligible};
-#[cfg(feature = "cache")]
-use devices::CacheState;
+#[cfg(gpu_devices)]
+use devices::Devices;
 pub(crate) use diagnostics::source_ppi;
 pub use diagnostics::{
     DevicePage, GlyphCounts, GroupSpaceApproximations, ImageFailure, PageDiagnostics, RenderAbort,
@@ -147,51 +147,6 @@ use super::gstate::{Ctm, GStateStack};
 use crate::PageGeometry;
 use crate::content::{Operator, Operators};
 use crate::separation::{CanvasRequest, InkSetup};
-#[cfg(any(feature = "gpu-icc", feature = "cache"))]
-use gpu::GpuCtx;
-#[cfg(feature = "vaapi")]
-use gpu::JpegQueueHandle;
-#[cfg(feature = "vulkan")]
-use gpu::backend::vulkan::VulkanBackend;
-#[cfg(feature = "nvjpeg")]
-use gpu::nvjpeg::NvJpegDecoder;
-#[cfg(feature = "nvjpeg2k")]
-use gpu::nvjpeg2k::NvJpeg2kDecoder;
-
-/// How a renderer obtains its GPU JPEG 2000 decoder and which decodes it
-/// offers it.
-#[cfg(feature = "nvjpeg2k")]
-#[derive(Clone, Copy)]
-enum Nvjpeg2kSupply {
-    /// The attached decoder, if any, is offered the draws
-    /// `PageRenderer::nvjpeg2k_offered` selects.
-    Attached,
-    /// The decoder is offered the draws `PageRenderer::nvjpeg2k_offered`
-    /// selects, and is obtained from the source, while it is `Some`, by
-    /// the first decode of theirs that uses it and finds none attached.
-    OnDemand(Option<crate::resources::image::Jpeg2kSource>),
-}
-
-#[cfg(feature = "nvjpeg2k")]
-impl Nvjpeg2kSupply {
-    /// The source a decode offered the decoder obtains it from: none when
-    /// it is attached.
-    const fn source(&mut self) -> Option<&mut Option<crate::resources::image::Jpeg2kSource>> {
-        match self {
-            Self::Attached => None,
-            Self::OnDemand(source) => Some(source),
-        }
-    }
-
-    /// The dispatch threshold of the decoder, in pixels.
-    fn jpx_threshold(&self) -> u32 {
-        use crate::resources::image::{JpxSupply, jpx_threshold};
-        jpx_threshold(match self {
-            Self::Attached => JpxSupply::Attached,
-            Self::OnDemand(_) => JpxSupply::OnDemand,
-        })
-    }
-}
 
 /// Identity CTM for passing to raster functions — coordinate transform is
 /// already baked into the path points by `to_device`.
@@ -409,47 +364,10 @@ pub struct PageRenderer<'doc> {
     /// one is refused.
     #[cfg(test)]
     max_snapshot_px: u64,
-    /// GPU-accelerated JPEG decoder, present when the `nvjpeg` feature is enabled
-    /// and a CUDA device is available.  `None` means CPU-only JPEG decode.
-    #[cfg(feature = "nvjpeg")]
-    nvjpeg: Option<NvJpegDecoder>,
-    /// VA-API JPEG decode queue handle (AMD/Intel iGPU), present when the
-    /// `vaapi` feature is enabled and the DRM render node is accessible.
-    ///
-    /// A [`JpegQueueHandle`] is a cheaply-cloneable sender to a single OS
-    /// thread that owns the `VapiJpegDecoder`.  All Rayon workers share the
-    /// same worker thread via cloned handles, eliminating Mesa driver contention.
-    #[cfg(feature = "vaapi")]
-    vaapi_jpeg_queue: Option<JpegQueueHandle>,
-    /// GPU-accelerated JPEG 2000 decoder, present when the `nvjpeg2k` feature is
-    /// enabled and a CUDA device is available.  `None` means CPU-only JPX decode.
-    #[cfg(feature = "nvjpeg2k")]
-    nvjpeg2k: Option<NvJpeg2kDecoder>,
-    /// Which decodes are offered [`Self::nvjpeg2k`], and how it is obtained.
-    #[cfg(feature = "nvjpeg2k")]
-    nvjpeg2k_supply: Nvjpeg2kSupply,
-    /// Shared CUDA context for ICC CMYK→RGB colour conversion and image
-    /// blits.  Present when the `gpu-icc` or `cache` feature is enabled.
-    #[cfg(any(feature = "gpu-icc", feature = "cache"))]
-    gpu_ctx: Option<Arc<GpuCtx>>,
-    /// Vulkan compute backend, attached when the session was opened with
-    /// [`BackendPolicy::ForceVulkan`]; the ICC CMYK→RGB CLUT then runs
-    /// on it, and the image cache, when attached, keeps its
-    /// slabs and runs its blits on the same device.  Such a session
-    /// initialises no CUDA context: `gpu_ctx` is `None` and no nvJPEG or
-    /// nvJPEG2000 decoder is built.
-    #[cfg(feature = "vulkan")]
-    vk_backend: Option<Arc<VulkanBackend>>,
-    /// Direct3D 12 compute backend, attached when the session was opened
-    /// with `ForceD3d12`; the ICC CMYK→RGB CLUT then runs on it.  Such a
-    /// session initialises no CUDA context or Vulkan device.
-    #[cfg(all(windows, feature = "d3d12"))]
-    d3d12_backend: Option<Arc<gpu::backend::d3d12::D3d12Backend>>,
-    /// Device-image-cache state.  `Some` only when the `cache` feature is
-    /// on AND a cache was wired in via [`Self::set_image_cache`];
-    /// `None` keeps the renderer fully CPU-resident.
-    #[cfg(feature = "cache")]
-    cache_state: Option<CacheState>,
+    /// The GPU decoders, compute backends and device image cache attached
+    /// to the renderer; none on a child renderer.
+    #[cfg(gpu_devices)]
+    devices: Devices,
     /// The page's paint commands while it is recorded for the device page
     /// raster instead of painted; see [`Self::record_for_device`].
     #[cfg(device_pages)]
@@ -741,22 +659,8 @@ impl<'doc> PageRenderer<'doc> {
             max_canvas_px: u64::MAX,
             #[cfg(test)]
             max_snapshot_px: u64::MAX,
-            #[cfg(feature = "nvjpeg")]
-            nvjpeg: None,
-            #[cfg(feature = "vaapi")]
-            vaapi_jpeg_queue: None,
-            #[cfg(feature = "nvjpeg2k")]
-            nvjpeg2k: None,
-            #[cfg(feature = "nvjpeg2k")]
-            nvjpeg2k_supply: Nvjpeg2kSupply::Attached,
-            #[cfg(any(feature = "gpu-icc", feature = "cache"))]
-            gpu_ctx: None,
-            #[cfg(feature = "vulkan")]
-            vk_backend: None,
-            #[cfg(all(windows, feature = "d3d12"))]
-            d3d12_backend: None,
-            #[cfg(feature = "cache")]
-            cache_state: None,
+            #[cfg(gpu_devices)]
+            devices: Devices::default(),
             #[cfg(device_pages)]
             device_page: None,
         };

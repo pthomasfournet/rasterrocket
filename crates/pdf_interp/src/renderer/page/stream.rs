@@ -94,4 +94,18 @@ impl<'doc> PageRenderer<'doc> {
     ) -> StreamContext<'doc> {
         std::mem::replace(&mut self.stream, stream)
     }
+
+    /// Run `f` with the names of what it executes resolved in `resources`,
+    /// the rest of the stream context unchanged, and the resources in
+    /// effect before restored afterwards.
+    pub(super) fn with_resources<T>(
+        &mut self,
+        resources: PageResources<'doc>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let outer = std::mem::replace(&mut self.stream.resources, resources);
+        let out = f(self);
+        self.stream.resources = outer;
+        out
+    }
 }

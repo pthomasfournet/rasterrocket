@@ -245,33 +245,33 @@ impl PageRenderer<'_> {
             color_spaces: self.stream.resources.color_space_dict(),
             tint_budget: Some(&self.page.memos.tint),
             #[cfg(feature = "nvjpeg")]
-            nvjpeg: self.nvjpeg.as_mut(),
+            nvjpeg: self.devices.nvjpeg.as_mut(),
             #[cfg(feature = "vaapi")]
-            vaapi: self.vaapi_jpeg_queue.as_ref(),
+            vaapi: self.devices.vaapi_jpeg_queue.as_ref(),
             #[cfg(feature = "nvjpeg2k")]
             nvjpeg2k: nvjpeg2k
                 .then(|| {
-                    let threshold = self.nvjpeg2k_supply.jpx_threshold();
+                    let threshold = self.devices.nvjpeg2k_supply.jpx_threshold();
                     crate::resources::image::DeviceJpx::new(
-                        &mut self.nvjpeg2k,
-                        self.nvjpeg2k_supply.source(),
+                        &mut self.devices.nvjpeg2k,
+                        self.devices.nvjpeg2k_supply.source(),
                         threshold,
                     )
                 })
                 .flatten(),
             #[cfg(feature = "gpu-icc")]
             icc: crate::resources::image::IccHandles {
-                gpu_ctx: self.gpu_ctx.as_ref(),
+                gpu_ctx: self.devices.gpu_ctx.as_ref(),
                 #[cfg(feature = "vulkan")]
-                vk_backend: self.vk_backend.as_deref(),
+                vk_backend: self.devices.vk_backend.as_deref(),
                 #[cfg(all(windows, feature = "d3d12"))]
-                d3d12_backend: self.d3d12_backend.as_deref(),
+                d3d12_backend: self.devices.d3d12_backend.as_deref(),
                 counts: Some(&icc_counts),
             },
             #[cfg(feature = "cache")]
-            image_cache: self.cache_state.as_ref().map(|cs| &cs.cache),
+            image_cache: self.devices.cache_state.as_ref().map(|cs| &cs.cache),
             #[cfg(feature = "cache")]
-            doc_id: self.cache_state.as_ref().map(|cs| cs.doc_id),
+            doc_id: self.devices.cache_state.as_ref().map(|cs| cs.doc_id),
             keep_tints,
             target,
             depth: self.target.canvas.kind().depth(),
