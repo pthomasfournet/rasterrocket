@@ -522,7 +522,7 @@ fn open_session_with_doc(
     )?;
 
     #[cfg(any(feature = "gpu-icc", feature = "cache"))]
-    let gpu_ctx = init_gpu_ctx(config.policy)?;
+    let gpu_ctx = init_gpu_ctx(config)?;
 
     #[cfg(feature = "vaapi")]
     let vaapi_queue = crate::decode_queue::build_vaapi_queue(&config.vaapi_device, config.policy)
@@ -715,15 +715,18 @@ fn new_device_image_cache<B: gpu::cache::CacheBackend<Device = Arc<B>>>(
     gpu::cache::DeviceImageCache::new(Arc::clone(backend), vram, gpu::cache::HostBudget::DEFAULT)
 }
 
-/// The CUDA GPU context for ICC colour transforms and image blits.
+/// The CUDA GPU context for ICC colour transforms and image blits, on the
+/// device [`SessionConfig::cuda_device`](crate::SessionConfig::cuda_device)
+/// names (device 0 without one).
 ///
 /// Returns `None` on `Auto`, `CpuOnly`, `ForceVulkan` and `ForceD3d12`.
 /// Errors loudly on `ForceCuda` if init fails; logs a warning and returns
-/// `None` on `ForceVaapi` if init fails.
+/// `None` on `ForceVaapi` if init fails.  A selector that names no single
+/// CUDA device is [`RasterError::InvalidOptions`] under both.
 ///
 /// The context, with its kernel modules and scratch buffers, is shared by
-/// every session alive at once and freed with the last of them
-/// ([`crate::registry`]); a later session builds it again, unless a
+/// every session alive at once on the same device and freed with the last
+/// of them ([`crate::registry`]); a later session builds it again, unless a
 /// [`crate::DeviceHold`] holds it.
 ///
 /// A failure is returned to the sessions opened in the next
@@ -731,11 +734,14 @@ fn new_device_image_cache<B: gpu::cache::CacheBackend<Device = Arc<B>>>(
 /// again: `ForceCuda` returns its message verbatim, `ForceVaapi` falls back
 /// to the CPU.
 #[cfg(any(feature = "gpu-icc", feature = "cache"))]
-static GPU_CTX: crate::registry::Registry<(), gpu::GpuCtx, String> =
+static GPU_CTX: crate::registry::Registry<usize, gpu::GpuCtx, String> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(any(feature = "gpu-icc", feature = "cache"))]
-pub(crate) fn init_gpu_ctx(policy: BackendPolicy) -> Result<Option<Arc<gpu::GpuCtx>>, RasterError> {
+pub(crate) fn init_gpu_ctx(
+    config: &crate::SessionConfig,
+) -> Result<Option<Arc<gpu::GpuCtx>>, RasterError> {
+    let policy = config.policy;
     if matches!(
         policy,
         BackendPolicy::Auto
@@ -746,8 +752,12 @@ pub(crate) fn init_gpu_ctx(policy: BackendPolicy) -> Result<Option<Arc<gpu::GpuC
         return Ok(None);
     }
 
-    let cached = crate::registry::shared(&GPU_CTX, (), || {
-        gpu::GpuCtx::init().map(Arc::new).map_err(|e| e.to_string())
+    let cached = cuda_ordinal(config.cuda_device.as_deref())?.and_then(|ordinal| {
+        crate::registry::shared(&GPU_CTX, ordinal, || {
+            gpu::GpuCtx::init_on(ordinal)
+                .map(Arc::new)
+                .map_err(|e| e.to_string())
+        })
     });
 
     match cached {
@@ -765,10 +775,69 @@ pub(crate) fn init_gpu_ctx(policy: BackendPolicy) -> Result<Option<Arc<gpu::GpuC
     }
 }
 
+/// The ordinal of the CUDA device `selector` names, device 0 without one.
+///
+/// The outer error is a selector that names no single device
+/// ([`RasterError::InvalidOptions`], listing the devices); the inner one a
+/// host without CUDA devices or whose devices cannot be enumerated, which
+/// the caller treats as a failed initialisation.
+#[cfg(any(feature = "gpu-icc", feature = "cache"))]
+fn cuda_ordinal(selector: Option<&str>) -> Result<Result<usize, String>, RasterError> {
+    let Some(selector) = selector else {
+        return Ok(Ok(0));
+    };
+    let selection = |e: gpu::backend::BackendError| RasterError::InvalidOptions(e.to_string());
+    let selector: gpu::backend::select::DeviceSelector = selector.parse().map_err(selection)?;
+    match gpu::backend::cuda::resolve_cuda_device(&selector) {
+        Ok(ordinal) => Ok(Ok(ordinal)),
+        Err(
+            e @ gpu::backend::BackendError::DeviceSelection {
+                failure:
+                    gpu::backend::SelectionFailure::NoMatch
+                    | gpu::backend::SelectionFailure::Ambiguous
+                    | gpu::backend::SelectionFailure::Invalid,
+                ..
+            },
+        ) => Err(selection(e)),
+        // No device at all, or none enumerable: CUDA is unavailable.
+        Err(e) => Ok(Err(e.to_string())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::check_backend_compiled;
     use crate::BackendPolicy;
+
+    /// A CUDA selector picks the context's device by ordinal or name; one
+    /// that names no device is an invalid option listing the devices.
+    #[cfg(all(
+        feature = "gpu-validation",
+        any(feature = "gpu-icc", feature = "cache")
+    ))]
+    #[test]
+    fn a_cuda_selector_names_the_context_device() {
+        let mut config = crate::SessionConfig::with_policy(BackendPolicy::ForceCuda);
+        let name = gpu::backend::cuda::cuda_device_names().expect("CUDA devices")[0].clone();
+        for selector in ["0", name.as_str()] {
+            config.cuda_device = Some(selector.to_owned());
+            let ctx = super::init_gpu_ctx(&config)
+                .expect("the selector resolves")
+                .expect("a context under ForceCuda");
+            assert_eq!(ctx.ordinal(), 0, "{selector}");
+        }
+        config.cuda_device = Some("no-such-gpu-7f3c".to_owned());
+        match super::init_gpu_ctx(&config) {
+            Err(crate::RasterError::InvalidOptions(msg)) => {
+                assert!(msg.contains("available CUDA devices"), "{msg}");
+                assert!(msg.contains(&name), "{msg}");
+            }
+            other => panic!(
+                "expected InvalidOptions, got {:?}",
+                other.map(|c| c.is_some())
+            ),
+        }
+    }
 
     /// A build without the D3D12 backend refuses `ForceD3d12`, naming the
     /// feature on Windows and the platform elsewhere.

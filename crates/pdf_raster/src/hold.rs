@@ -64,7 +64,7 @@ impl DeviceHold {
         let d3d12 = held_devices(config)?;
         Ok(Self {
             #[cfg(any(feature = "gpu-icc", feature = "cache"))]
-            cuda: crate::open::init_gpu_ctx(config.policy)?,
+            cuda: crate::open::init_gpu_ctx(config)?,
             #[cfg(feature = "vulkan")]
             vulkan,
             #[cfg(all(windows, feature = "d3d12"))]

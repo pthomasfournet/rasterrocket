@@ -4,7 +4,10 @@
 //! Per-page batching is recorded into a `PageRecorder`; see `page_recorder.rs`.
 
 mod page_recorder;
+mod select;
 mod transfer;
+
+pub use select::{cuda_device_names, resolve_cuda_device};
 
 use std::sync::Arc;
 
@@ -64,7 +67,18 @@ impl CudaBackend {
     /// # Errors
     /// Returns `BackendError` if no CUDA device is present or kernel load fails.
     pub fn new() -> Result<Self> {
-        Ok(Self::from_ctx(Arc::new(GpuCtx::init().map_err(be)?)))
+        Self::on_device(0)
+    }
+
+    /// Initialise the CUDA device of ordinal `ordinal` ([`GpuCtx::init_on`])
+    /// and compile the embedded kernels.
+    ///
+    /// # Errors
+    /// Returns `BackendError` if the device is absent or kernel load fails.
+    pub fn on_device(ordinal: usize) -> Result<Self> {
+        Ok(Self::from_ctx(Arc::new(
+            GpuCtx::init_on(ordinal).map_err(be)?,
+        )))
     }
 
     /// A backend over an initialised context, sharing its kernels and its

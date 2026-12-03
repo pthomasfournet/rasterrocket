@@ -386,6 +386,10 @@ behaviour change for library users (first item); otherwise no API change.
   - `--vulkan-device <index|name>` (or `PDF_RASTER_VULKAN_DEVICE`) picks the
     Vulkan device; equally ranked devices are chosen by memory, then PCI
     address, not enumeration order.
+  - `PDF_RASTER_CUDA_DEVICE=<ordinal|name>` picks the CUDA device of
+    `--backend cuda` (ICC transforms, the image cache and its blit) in the
+    same syntax; the nvJPEG/nvJPEG2000 decoders and NPP deskew stay on
+    device 0.
   - VA-API probes `/dev/dri/renderD*` for a JPEG-capable node instead of
     assuming `renderD128`, and lists every node when none works.
   - CUDA work runs on per-thread streams, and page and coverage downloads go
@@ -821,7 +825,7 @@ PDF_RASTER_BACKEND=cuda rrocket input.pdf out
 PDF_RASTER_BACKEND=cuda rrocket --backend cpu input.pdf out   # uses CPU
 ```
 
-On a host with more than one Vulkan device, `--vulkan-device <index|name>` (or `PDF_RASTER_VULKAN_DEVICE`) picks one by enumeration index or by a name substring such as `5070` or `radv`; a value that matches nothing lists the available devices. See [docs/cli-reference.md](docs/cli-reference.md#backend-selection).
+On a host with more than one Vulkan device, `--vulkan-device <index|name>` (or `PDF_RASTER_VULKAN_DEVICE`) picks one by enumeration index or by a name substring such as `5070` or `radv`; a value that matches nothing lists the available devices. `PDF_RASTER_CUDA_DEVICE` does the same for the CUDA device of `--backend cuda`, by CUDA ordinal or name substring. See [docs/cli-reference.md](docs/cli-reference.md#backend-selection).
 
 The library also takes `PDF_RASTER_BACKEND=d3d12` (`BackendPolicy::ForceD3d12`): in a Windows build of `rasterrocket` with the `d3d12` feature, the session opens a Direct3D 12 adapter, and with `gpu-icc` converts ICC CMYK images on it, byte-identical to the CPU, after the same one-time exactness probe as Vulkan; with `cache` the device image cache keeps its slabs on the adapter and the blit kernel draws them there, byte-identical to the CPU; with `SessionConfig::gpu_pages` qualifying pages render whole on the adapter, or on the adapters `SessionConfig::gpu_devices` lists (`all`: every hardware adapter, never WARP, which only an explicit `warp` or its index names), byte-identical to the CPU. `SessionConfig::d3d12_device` (from `PDF_RASTER_D3D12_DEVICE` in `SessionConfig::default()`) names the adapter by index, name substring, or `warp` for the WARP software adapter; without it the discrete hardware adapter is taken first. Other policies never read it. `rrocket --backend d3d12 [--d3d12-device SELECTOR] [--gpu-pages]` selects it.  A build without the feature refuses `d3d12` with `BackendUnavailable` naming the feature, and one for another platform with the same error saying Windows only, in `rrocket` too.
 

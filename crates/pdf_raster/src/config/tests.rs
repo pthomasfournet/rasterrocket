@@ -137,6 +137,7 @@ fn run_child(name: &str, env: &[(&str, &str)]) {
         .env(CHILD, "1")
         .env_remove(super::session::VULKAN_DEVICE_ENV)
         .env_remove(super::session::D3D12_DEVICE_ENV)
+        .env_remove(super::session::CUDA_DEVICE_ENV)
         .envs(env.iter().copied())
         .status()
         .expect("the child test runs");
@@ -181,6 +182,24 @@ fn vulkan_device_from_env_reads_its_variable() {
     run_child(
         "config::tests::vulkan_device_from_env_reads_its_variable",
         &[("PDF_RASTER_VULKAN_DEVICE", " 2080")],
+    );
+}
+
+/// `PDF_RASTER_CUDA_DEVICE`, trimmed, is the CUDA selector, and the other
+/// two stay unset; `SessionConfig::default` takes it.
+#[test]
+fn cuda_device_from_env_reads_its_variable() {
+    use super::SessionConfig;
+    if std::env::var_os(CHILD).is_some() {
+        assert_eq!(SessionConfig::cuda_device_from_env().as_deref(), Some("1"));
+        assert_eq!(SessionConfig::vulkan_device_from_env(), None);
+        assert_eq!(SessionConfig::d3d12_device_from_env(), None);
+        assert_eq!(SessionConfig::default().cuda_device.as_deref(), Some("1"));
+        return;
+    }
+    run_child(
+        "config::tests::cuda_device_from_env_reads_its_variable",
+        &[("PDF_RASTER_CUDA_DEVICE", " 1 ")],
     );
 }
 

@@ -166,7 +166,8 @@ thread_local! {
 }
 
 impl GpuCtx {
-    /// Initialise CUDA device 0 and compile the embedded kernels.
+    /// Initialise CUDA device 0 and compile the embedded kernels
+    /// ([`GpuCtx::init_on`] of device 0).
     ///
     /// # Lazy-loading audit
     ///
@@ -195,6 +196,18 @@ impl GpuCtx {
     /// available (placeholder PTX); the message points at the build
     /// step rather than the driver, which is what's actually wrong.
     pub fn init() -> Result<Self, Box<dyn std::error::Error>> {
+        Self::init_on(0)
+    }
+
+    /// Initialise the CUDA device of ordinal `ordinal` (in the driver's
+    /// order; [`backend::cuda::resolve_cuda_device`] finds the ordinal a
+    /// selector names) and compile the embedded kernels.
+    ///
+    /// # Errors
+    ///
+    /// As [`GpuCtx::init`]; an ordinal past the last device fails as the
+    /// driver reports it.
+    pub fn init_on(ordinal: usize) -> Result<Self, Box<dyn std::error::Error>> {
         #[cfg(ptx_placeholder)]
         return Err(
             "GpuCtx::init: PTX kernels are placeholders — the `gpu` crate was \
@@ -206,19 +219,19 @@ impl GpuCtx {
         );
 
         #[cfg(not(ptx_placeholder))]
-        Self::init_inner()
+        Self::init_inner(ordinal)
     }
 
     /// Real init body — separate so the `cfg(ptx_placeholder)` early-return
     /// in `init` doesn't get tangled with the success path's borrow scopes.
     #[cfg(not(ptx_placeholder))]
-    fn init_inner() -> Result<Self, Box<dyn std::error::Error>> {
+    fn init_inner(ordinal: usize) -> Result<Self, Box<dyn std::error::Error>> {
         if !cuda_diag::driver_library_present() {
             return Err(cuda_diag::NO_DRIVER_LIBRARY.into());
         }
         let driver = cuda_diag::driver_cuda_version();
         let ctx: Arc<CudaContext> =
-            CudaContext::new(0).map_err(|e| cuda_diag::context_failure(e, driver))?;
+            CudaContext::new(ordinal).map_err(|e| cuda_diag::context_failure(e, driver))?;
         let device = ctx
             .compute_capability()
             .ok()
@@ -257,6 +270,12 @@ impl GpuCtx {
             page_buffers: Arc::default(),
             kernels,
         })
+    }
+
+    /// The ordinal of the CUDA device of this context.
+    #[must_use]
+    pub fn ordinal(&self) -> usize {
+        self.cuda.ordinal()
     }
 
     /// The calling thread's CUDA stream on this context.

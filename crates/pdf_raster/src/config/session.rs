@@ -88,6 +88,26 @@ pub struct SessionConfig {
     /// [`ForceD3d12`](BackendPolicy::ForceD3d12), in a Windows build with the
     /// `d3d12` feature; every other policy ignores it.
     pub d3d12_device: Option<String>,
+    /// CUDA device of the CUDA context (ICC transforms, the device image
+    /// cache and its blit kernel) under
+    /// [`ForceCuda`](BackendPolicy::ForceCuda) and
+    /// [`ForceVaapi`](BackendPolicy::ForceVaapi), or `None` for CUDA
+    /// device 0.
+    ///
+    /// The selectors of [`vulkan_device`](Self::vulkan_device), over the
+    /// CUDA devices in the driver's order (the ordinals `nvidia-smi` and
+    /// `CUDA_VISIBLE_DEVICES` use, unless `CUDA_DEVICE_ORDER` changes it).
+    /// A value that does not resolve to exactly one device makes
+    /// [`open_session`] return [`RasterError::InvalidOptions`] listing the
+    /// devices.  The nvJPEG and nvJPEG2000 decoders and the NPP deskew stay
+    /// on device 0.
+    ///
+    /// [`SessionConfig::with_policy`] sets `None`; [`SessionConfig::default`]
+    /// reads `PDF_RASTER_CUDA_DEVICE` (see
+    /// [`SessionConfig::cuda_device_from_env`]).  Only relevant when the
+    /// `gpu-icc` or `cache` feature is enabled; every other policy ignores
+    /// it.
+    pub cuda_device: Option<String>,
     /// Whether to spawn the image-cache prefetcher at session open.
     /// Default `false` — opt-in because the prefetcher reads every
     /// page's resource dict eagerly, which is wasted work for short
@@ -404,6 +424,7 @@ impl SessionConfig {
             vaapi_device: DEFAULT_VAAPI_DEVICE.to_owned(),
             vulkan_device: None,
             d3d12_device: None,
+            cuda_device: None,
             #[cfg(feature = "cache")]
             prefetch: false,
             #[cfg(feature = "cache")]
@@ -644,6 +665,15 @@ impl SessionConfig {
         selector_from_env(D3D12_DEVICE_ENV)
     }
 
+    /// The CUDA device selector named by the `PDF_RASTER_CUDA_DEVICE`
+    /// environment variable, read as
+    /// [`vulkan_device_from_env`](Self::vulkan_device_from_env) reads its
+    /// own.
+    #[must_use]
+    pub fn cuda_device_from_env() -> Option<String> {
+        selector_from_env(CUDA_DEVICE_ENV)
+    }
+
     /// The font directories named by the `RROCKET_FONT_DIR` environment
     /// variable, in the platform's `PATH` syntax
     /// (`/opt/fonts:/home/me/fonts` on Unix), in order; empty when unset.
@@ -682,6 +712,9 @@ pub(super) const VULKAN_DEVICE_ENV: &str = "PDF_RASTER_VULKAN_DEVICE";
 /// Environment variable read by [`SessionConfig::d3d12_device_from_env`].
 pub(super) const D3D12_DEVICE_ENV: &str = "PDF_RASTER_D3D12_DEVICE";
 
+/// Environment variable read by [`SessionConfig::cuda_device_from_env`].
+pub(super) const CUDA_DEVICE_ENV: &str = "PDF_RASTER_CUDA_DEVICE";
+
 /// Environment variable read by [`SessionConfig::font_dirs_from_env`].
 const FONT_DIR_ENV: &str = "RROCKET_FONT_DIR";
 
@@ -690,13 +723,16 @@ impl Default for SessionConfig {
     /// Vulkan device from `PDF_RASTER_VULKAN_DEVICE`
     /// ([`SessionConfig::vulkan_device_from_env`]), D3D12 adapter from
     /// `PDF_RASTER_D3D12_DEVICE`
-    /// ([`SessionConfig::d3d12_device_from_env`]), font directories from
+    /// ([`SessionConfig::d3d12_device_from_env`]), CUDA device from
+    /// `PDF_RASTER_CUDA_DEVICE` ([`SessionConfig::cuda_device_from_env`]),
+    /// font directories from
     /// `RROCKET_FONT_DIR` ([`SessionConfig::font_dirs_from_env`]), every
     /// other field as in [`SessionConfig::with_policy`].
     fn default() -> Self {
         let mut config = Self::with_policy(BackendPolicy::from_env());
         config.vulkan_device = Self::vulkan_device_from_env();
         config.d3d12_device = Self::d3d12_device_from_env();
+        config.cuda_device = Self::cuda_device_from_env();
         config.font_dirs = Self::font_dirs_from_env();
         config
     }

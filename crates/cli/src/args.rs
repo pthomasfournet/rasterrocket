@@ -2113,6 +2113,16 @@ impl Args {
                 .then(SessionConfig::d3d12_device_from_env)
                 .flatten()
         });
+        // The CUDA context opens under `cuda` and `vaapi`: every policy but these.
+        config.cuda_device = (!matches!(
+            policy,
+            BackendPolicy::Auto
+                | BackendPolicy::CpuOnly
+                | BackendPolicy::ForceVulkan
+                | BackendPolicy::ForceD3d12
+        ))
+        .then(SessionConfig::cuda_device_from_env)
+        .flatten();
         config.gpu_pages = self.gpu_pages;
         config.gpu_devices.clone_from(&self.gpu_devices);
         config.font_dirs = SessionConfig::font_dirs_from_env();

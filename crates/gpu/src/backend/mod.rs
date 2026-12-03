@@ -44,7 +44,6 @@ pub mod page_device;
 )]
 mod page_job;
 pub mod params;
-#[cfg(any(feature = "vulkan", feature = "d3d12"))]
 pub mod select;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
