@@ -4,6 +4,8 @@
 //! image codecs (DCT, JBIG2, JPX, `CCITTFax`) pass their bytes through
 //! unchanged; the image layer of `rasterrocket-interp` decodes them.
 
+use std::borrow::Cow;
+
 use crate::dictionary::Dictionary;
 use crate::object::Object;
 
@@ -77,7 +79,10 @@ pub(crate) fn decode_stream(raw: &[u8], dict: &Dictionary) -> Result<Decoded, St
 
     let params_list = collect_decode_parms(dict, filters.len());
 
-    let mut data = raw.to_vec();
+    // The first stage that decodes reads the input in place; a chain in
+    // which every stage passes its bytes through (image codecs) copies it
+    // once, at the end.
+    let mut data = Cow::Borrowed(raw);
     let mut truncated = None;
     for (i, filter) in filters.iter().enumerate() {
         let params = params_list.get(i).and_then(|o| o.as_ref());
@@ -86,9 +91,10 @@ pub(crate) fn decode_stream(raw: &[u8], dict: &Dictionary) -> Result<Decoded, St
         let size_hint = (i + 1 == filters.len())
             .then(|| image_samples_len(dict, params.and_then(Object::as_dict)))
             .flatten();
-        let stage = apply_filter(filter, &data, params, size_hint)?;
-        data = stage.bytes;
-        truncated = truncated.or(stage.truncated);
+        if let Some(stage) = apply_filter(filter, &data, params, size_hint)? {
+            data = Cow::Owned(stage.bytes);
+            truncated = truncated.or(stage.truncated);
+        }
         if data.len() > MAX_DECOMPRESSED {
             return Err(format!(
                 "filter chain stage {i} ({}) produced {} bytes, exceeds {MAX_DECOMPRESSED}-byte \
@@ -99,7 +105,7 @@ pub(crate) fn decode_stream(raw: &[u8], dict: &Dictionary) -> Result<Decoded, St
         }
     }
     Ok(Decoded {
-        bytes: data,
+        bytes: data.into_owned(),
         truncated,
     })
 }
@@ -125,14 +131,15 @@ pub fn is_decoded_filter(name: &[u8]) -> bool {
 }
 
 /// Apply one filter of a chain to `data`; `size_hint`, when given, is the
-/// expected length of a `FlateDecode` stage's output.
+/// expected length of a `FlateDecode` stage's output.  `None` for a filter
+/// whose bytes pass through unchanged.
 fn apply_filter(
     filter: &[u8],
     data: &[u8],
     params: Option<&Object>,
     size_hint: Option<usize>,
-) -> Result<Decoded, String> {
-    match filter {
+) -> Result<Option<Decoded>, String> {
+    let decoded = match filter {
         b"FlateDecode" => apply_flate(
             data,
             params
@@ -155,13 +162,14 @@ fn apply_filter(
         // is applied when the object is parsed, so a `/Crypt` entry that
         // survives to here named the `/Identity` filter.
         b"DCTDecode" | b"CCITTFaxDecode" | b"JBIG2Decode" | b"JPXDecode" | b"Crypt" => {
-            Ok(Decoded::whole(data.to_vec()))
+            return Ok(None);
         }
         other => Err(format!(
             "unsupported filter: {}",
             String::from_utf8_lossy(other)
         )),
-    }
+    };
+    decoded.map(Some)
 }
 
 // ── FlateDecode ───────────────────────────────────────────────────────────────
@@ -1353,9 +1361,13 @@ mod tests {
             } else {
                 b"x\x9c+\xc9\xc8,\x06\x00\x04]\x01\xc1"
             };
-            let out = apply_filter(name, encoded, None, None).map(|d| d.bytes);
+            let passed_through = match apply_filter(name, encoded, None, None) {
+                Ok(None) => true,
+                Ok(Some(decoded)) => decoded.bytes == encoded,
+                Err(_) => false,
+            };
             assert!(
-                out.as_deref() != Ok(encoded),
+                !passed_through,
                 "{} passed its input through",
                 String::from_utf8_lossy(name)
             );
@@ -1367,8 +1379,11 @@ mod tests {
             b"CCITTFaxDecode",
         ] {
             assert!(!is_decoded_filter(codec));
+            assert_eq!(apply_filter(codec, b"abc", None, None), Ok(None));
+            let mut dict = Dictionary::new();
+            dict.set(b"Filter", Object::Name(codec.to_vec()));
             assert_eq!(
-                apply_filter(codec, b"abc", None, None),
+                decode_stream(b"abc", &dict),
                 Ok(Decoded::whole(b"abc".to_vec()))
             );
         }
