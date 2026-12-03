@@ -12,12 +12,12 @@ use encode::{
 use pdf_raster::{BackendPolicy, ImageFilter};
 use pdf_raster::{FinishedCanvas, RasterError, RasterSession, RenderParams, render_page_canvas};
 
-use crate::args::{Args, OutputFormat};
+use crate::args::{Config, OutputFormat};
 use crate::bands::{self, BandOutput};
 use crate::cleanup::{self, Page};
 use crate::fax::{self, FaxDocument};
 use crate::naming::output_path_with_prefix;
-use crate::print::PageSink;
+use crate::print::{PageSink, Sheet};
 use crate::ram::SpillPolicy;
 use crate::{ocr_prep, tone};
 
@@ -89,8 +89,18 @@ pub(crate) enum Document<'a> {
     None,
     /// A page of the fax document.
     Fax(&'a FaxDocument),
-    /// A page of the print job.
-    Print(&'a PageSink),
+    /// A page of the print job, on the printer's sheet.
+    Print(&'a PageSink, Sheet),
+}
+
+impl Document<'_> {
+    /// The sheet the page is printed on; none but a print job's.
+    fn sheet(self) -> Sheet {
+        match self {
+            Self::Print(_, sheet) => sheet,
+            Self::None | Self::Fax(_) => Sheet::default(),
+        }
+    }
 }
 
 /// Render one page and write it to the appropriate output file.
@@ -104,7 +114,7 @@ pub(crate) fn render_page(
     session: &RasterSession,
     page_num: u32,
     total_pages: u32,
-    args: &Args,
+    config: &Config,
     spill: &SpillPolicy,
     document: Document<'_>,
 ) -> Result<(), RenderError> {
@@ -124,30 +134,33 @@ pub(crate) fn render_page(
     let geom = session.page_geometry(page_num)?;
     let dims = (geom.width_pts, geom.height_pts);
     let fax_layout = match document {
-        Document::Fax(_) => Some(fax::layout(dims, args.y_dpi())),
-        Document::None | Document::Print(_) => None,
+        Document::Fax(_) => Some(fax::layout(dims, config.y_dpi())),
+        Document::None | Document::Print(..) => None,
     };
-    let (scale_x, scale_y) =
-        fax_layout.map_or_else(|| args.scales(dims), |l| (l.scale_x, l.scale_y));
+    let (scale_x, scale_y) = fax_layout.map_or_else(
+        || config.scales(dims, document.sheet()),
+        |l| (l.scale_x, l.scale_y),
+    );
     let mut params = RenderParams::new_xy(scale_x, scale_y)
         .with_policy(effective_policy)
-        .with_depth(args.depth());
-    if let Some(intent) = args.intent {
+        .with_depth(config.flags.depth());
+    if let Some(intent) = config.flags.intent {
         params = params.with_intent(intent.into());
     }
-    if args.bpc {
+    if config.flags.bpc {
         params = params.with_black_point_compensation();
     }
-    if let Some(mode) = args.preserve_black {
+    if let Some(mode) = config.flags.preserve_black {
         params = params.with_preserve_black(mode.into());
     }
-    if args.transparent {
+    if config.flags.transparent {
         params = params.with_transparent_background();
     }
-    if args.cmyk() {
+    if config.flags.cmyk() {
         params = params.with_cmyk();
     }
-    if let Some(region) = args
+    if let Some(region) = config
+        .flags
         .crop_region(geom.size_px(scale_x, scale_y))
         .map_err(RasterError::InvalidOptions)?
     {
@@ -156,25 +169,25 @@ pub(crate) fn render_page(
     let size = params
         .region
         .map_or_else(|| geom.size_px(scale_x, scale_y), |r| (r.width, r.height));
-    match (BandOutput::of(args), document) {
+    match (BandOutput::of(config), document) {
         (Some(BandOutput::File(format)), Document::None) => {
             return bands::write_page_banded(
                 session,
                 (page_num, total_pages),
-                args,
+                config,
                 (format, spill),
                 &params,
                 size,
             );
         }
-        (Some(BandOutput::Print), Document::Print(sink)) => {
-            let dpi = args.page_dpi(dims);
-            return bands::print_page_banded(session, page_num, args, sink, &params, (size, dpi));
+        (Some(BandOutput::Print), Document::Print(sink, sheet)) => {
+            let dpi = config.page_dpi(dims, sheet);
+            return bands::print_page_banded(session, page_num, config, sink, &params, (size, dpi));
         }
         _ => {}
     }
-    if args.cmyk() {
-        return write_cmyk_page(session, (page_num, total_pages), args, spill, &params);
+    if config.flags.cmyk() {
+        return write_cmyk_page(session, (page_num, total_pages), config, spill, &params);
     }
     let page = match render_page_canvas(session, page_num, &params)? {
         FinishedCanvas::Rgb8(rgb) => Page::Rgb(rgb),
@@ -194,13 +207,13 @@ pub(crate) fn render_page(
             document,
             turn: layout.turn,
         },
-        (Document::Print(pages), _) => Sink::Print {
+        (Document::Print(pages, sheet), _) => Sink::Print {
             pages,
-            dpi: args.page_dpi(dims),
+            dpi: config.page_dpi(dims, sheet),
         },
         _ => Sink::Files {
             spill,
-            format: args.output_format(),
+            format: config.output_format(),
         },
     };
 
@@ -208,7 +221,7 @@ pub(crate) fn render_page(
         clippy::cast_possible_wrap,
         reason = "total_pages ≤ i32::MAX; validated in main before calling this function"
     )]
-    write_cleaned(page, args, sink, page_num as i32, total_pages as i32)
+    write_cleaned(page, config, sink, page_num as i32, total_pages as i32)
 }
 
 /// Render page `page_num` under `params`, a CMYK page, whole and write it
@@ -217,11 +230,11 @@ pub(crate) fn render_page(
 fn write_cmyk_page(
     session: &RasterSession,
     (page_num, total_pages): (u32, u32),
-    args: &Args,
+    config: &Config,
     spill: &SpillPolicy,
     params: &RenderParams,
 ) -> Result<(), RenderError> {
-    let format = args.output_format();
+    let format = config.output_format();
     let OutputFormat::Jpeg(options) = format else {
         return Err(RasterError::InvalidOptions(
             "a CMYK page is written whole as JPEG only; CMYK TIFF is written band by band"
@@ -239,14 +252,15 @@ fn write_cmyk_page(
         reason = "page_num and total_pages ≤ i32::MAX; validated in main before calling this function"
     )]
     let (number, total) = (page_num as i32, total_pages as i32);
-    let path_of = |prefix: &str| output_path_with_prefix(prefix, args, number, total, format, None);
+    let path_of =
+        |prefix: &str| output_path_with_prefix(prefix, config, number, total, format, None);
     spill.write_page(path_of, |mut out| {
         write_jpeg(
             &cmyk,
             options,
-            Some(args.dpi()),
+            Some(config.dpi()),
             &mut out,
-            args.output_icc.as_ref(),
+            config.output_icc(),
         )?;
         Ok(out)
     })
@@ -284,20 +298,20 @@ pub(crate) enum Sink<'a> {
 /// Shared by the PDF render path and the comic-archive path.
 pub(crate) fn write_cleaned(
     page: Page,
-    args: &Args,
+    config: &Config,
     sink: Sink<'_>,
     page_num: i32,
     total_pages: i32,
 ) -> Result<(), RenderError> {
-    let pages = cleanup::clean(page, args.camera_options(), args.luma_output())?;
+    let pages = cleanup::clean(page, config.flags.camera_options(), config.luma_output())?;
     for (page, half) in pages {
-        let page = if args.deskew {
-            cleanup::deskewed(page, args.policy())?
+        let page = if config.flags.deskew {
+            cleanup::deskewed(page, config.flags.policy())?
         } else {
             page
         };
-        let page = ocr_prep::prepare(page, args)?;
-        let page = tone::prepare(page, args)?;
+        let page = ocr_prep::prepare(page, config)?;
+        let page = tone::prepare(page, config)?;
         let (spill, format) = match sink {
             Sink::Files { spill, format } => (spill, format),
             Sink::Fax { document, turn } => {
@@ -313,13 +327,13 @@ pub(crate) fn write_cleaned(
         // the RAM directory while pages fit there and to the user's prefix
         // from then on; otherwise it always writes to the user's prefix.
         let path_of = |prefix: &str| {
-            output_path_with_prefix(prefix, args, page_num, total_pages, format, half)
+            output_path_with_prefix(prefix, config, page_num, total_pages, format, half)
         };
         spill.write_page(path_of, |mut out| {
             if let Some(image) = page.wide_image() {
-                return bands::write_whole(out, format, image, args);
+                return bands::write_whole(out, format, image, config);
             }
-            encode_page(&page, format, args, &mut out)?;
+            encode_page(&page, format, config, &mut out)?;
             Ok(out)
         })?;
     }
@@ -438,11 +452,11 @@ pub(crate) fn write_output(
 fn encode_page<W: Write + Seek>(
     page: &Page,
     format: OutputFormat,
-    args: &Args,
+    config: &Config,
     out: W,
 ) -> Result<(), EncodeError> {
-    let icc = args.output_icc.as_ref();
-    let dpi = Some(args.dpi());
+    let icc = config.output_icc();
+    let dpi = Some(config.dpi());
     match (format, page) {
         (OutputFormat::Ppm, Page::Rgb(rgb)) => write_ppm(rgb, out),
         (OutputFormat::Ppm, Page::Gray(luma)) => write_pgm(luma, out),
@@ -460,13 +474,13 @@ fn encode_page<W: Write + Seek>(
         (OutputFormat::Tiff(compression), page) => {
             let image = page.row_image();
             match icc {
-                None => write_tiff(image, args.dpi(), compression, out),
+                None => write_tiff(image, config.dpi(), compression, out),
                 Some(icc) => {
                     let mut tiff = TiffStream::new(
                         out,
                         image.size(),
                         image.layout(),
-                        args.dpi(),
+                        config.dpi(),
                         compression,
                         Some(icc),
                     )?;

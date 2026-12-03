@@ -449,7 +449,7 @@ mod tests {
                         Page::Gray(g) | Page::Mono(g) => Page::Gray(gray_copy(g)),
                         _ => unreachable!("8-bit pages"),
                     };
-                    let out = crate::tone::prepare(copy, &crate::args::args_with(argv)).unwrap();
+                    let out = crate::tone::prepare(copy, &crate::args::config_with(argv)).unwrap();
                     let bytes: Vec<u8> = match &out {
                         Page::Rgb(rgb) => (0..rgb.height)
                             .flat_map(|y| rgb.row_bytes(y)[..rgb.width as usize * 3].to_vec())

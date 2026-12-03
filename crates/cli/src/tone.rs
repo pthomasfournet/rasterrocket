@@ -7,7 +7,7 @@ use encode::BLACK_BELOW;
 use pdf_raster::{rgb_to_gray, rgb16_to_gray16};
 use raster::{Bitmap, HalftoneScreen, ScreenParams};
 
-use crate::args::{Args, InvertWhen, ThresholdArg};
+use crate::args::{Config, InvertWhen, ThresholdArg};
 use crate::cleanup::{Page, gray_bitmap, view};
 use crate::render::RenderError;
 
@@ -24,7 +24,7 @@ const GROUND_DENOMINATOR: u64 = 5;
 /// The width in luma levels of the tone band of a dark ground.
 const GROUND_BAND: usize = 32;
 
-/// `page` made ready for encoding under `args`: in the colour model of the
+/// `page` made ready for encoding under `config`: in the colour model of the
 /// output (luma for `--gray` and `--mono`, colour otherwise), inverted as
 /// `--invert` selects, and for `--mono` reduced to two levels (see
 /// [`two_levels`], and [`sauvola_levels`] under `--threshold sauvola`).
@@ -32,13 +32,13 @@ const GROUND_BAND: usize = 32;
 /// # Errors
 ///
 /// The Sauvola binarisation refused the page.
-pub(crate) fn prepare(page: Page, args: &Args) -> Result<Page, RenderError> {
-    let page = if args.luma_output() {
+pub(crate) fn prepare(page: Page, config: &Config) -> Result<Page, RenderError> {
+    let page = if config.luma_output() {
         page.into_luma_model()
     } else {
         page.into_rgb_model()
     };
-    let invert = match args.invert_when() {
+    let invert = match config.invert_when() {
         InvertWhen::Never => false,
         InvertWhen::Always => true,
         InvertWhen::Auto => match &page {
@@ -48,16 +48,16 @@ pub(crate) fn prepare(page: Page, args: &Args) -> Result<Page, RenderError> {
             Page::Gray16(luma) => is_reversed_out(luma),
         },
     };
-    if args.mono && args.threshold == ThresholdArg::Sauvola {
-        return sauvola_levels(&inverted(page, invert).into_luma(), args).map(Page::Mono);
+    if config.mono() && config.flags.threshold == ThresholdArg::Sauvola {
+        return sauvola_levels(&inverted(page, invert).into_luma(), config).map(Page::Mono);
     }
-    Ok(finish(page, invert, args, 0))
+    Ok(finish(page, invert, config, 0))
 }
 
 /// `luma` reduced to two levels by Sauvola's local threshold, its window
 /// sized for the page's resolution ([`Args::ocr_dpi`]).
-fn sauvola_levels(luma: &Bitmap<Gray8>, args: &Args) -> Result<Bitmap<Gray8>, RenderError> {
-    let method = camera::Threshold::sauvola_at(args.ocr_dpi(luma.width, luma.height));
+fn sauvola_levels(luma: &Bitmap<Gray8>, config: &Config) -> Result<Bitmap<Gray8>, RenderError> {
+    let method = camera::Threshold::sauvola_at(config.ocr_dpi(luma.width, luma.height));
     gray_bitmap(&camera::binarize(view(luma), method)?)
 }
 
@@ -67,28 +67,28 @@ fn sauvola_levels(luma: &Bitmap<Gray8>, args: &Args) -> Result<Bitmap<Gray8>, Re
 pub(crate) fn prepare_band(
     band: &Bitmap<Rgb8>,
     y0: u32,
-    args: &Args,
+    config: &Config,
     invert: bool,
 ) -> Option<Page> {
-    if !args.luma_output() && !invert {
+    if !config.luma_output() && !invert {
         return None;
     }
-    let page = if args.luma_output() {
+    let page = if config.luma_output() {
         Page::Gray(rgb_to_gray(band))
     } else {
         Page::Rgb(copy_of(band))
     };
-    Some(finish(page, invert, args, y0))
+    Some(finish(page, invert, config, y0))
 }
 
 /// [`prepare_band`] for `band`, of 16-bit samples, inverted when `invert`:
 /// `None` when the band is written as it is, else a [`Page::Rgb16`] or
 /// [`Page::Gray16`].
-pub(crate) fn prepare_band16(band: &Bitmap<Rgb16>, invert: bool, args: &Args) -> Option<Page> {
-    if !args.luma_output() && !invert {
+pub(crate) fn prepare_band16(band: &Bitmap<Rgb16>, invert: bool, config: &Config) -> Option<Page> {
+    if !config.luma_output() && !invert {
         return None;
     }
-    Some(if args.luma_output() {
+    Some(if config.luma_output() {
         let mut luma = rgb16_to_gray16(band);
         if invert {
             complement(&mut luma);
@@ -140,10 +140,10 @@ fn copy_of<P: Pixel>(band: &Bitmap<P>) -> Bitmap<P> {
 
 /// `page`, in the output's colour model, inverted when `invert`, and for
 /// `--mono` reduced to two levels as rows from `y0` of the page.
-fn finish(page: Page, invert: bool, args: &Args, y0: u32) -> Page {
+fn finish(page: Page, invert: bool, config: &Config, y0: u32) -> Page {
     let page = inverted(page, invert);
-    if args.mono {
-        Page::Mono(two_levels(page.into_luma(), args.screen(), y0))
+    if config.mono() {
+        Page::Mono(two_levels(page.into_luma(), config.screen(), y0))
     } else {
         page
     }
@@ -234,7 +234,7 @@ mod tests {
     use raster::Bitmap;
 
     use super::two_levels;
-    use crate::args::args_with as args;
+    use crate::args::config_with as config;
     use crate::cleanup::Page;
 
     #[test]
@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn halftone_renders_gray_as_a_proportion_of_dots() {
-        let screen = args(&["--mono", "--dither", "halftone", "-r", "200"]).screen();
+        let screen = config(&["--mono", "--dither", "halftone", "-r", "200"]).screen();
         assert!(screen.is_some());
         for (level, low, high) in [(0u8, 0, 0), (64, 40, 90), (128, 100, 156), (255, 256, 256)] {
             let mut gray: Bitmap<Gray8> = Bitmap::new(16, 16, 1, false);
@@ -273,8 +273,8 @@ mod tests {
     }
 
     /// A gray page of ten pixels, `dark` of them black and the rest white.
-    fn prepare(page: Page, args: &crate::args::Args) -> Page {
-        super::prepare(page, args).expect("the page is prepared")
+    fn prepare(page: Page, config: &crate::args::Config) -> Page {
+        super::prepare(page, config).expect("the page is prepared")
     }
 
     fn page(dark: usize) -> Page {
@@ -295,14 +295,14 @@ mod tests {
     #[test]
     fn pages_take_the_colour_model_of_the_output() {
         assert!(matches!(
-            prepare(page(2), &args(&["--mono"])),
+            prepare(page(2), &config(&["--mono"])),
             Page::Mono(_)
         ));
         assert!(matches!(
-            prepare(page(2), &args(&["--gray"])),
+            prepare(page(2), &config(&["--gray"])),
             Page::Gray(_)
         ));
-        let Page::Rgb(rgb) = prepare(page(2), &args(&[])) else {
+        let Page::Rgb(rgb) = prepare(page(2), &config(&[])) else {
             panic!("colour output takes a colour page");
         };
         assert_eq!(&rgb.row_bytes(0)[..9], &[0, 0, 0, 0, 0, 0, 255, 255, 255]);
@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn invert_auto_turns_only_mostly_dark_pages() {
-        let auto = args(&["--gray", "--invert=auto"]);
+        let auto = config(&["--gray", "--invert=auto"]);
         // Six of ten on a black ground is not more than three fifths; seven
         // is.
         assert_eq!(luma(&prepare(page(6), &auto)), luma(&page(6)));
@@ -318,8 +318,11 @@ mod tests {
             luma(&prepare(page(7), &auto)),
             luma(&page(3)).into_iter().rev().collect::<Vec<_>>()
         );
-        assert_eq!(luma(&prepare(page(7), &args(&["--gray"]))), luma(&page(7)));
-        let always = args(&["--gray", "--invert"]);
+        assert_eq!(
+            luma(&prepare(page(7), &config(&["--gray"]))),
+            luma(&page(7))
+        );
+        let always = config(&["--gray", "--invert"]);
         assert_eq!(luma(&prepare(page(2), &always))[..3], [255, 255, 0]);
     }
 
@@ -329,12 +332,12 @@ mod tests {
         let spread: Vec<u8> = (0..10).map(|i| i * 11).collect();
         let mut gray: Bitmap<Gray8> = Bitmap::new(10, 1, 4, false);
         gray.row_bytes_mut(0)[..10].copy_from_slice(&spread);
-        let out = prepare(Page::Gray(gray), &args(&["--gray", "--invert=auto"]));
+        let out = prepare(Page::Gray(gray), &config(&["--gray", "--invert=auto"]));
         assert_eq!(luma(&out), spread);
         // A dark navy ground, not black, still counts.
         let mut gray: Bitmap<Gray8> = Bitmap::new(10, 1, 4, false);
         gray.row_bytes_mut(0)[..10].copy_from_slice(&[40, 45, 50, 40, 44, 52, 41, 255, 255, 255]);
-        let out = prepare(Page::Gray(gray), &args(&["--gray", "--invert=auto"]));
+        let out = prepare(Page::Gray(gray), &config(&["--gray", "--invert=auto"]));
         assert_eq!(luma(&out)[7], 0);
     }
 
@@ -345,10 +348,13 @@ mod tests {
             rgb.row_bytes_mut(0)[..3].copy_from_slice(&[10, 200, 0]);
             Page::Rgb(rgb)
         };
-        let Page::Rgb(out) = prepare(rgb(), &args(&["--invert"])) else {
+        let Page::Rgb(out) = prepare(rgb(), &config(&["--invert"])) else {
             panic!("colour output stays colour");
         };
         assert_eq!(&out.row_bytes(0)[..3], &[245, 55, 255]);
-        assert!(matches!(prepare(rgb(), &args(&["--gray"])), Page::Gray(_)));
+        assert!(matches!(
+            prepare(rgb(), &config(&["--gray"])),
+            Page::Gray(_)
+        ));
     }
 }

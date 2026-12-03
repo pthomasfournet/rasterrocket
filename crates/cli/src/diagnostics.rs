@@ -6,7 +6,7 @@
 
 use pdf_raster::{BackendPolicy, RasterError};
 
-use crate::args::Args;
+use crate::args::Config;
 use crate::render::RenderError;
 
 /// The `source()` chain of `e` below `e` itself, one message per level.
@@ -42,10 +42,14 @@ pub(crate) fn print_error_chain(e: &dyn std::error::Error) {
 /// `policy` is the resolved backend (after CLI flag → env var → default
 /// fallback) so a hint can name the source the user actually controls
 /// even when no `--backend` flag was passed.
-pub(crate) fn report_open_error(e: &RasterError, args: &Args, policy: BackendPolicy) {
+pub(crate) fn report_open_error(e: &RasterError, config: &Config, policy: BackendPolicy) {
     if matches!(e, RasterError::BackendUnavailable(_)) {
         note!("rrocket: {e}");
-        print_backend_hint(policy, args.vaapi_device.as_deref(), args.backend.is_none());
+        print_backend_hint(
+            policy,
+            config.flags.vaapi_device.as_deref(),
+            config.flags.backend.is_none(),
+        );
     } else if matches!(e, RasterError::InvalidOptions(_)) {
         note!("rrocket: {e}");
     } else {
@@ -146,7 +150,7 @@ fn print_d3d12_hint() {
 /// otherwise.
 pub(crate) fn report_errors(
     mut errors: Vec<(i32, RenderError)>,
-    args: &crate::args::Args,
+    config: &crate::args::Config,
 ) -> std::process::ExitCode {
     if errors.is_empty() {
         return std::process::ExitCode::SUCCESS;
@@ -166,7 +170,7 @@ pub(crate) fn report_errors(
     if over_ceiling {
         note!("  hint: lower the resolution with -r; no budget raises the per-side ceiling");
     }
-    if (over_budget || unallocated) && args.printing() {
+    if (over_budget || unallocated) && config.flags.printing() {
         note!(
             "  hint: lower the resolution with -r (--print renders at 600 dpi by default, \
              360 dpi for pages larger than A0), or raise the page budget with --max-page-mib"

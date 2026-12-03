@@ -54,7 +54,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::args::Args;
+use crate::args::Config;
 use crate::render::{RenderError, write_output};
 
 /// Minimum free RAM (bytes) we insist remains after the next write. Below
@@ -431,17 +431,17 @@ fn read_mem_available() -> Option<u64> {
 /// types `rrocket doc.pdf out` gets the fast path; a user who types
 /// `rrocket doc.pdf ./out` or `rrocket doc.pdf /data/x` gets the
 /// path they asked for.
-fn should_use_ram(args: &Args) -> bool {
+fn should_use_ram(config: &Config) -> bool {
     // A fax document is one file written after the last page, which no
     // reader consumes during the run, and a print job writes no page
     // files: neither uses RAM (`--ram` with either is refused at
     // validation).
-    !args.faxing()
-        && !args.printing()
+    !config.flags.faxing()
+        && !config.flags.printing()
         && use_ram_for(
-            args.no_ram,
-            args.ram || args.ram_path.is_some(),
-            args.prefix(),
+            config.flags.no_ram,
+            config.flags.ram || config.flags.ram_path.is_some(),
+            config.flags.prefix(),
             Path::new(RAM_ROOT).is_dir(),
         )
 }
@@ -467,17 +467,17 @@ fn use_ram_for(no_ram: bool, force_ram: bool, prefix: &str, ram_root_present: bo
 }
 
 /// Apply the RAM/disk policy: when [`should_use_ram`] returns true, create a
-/// RAM directory and rewrite `args.output_prefix` to live inside it.
-/// Always returns a [`SpillPolicy`]; when on disk it passes the prefix
-/// through.  Where available memory cannot be read, the heuristic writes
+/// RAM directory whose files take the stem of the output prefix, the
+/// [`SpillPolicy`] naming the prefix of each page; on disk the policy
+/// passes the prefix through.  Where available memory cannot be read, the heuristic writes
 /// to disk and an explicit `--ram` or `--ram-path` is refused, since pages
 /// could not be spilled before memory ran out.
 ///
 /// # Errors
 /// The directory cannot be created (see [`create_ram_dir`]), or RAM output
 /// was requested where available memory cannot be read.
-pub(crate) fn redirect_to_ram(args: &mut Args) -> std::io::Result<(RamDirGuard, SpillPolicy)> {
-    let original_prefix = args.prefix().to_owned();
+pub(crate) fn redirect_to_ram(config: &Config) -> std::io::Result<(RamDirGuard, SpillPolicy)> {
+    let original_prefix = config.flags.prefix().to_owned();
     let passthrough = |prefix| {
         (
             RamDirGuard { dir: None },
@@ -485,11 +485,11 @@ pub(crate) fn redirect_to_ram(args: &mut Args) -> std::io::Result<(RamDirGuard, 
         )
     };
 
-    if !should_use_ram(args) {
+    if !should_use_ram(config) {
         return Ok(passthrough(original_prefix));
     }
     if available_memory().is_none() {
-        if args.ram || args.ram_path.is_some() {
+        if config.flags.ram || config.flags.ram_path.is_some() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "RAM output needs the system's available memory, which cannot be read \
@@ -499,7 +499,10 @@ pub(crate) fn redirect_to_ram(args: &mut Args) -> std::io::Result<(RamDirGuard, 
         return Ok(passthrough(original_prefix));
     }
 
-    let dir = create_ram_dir(args.ram_path.as_deref().map(Path::new), Path::new(RAM_ROOT))?;
+    let dir = create_ram_dir(
+        config.flags.ram_path.as_deref().map(Path::new),
+        Path::new(RAM_ROOT),
+    )?;
     let guard = RamDirGuard {
         dir: Some(dir.clone()),
     };
@@ -524,7 +527,6 @@ pub(crate) fn redirect_to_ram(args: &mut Args) -> std::io::Result<(RamDirGuard, 
         )
     })?;
 
-    args.output_prefix = Some(ram_prefix.clone());
     Ok((
         guard,
         SpillPolicy::new(Targets::Ram {

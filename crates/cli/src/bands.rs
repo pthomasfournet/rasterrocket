@@ -20,7 +20,7 @@ use pdf_raster::{
 };
 use raster::Bitmap;
 
-use crate::args::{Args, InvertWhen, OutputFormat, ThresholdArg};
+use crate::args::{Config, InvertWhen, OutputFormat, ThresholdArg};
 use crate::cleanup::Page;
 use crate::naming::output_path_with_prefix;
 use crate::print::{PageSink, page_encoder};
@@ -46,30 +46,31 @@ pub(crate) enum FileFormat {
 }
 
 impl BandOutput {
-    /// The output of `args` when its pages are written band by band: a
+    /// The output of `config` when its pages are written band by band: a
     /// PPM, PNG or TIFF file or the print spool, under no stage that needs
     /// the whole page (the camera stages, `--deskew`, `--clean-borders`,
     /// `--clean-background`, `--threshold sauvola`, `--invert auto` at 8
     /// bits), outside a fax document.  `None` renders pages whole.
-    pub(crate) fn of(args: &Args) -> Option<Self> {
-        let camera = args.camera_options();
-        if args.faxing()
+    pub(crate) fn of(config: &Config) -> Option<Self> {
+        let camera = config.flags.camera_options();
+        if config.flags.faxing()
             || camera.crop
             || camera.rectify
             || camera.dewarp
             || camera.split_spreads
-            || args.deskew
-            || args.clean_borders
-            || args.clean_background
-            || args.threshold == ThresholdArg::Sauvola
-            || (args.invert_when() == InvertWhen::Auto && args.depth() == SampleDepth::Eight)
+            || config.flags.deskew
+            || config.flags.clean_borders
+            || config.flags.clean_background
+            || config.flags.threshold == ThresholdArg::Sauvola
+            || (config.invert_when() == InvertWhen::Auto
+                && config.flags.depth() == SampleDepth::Eight)
         {
             return None;
         }
-        if args.printing() {
+        if config.flags.printing() {
             return Some(Self::Print);
         }
-        let format = match args.output_format() {
+        let format = match config.output_format() {
             OutputFormat::Ppm => FileFormat::Ppm,
             OutputFormat::Png => FileFormat::Png,
             OutputFormat::Tiff(compression) => FileFormat::Tiff(compression),
@@ -93,18 +94,18 @@ enum Model {
 }
 
 impl Model {
-    fn of(args: &Args) -> Self {
-        if args.cmyk() {
+    fn of(config: &Config) -> Self {
+        if config.flags.cmyk() {
             Self::Cmyk
-        } else if args.mono {
+        } else if config.mono() {
             Self::Mono
-        } else if args.luma_output() {
+        } else if config.luma_output() {
             Self::Gray {
-                alpha: args.transparent,
+                alpha: config.flags.transparent,
             }
         } else {
             Self::Rgb {
-                alpha: args.transparent,
+                alpha: config.flags.transparent,
             }
         }
     }
@@ -207,10 +208,10 @@ fn render_into(
     session: &RasterSession,
     page_num: u32,
     params: &RenderParams,
-    args: &Args,
+    config: &Config,
     mut push: impl FnMut(RowImage<'_>) -> Result<(), RenderError>,
 ) -> Result<(), RenderError> {
-    if args.invert_when() == InvertWhen::Auto {
+    if config.invert_when() == InvertWhen::Auto {
         let canvas = render_page_canvas(session, page_num, params)?;
         let invert = match &canvas {
             FinishedCanvas::Rgb8(rgb) => tone::is_reversed_out8(rgb),
@@ -219,11 +220,11 @@ fn render_into(
             FinishedCanvas::Gray16(gray) => tone::is_reversed_out(gray),
             FinishedCanvas::Cmyk8(_) | FinishedCanvas::Cmyk16(_) => false,
         };
-        return prepared(BandBitmap::of(&canvas), 0, args, invert, &mut push);
+        return prepared(BandBitmap::of(&canvas), 0, config, invert, &mut push);
     }
-    let invert = args.invert_when() == InvertWhen::Always;
+    let invert = config.invert_when() == InvertWhen::Always;
     render_page_bands(session, page_num, params, |band| {
-        prepared(band.bitmap, band.y, args, invert, &mut push)
+        prepared(band.bitmap, band.y, config, invert, &mut push)
     })
     .map(drop)
     .map_err(|e| match e {
@@ -237,13 +238,13 @@ fn render_into(
 fn prepared(
     band: BandBitmap<'_>,
     y: u32,
-    args: &Args,
+    config: &Config,
     invert: bool,
     push: &mut impl FnMut(RowImage<'_>) -> Result<(), RenderError>,
 ) -> Result<(), RenderError> {
     match band {
-        BandBitmap::Rgb8(band) => prepared8(band, y, args, invert, push),
-        BandBitmap::Rgb16(band) => match tone::prepare_band16(band, invert, args) {
+        BandBitmap::Rgb8(band) => prepared8(band, y, config, invert, push),
+        BandBitmap::Rgb16(band) => match tone::prepare_band16(band, invert, config) {
             None => push(RowImage::Rgb16(band)),
             Some(page) => push(page.row_image()),
         },
@@ -264,11 +265,11 @@ fn prepared(
 fn prepared8(
     band: &Bitmap<Rgb8>,
     y: u32,
-    args: &Args,
+    config: &Config,
     invert: bool,
     push: &mut impl FnMut(RowImage<'_>) -> Result<(), RenderError>,
 ) -> Result<(), RenderError> {
-    match tone::prepare_band(band, y, args, invert) {
+    match tone::prepare_band(band, y, config, invert) {
         None => push(RowImage::Rgb(band)),
         // A band writer takes the two levels of a bilevel band as luma.
         Some(Page::Mono(luma)) => push(RowImage::Gray(&luma)),
@@ -277,7 +278,7 @@ fn prepared8(
 }
 
 /// Write `image`, a whole page, to `out` as the page file of `format`, at
-/// the resolution and tagged with the output profile of `args`: through
+/// the resolution and tagged with the output profile of `config`: through
 /// the writers a page in bands takes.  Its colour model and depth are the
 /// image's.
 ///
@@ -288,7 +289,7 @@ pub(crate) fn write_whole(
     out: BufWriter<File>,
     format: OutputFormat,
     image: RowImage<'_>,
-    args: &Args,
+    config: &Config,
 ) -> Result<BufWriter<File>, RenderError> {
     let format = match format {
         OutputFormat::Ppm => FileFormat::Ppm,
@@ -320,8 +321,8 @@ pub(crate) fn write_whole(
         out,
         format,
         (model, depth),
-        (size, args.dpi()),
-        args.output_icc.as_ref(),
+        (size, config.dpi()),
+        config.output_icc(),
     )?;
     writer.push(image)?;
     writer.finish()
@@ -337,7 +338,7 @@ pub(crate) fn write_whole(
 pub(crate) fn write_page_banded(
     session: &RasterSession,
     (page_num, total_pages): (u32, u32),
-    args: &Args,
+    config: &Config,
     (format, spill): (FileFormat, &SpillPolicy),
     params: &RenderParams,
     size: (u32, u32),
@@ -348,20 +349,20 @@ pub(crate) fn write_page_banded(
     )]
     let (number, total) = (page_num as i32, total_pages as i32);
     let path_of = |prefix: &str| {
-        output_path_with_prefix(prefix, args, number, total, args.output_format(), None)
+        output_path_with_prefix(prefix, config, number, total, config.output_format(), None)
     };
     // A page that finds the RAM file system full is rendered again for
     // its file on disk (see `SpillPolicy::write_page`).
     spill.write_page(path_of, |out| {
-        let model = (Model::of(args), args.depth());
+        let model = (Model::of(config), config.flags.depth());
         let mut writer = FileWriter::new(
             out,
             format,
             model,
-            (size, args.dpi()),
-            args.output_icc.as_ref(),
+            (size, config.dpi()),
+            config.output_icc(),
         )?;
-        render_into(session, page_num, params, args, |band| writer.push(band))?;
+        render_into(session, page_num, params, config, |band| writer.push(band))?;
         writer.finish()
     })
 }
@@ -379,24 +380,24 @@ pub(crate) fn write_page_banded(
 pub(crate) fn print_page_banded(
     session: &RasterSession,
     page_num: u32,
-    args: &Args,
+    config: &Config,
     sink: &PageSink,
     params: &RenderParams,
     (size, dpi): ((u32, u32), (f64, f64)),
 ) -> Result<(), RenderError> {
-    let model = Model::of(args);
+    let model = Model::of(config);
     let layout = pdf_raster::CanvasLayout {
-        depth: args.canvas_depth(),
+        depth: config.flags.canvas_depth(),
         ..params.canvas_layout()
     };
     let page_bytes = u64::from(size.0) * u64::from(size.1) * u64::from(layout.bytes_per_px());
     let rgb = matches!(model, Model::Rgb { .. });
     let mut encoder = page_encoder(
         (size, dpi),
-        (rgb, args.depth()),
-        page_bytes > args.band_bytes(),
+        (rgb, config.flags.depth()),
+        page_bytes > config.flags.band_bytes(),
     )?;
-    render_into(session, page_num, params, args, |band| {
+    render_into(session, page_num, params, config, |band| {
         Ok(encoder.push(band)?)
     })?;
     #[expect(
@@ -410,21 +411,21 @@ pub(crate) fn print_page_banded(
 #[cfg(test)]
 mod tests {
     use super::{BandOutput, FileFormat};
-    use crate::args::args_with;
+    use crate::args::config_with;
 
     #[test]
     fn whole_page_stages_and_formats_render_pages_whole() {
         let file = |format| Some(BandOutput::File(format));
-        assert_eq!(BandOutput::of(&args_with(&[])), file(FileFormat::Ppm));
+        assert_eq!(BandOutput::of(&config_with(&[])), file(FileFormat::Ppm));
         assert_eq!(
-            BandOutput::of(&args_with(&["--png"])),
+            BandOutput::of(&config_with(&["--png"])),
             file(FileFormat::Png)
         );
         assert!(matches!(
-            BandOutput::of(&args_with(&["--tiff", "--mono"])),
+            BandOutput::of(&config_with(&["--tiff", "--mono"])),
             Some(BandOutput::File(FileFormat::Tiff(_)))
         ));
-        assert!(BandOutput::of(&args_with(&["--invert=always"])).is_some());
+        assert!(BandOutput::of(&config_with(&["--invert=always"])).is_some());
         for argv in [
             &["--jpeg"][..],
             &["--invert=auto"],
@@ -435,7 +436,7 @@ mod tests {
             &["--clean-background"],
             &["--threshold", "sauvola", "--mono"],
         ] {
-            assert_eq!(BandOutput::of(&args_with(argv)), None, "{argv:?}");
+            assert_eq!(BandOutput::of(&config_with(argv)), None, "{argv:?}");
         }
     }
 }

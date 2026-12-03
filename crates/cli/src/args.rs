@@ -6,6 +6,10 @@ use camera::CameraOptions;
 use clap::Parser;
 use pdf_raster::{BackendPolicy, PageBox, RenderPurpose, RenderRegion, Rotation, SessionConfig};
 
+mod config;
+
+pub(crate) use config::Config;
+
 /// Parse `--jpegopt`: comma-separated `quality=N` (0–100),
 /// `progressive=y|n` and `optimize=y|n`; a later item overrides an earlier
 /// one of its key, and an empty item is skipped.
@@ -115,15 +119,15 @@ pub(crate) struct Args {
         value_name = "DPI",
         value_parser = parse_positive_dpi
     )]
-    pub resolution: Option<f64>,
+    resolution: Option<f64>,
 
     /// Horizontal resolution in DPI (overrides -r).
     #[arg(long = "rx", value_name = "DPI", value_parser = parse_positive_dpi)]
-    pub resolution_x: Option<f64>,
+    resolution_x: Option<f64>,
 
     /// Vertical resolution in DPI (overrides -r).
     #[arg(long = "ry", value_name = "DPI", value_parser = parse_positive_dpi)]
-    pub resolution_y: Option<f64>,
+    resolution_y: Option<f64>,
 
     /// Scale each page to fit a PIXELS × PIXELS box: the longer edge is
     /// PIXELS long and the aspect ratio is kept.  Overrides -r, --rx, --ry,
@@ -226,13 +230,13 @@ pub(crate) struct Args {
 
     /// Output TIFF.
     #[arg(long)]
-    pub tiff: bool,
+    tiff: bool,
 
     /// TIFF compression: `none` (default), `packbits`, `lzw`, `deflate`,
     /// or, with --mono, the fax codings `g3` (one-dimensional), `g3-2d`
     /// and `g4`.
     #[arg(long = "tiffcompression", value_name = "METHOD", value_enum)]
-    pub tiffcompression: Option<TiffMethod>,
+    tiffcompression: Option<TiffMethod>,
 
     /// Render over a transparent background instead of white paper: PNG
     /// or TIFF with an alpha channel, the page's coverage × opacity, colour
@@ -256,7 +260,7 @@ pub(crate) struct Args {
 
     /// Output 1-bit mono: PBM, or a two-level PNG, JPEG or TIFF.
     #[arg(long = "mono")]
-    pub mono: bool,
+    mono: bool,
 
     /// Convert every page to the ICC profile FILE once composited and tag
     /// the output with it (PNG iCCP, TIFF tag 34675, JPEG APP2, the
@@ -338,18 +342,13 @@ pub(crate) struct Args {
     #[arg(long = "working-space", value_name = "SPACE", value_enum)]
     pub working_space: Option<WorkingSpaceArg>,
 
-    /// The ICC profile the output is tagged with: --output-profile's,
-    /// set from the session's profile once it is read.
-    #[arg(skip)]
-    pub output_icc: Option<encode::IccProfile>,
-
     /// Write a fax document: one TIFF Class F file, `OUTPUT_PREFIX.tif`,
     /// every page 1728 pixels wide (landscape pages turned), bilevel, at
     /// the --fax-resolution, coded as --tiffcompression `g3` (default),
     /// `g3-2d` or `g4`.  Pages reversed out of a dark ground are inverted unless --invert
     /// says otherwise.
     #[arg(long)]
-    pub fax: bool,
+    fax: bool,
 
     /// Fax resolution: `fine` (204 × 196 dpi, default) or `standard`
     /// (204 × 98 dpi).
@@ -392,7 +391,7 @@ pub(crate) struct Args {
         require_equals = true,
         default_missing_value = "always"
     )]
-    pub invert: Option<InvertWhen>,
+    invert: Option<InvertWhen>,
 
     /// Print the pages through the system's print service, colour, or
     /// gray with --gray and --mono.  On Linux and macOS CUPS's `lp` takes
@@ -404,7 +403,7 @@ pub(crate) struct Args {
     /// within the same default.  Pages render for printing unless --purpose
     /// says otherwise.  No `OUTPUT_PREFIX` is given.
     #[arg(long)]
-    pub print: bool,
+    print: bool,
 
     /// The printer --print submits to, else the default one: a CUPS queue
     /// (`lp -d NAME`), or on Windows a printer's name as --list-printers
@@ -560,17 +559,6 @@ pub(crate) struct Args {
     /// largest page the renderer accepts at any budget.
     #[arg(long = "max-page-mib", value_name = "MIB", value_parser = clap::value_parser!(u64).range(1..=MAX_PAGE_MIB))]
     pub max_page_mib: Option<u64>,
-
-    /// Set by [`Self::apply_print_preset`] when the print resolution is
-    /// chosen per page.
-    #[arg(skip)]
-    pub print_resolution_per_page: bool,
-
-    /// The printable areas of the Windows printer the job prints on, set
-    /// when its job begins (see [`crate::print::begin`]).
-    #[cfg(windows)]
-    #[arg(skip)]
-    pub print_surfaces: Option<crate::print::gdi::Surfaces>,
 
     /// The most memory a band of a page holds while it renders, in MiB
     /// (default 64; 1 to 65536).  A page larger than one band renders in
@@ -1008,92 +996,15 @@ impl Args {
         camera
     }
 
-    /// The halftone screen of `--dither halftone` at the output
-    /// resolution, or `None` for thresholding.
-    pub(crate) fn screen(&self) -> Option<raster::ScreenParams> {
-        (self.dither == DitherArg::Halftone).then(|| {
-            if self.x_dpi().min(self.y_dpi()) < 300.0 {
-                raster::ScreenParams {
-                    kind: raster::ScreenType::Dispersed,
-                    size: 4,
-                    dot_radius: 2,
-                }
-            } else {
-                raster::ScreenParams {
-                    kind: raster::ScreenType::StochasticClustered,
-                    size: 64,
-                    dot_radius: 2,
-                }
-            }
-        })
-    }
-
     /// The bytes of a band of a page ([`Self::band_mib`]).
     pub(crate) fn band_bytes(&self) -> u64 {
         self.band_mib
             .map_or(pdf_raster::DEFAULT_BAND_BYTES, |mib| mib << 20)
     }
 
-    /// Which pages `--invert` turns.
-    pub(crate) fn invert_when(&self) -> InvertWhen {
-        self.invert.unwrap_or(InvertWhen::Never)
-    }
-
     /// The depth of the rendered pages' samples.
     pub(crate) fn depth(&self) -> pdf_raster::SampleDepth {
         self.depth.into()
-    }
-
-    /// Effective horizontal DPI.
-    pub(crate) fn x_dpi(&self) -> f64 {
-        self.resolution_x.or(self.resolution).unwrap_or(150.0)
-    }
-
-    /// Effective vertical DPI.
-    pub(crate) fn y_dpi(&self) -> f64 {
-        self.resolution_y.or(self.resolution).unwrap_or(150.0)
-    }
-
-    /// The resolution `(x, y)` recorded in output files that carry one:
-    /// the resolution flags, also under the `--scale-to` flags.
-    pub(crate) fn dpi(&self) -> (f64, f64) {
-        (self.x_dpi(), self.y_dpi())
-    }
-
-    /// Device pixels per point `(x, y)` for a page of `width_pts × height_pts`
-    /// (after `/Rotate`): from `--scale-to` when given, else from
-    /// `--scale-to-x` / `--scale-to-y`, an axis given neither taking the
-    /// other's scale when only one is set, and otherwise from the resolution
-    /// flags.  A fax page takes its scales from [`crate::fax::layout`].
-    pub(crate) fn scales(&self, (width_pts, height_pts): (f64, f64)) -> (f64, f64) {
-        if let Some(n) = self.scale_to {
-            let s = f64::from(n) / width_pts.max(height_pts);
-            return (s, s);
-        }
-        let x = self.scale_to_x.map(|n| f64::from(n) / width_pts);
-        let y = self.scale_to_y.map(|n| f64::from(n) / height_pts);
-        match (x, y) {
-            (Some(x), Some(y)) => (x, y),
-            (Some(x), None) => (x, x),
-            (None, Some(y)) => (y, y),
-            (None, None) => {
-                let (x, y) = self.page_dpi((width_pts, height_pts));
-                (x / 72.0, y / 72.0)
-            }
-        }
-    }
-
-    /// The scales [`Self::scales`] gives every page, when they do not
-    /// depend on the page: `None` under the `--scale-to` flags, a fax
-    /// layout, or a per-page print resolution.
-    #[cfg(feature = "cache")]
-    pub(crate) fn uniform_scales(&self) -> Option<(f64, f64)> {
-        let per_page = self.faxing()
-            || self.print_resolution_per_page
-            || self.scale_to.is_some()
-            || self.scale_to_x.is_some()
-            || self.scale_to_y.is_some();
-        (!per_page).then(|| (self.x_dpi() / 72.0, self.y_dpi() / 72.0))
     }
 
     /// The area `-x`/`-y`/`-W`/`-H` select on a page of `page_w × page_h`
@@ -1131,7 +1042,6 @@ impl Args {
     pub(crate) fn validate_format_flags(&self) -> Result<(), String> {
         self.validate_depth_flags()?;
         self.validate_cmyk_flags()?;
-        self.validate_transparent_flags()?;
         self.validate_output_profile_flags()?;
         self.validate_fax_flags()?;
         self.validate_print_flags()?;
@@ -1284,52 +1194,6 @@ impl Args {
             Some((_, what, why)) => Err(format!("--depth 16 is refused with {what}: {why}")),
             None => Ok(()),
         }
-    }
-
-    /// Refuse `--transparent` with an output that carries no alpha channel
-    /// and with the flags that work on opaque pages.
-    fn validate_transparent_flags(&self) -> Result<(), String> {
-        if !self.transparent {
-            return Ok(());
-        }
-        let opaque = [
-            (self.mono, "--mono"),
-            (self.invert.is_some(), "--invert"),
-            (self.crop, "--crop"),
-            (self.rectify, "--rectify"),
-            (self.dewarp, "--dewarp"),
-            (self.split_spreads, "--split-spreads"),
-            (self.deskew, "--deskew"),
-            (self.clean_borders, "--clean-borders"),
-            (self.clean_background, "--clean-background"),
-            (self.faxing(), "--fax"),
-            (self.printing(), "--print"),
-        ];
-        if let Some((_, flag)) = opaque.iter().find(|(set, _)| *set) {
-            return Err(format!(
-                "--transparent writes pages with an alpha channel; drop {flag}"
-            ));
-        }
-        if self.is_comic_input() {
-            return Err(
-                "--transparent renders PDF input; a comic archive's pages are opaque images"
-                    .to_owned(),
-            );
-        }
-        if self.png || self.tiff {
-            return Ok(());
-        }
-        let format = if self.jpeg_output() {
-            "JPEG"
-        } else if self.luma_output() {
-            "PGM"
-        } else {
-            "PPM"
-        };
-        Err(format!(
-            "--transparent needs an output with an alpha channel: {format} has none; \
-             add --png or --tiff"
-        ))
     }
 
     /// Refuse `--intent`, `--bpc` and `--preserve-black` without
@@ -1505,18 +1369,6 @@ impl Args {
         }
     }
 
-    /// The warning of an output that cannot carry the output profile:
-    /// PPM and PGM files, whose pixels are still converted.
-    pub(crate) fn untagged_output_warning(&self) -> Option<String> {
-        let netpbm =
-            !(self.png || self.jpeg_output() || self.tiff || self.printing() || self.faxing());
-        (self.output_profile.is_some() && netpbm).then(|| {
-            "PPM and PGM files cannot carry an ICC profile: the pages hold --output-profile's \
-             device values untagged; add --png or --tiff to embed the profile"
-                .to_owned()
-        })
-    }
-
     /// The input path, `-` for standard input; empty only under
     /// `--list-printers`, which clap admits without an input and which
     /// renders nothing.
@@ -1534,36 +1386,6 @@ impl Args {
                     .iter()
                     .any(|comic| e.eq_ignore_ascii_case(comic))
             })
-    }
-
-    /// Whether pages are written in luma: `--gray`, `--mono`, or a gray
-    /// output profile.
-    pub(crate) fn luma_output(&self) -> bool {
-        self.gray
-            || self.mono
-            || self
-                .output_icc
-                .as_ref()
-                .is_some_and(|icc| icc.channels() == 1)
-    }
-
-    /// Validate the flags whose meaning depends on the output profile's
-    /// colour space; call once [`Self::output_icc`] holds the parsed
-    /// `--output-profile`.
-    pub(crate) fn validate_profile_dependent_flags(&self) -> Result<(), String> {
-        self.validate_deskew_flags()
-    }
-
-    /// Refuse `--deskew` with colour output: deskew straightens gray pages.
-    fn validate_deskew_flags(&self) -> Result<(), String> {
-        if self.deskew && !(self.luma_output() || self.faxing()) {
-            return Err(
-                "--deskew applies to gray pages only: add --gray, --mono or --fax, \
-                        or drop --deskew"
-                    .to_owned(),
-            );
-        }
-        Ok(())
     }
 
     /// Refuse `--threshold sauvola` without bilevel output and with
@@ -1587,25 +1409,6 @@ impl Args {
             );
         }
         Ok(())
-    }
-
-    /// The resolution, in dots per inch, that sizes the OCR-preparation
-    /// windows of a `width × height` page: the smaller of the output
-    /// resolutions, or for comic input, whose pages carry none, the long
-    /// side over 11 inches.
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "the value is clamped to [1, u32::MAX] before the cast"
-    )]
-    pub(crate) fn ocr_dpi(&self, width: u32, height: u32) -> u32 {
-        if self.is_comic_input() {
-            return (width.max(height) / 11).max(1);
-        }
-        self.x_dpi()
-            .min(self.y_dpi())
-            .round()
-            .clamp(1.0, f64::from(u32::MAX)) as u32
     }
 
     /// Whether a fax document is written: `--fax`, or `--fax-to`, which
@@ -1700,59 +1503,9 @@ impl Args {
         Ok(())
     }
 
-    /// Expand `--print`: implied by `--printer`, at the resolution
-    /// [`crate::print::default_dpi`] picks for each page unless a
-    /// resolution flag is given ([`crate::print::PRINT_DPI`] as the
-    /// resolution of the run, for what does not depend on the page).  Call
-    /// after [`Self::validate_format_flags`].
-    pub(crate) const fn apply_print_preset(&mut self) {
-        if !self.printing() {
-            return;
-        }
-        self.print = true;
-        if self.resolution.is_none() && self.resolution_x.is_none() && self.resolution_y.is_none() {
-            self.resolution = Some(crate::print::PRINT_DPI);
-            self.print_resolution_per_page = true;
-        }
-    }
-
-    /// The resolution `(x, y)` of a page of `width_pts × height_pts`: the
-    /// print default for its size under `--print` without a resolution
-    /// flag, else the run's ([`Self::dpi`]).  On a Windows printer the
-    /// default is at most the printer's resolution, times the page's fit
-    /// scale ([`crate::print::gdi::Surfaces::render_dpi`]); for a page
-    /// whose printed size is known only once it is rendered
-    /// ([`Self::reshapes_pages`]) it is the printer's resolution alone
-    /// ([`crate::print::gdi::Surfaces::device_dpi`]), and the page is
-    /// scaled to its place.
-    pub(crate) fn page_dpi(&self, page_pts: (f64, f64)) -> (f64, f64) {
-        if self.print_resolution_per_page {
-            let layout = pdf_raster::CanvasLayout::new(self.canvas_depth(), false);
-            let dpi = crate::print::default_dpi(page_pts, layout.bytes_per_px());
-            #[cfg(windows)]
-            let dpi = self.print_surfaces.map_or(dpi, |surfaces| {
-                if self.reshapes_pages() {
-                    surfaces.device_dpi(dpi)
-                } else {
-                    surfaces.render_dpi(page_pts, dpi)
-                }
-            });
-            (dpi, dpi)
-        } else {
-            self.dpi()
-        }
-    }
-
     /// Whether a page's size after cleanup can differ from its rendered
     /// size: `--crop`, `--rectify`, `--split-spreads`, or the
     /// `-x`/`-y`/`-W`/`-H` area.
-    #[cfg_attr(
-        not(windows),
-        expect(
-            dead_code,
-            reason = "only the Windows print route sizes pages by the sheet"
-        )
-    )]
     pub(crate) const fn reshapes_pages(&self) -> bool {
         self.crop
             || self.rectify
@@ -1824,44 +1577,6 @@ impl Args {
                 "--fax codes its pages g3, g3-2d or g4, not {}",
                 method.name()
             )),
-        }
-    }
-
-    /// Expand `--fax` into the flags it implies: bilevel TIFF, Group 3
-    /// one-dimensional coding unless another fax coding is chosen, the fax
-    /// resolution, and `--invert=auto` unless `--invert` is given.  Call
-    /// after [`Self::validate_format_flags`].
-    pub(crate) fn apply_fax_preset(&mut self) {
-        if !self.faxing() {
-            return;
-        }
-        self.fax = true;
-        self.tiff = true;
-        self.mono = true;
-        self.tiffcompression = Some(self.tiffcompression.unwrap_or(TiffMethod::G3));
-        self.invert = Some(self.invert.unwrap_or(InvertWhen::Auto));
-        self.resolution_x = Some(crate::fax::FAX_X_DPI);
-        self.resolution_y = Some(self.fax_resolution.unwrap_or(FaxResolution::Fine).y_dpi());
-    }
-
-    /// The TIFF compression `--tiffcompression` selects at the vertical
-    /// resolution.
-    pub(crate) fn tiff_compression(&self) -> encode::TiffCompression {
-        self.tiffcompression
-            .unwrap_or(TiffMethod::None)
-            .compression(self.y_dpi())
-    }
-
-    /// Resolved output format.
-    pub(crate) fn output_format(&self) -> OutputFormat {
-        if self.png {
-            OutputFormat::Png
-        } else if self.jpeg_output() {
-            OutputFormat::Jpeg(self.jpegopt.unwrap_or_default())
-        } else if self.tiff {
-            OutputFormat::Tiff(self.tiff_compression())
-        } else {
-            OutputFormat::Ppm
         }
     }
 }
@@ -2052,7 +1767,7 @@ impl Args {
     /// feature (`vulkan`, or `d3d12` on Windows)
     /// ([`SessionConfig::check_gpu_pages`]), so the refusal precedes any
     /// decryption prompt and covers comic input, which opens no session.
-    pub(crate) fn session_config(&self) -> Result<SessionConfig, String> {
+    fn session_config(&self) -> Result<SessionConfig, String> {
         // Precedence: explicit `--backend <X>` wins; otherwise consult
         // `PDF_RASTER_BACKEND`; otherwise default to Auto.  Distinguishing
         // "user passed --backend auto" from "user passed nothing" requires
@@ -2154,7 +1869,6 @@ impl Args {
         #[cfg(feature = "cache")]
         {
             config.prefetch = self.prefetch;
-            config.prefetch_scale = self.uniform_scales();
         }
         config.check_gpu_pages().map_err(|e| e.to_string())?;
         Ok(config)
@@ -2221,9 +1935,26 @@ pub(crate) fn args_with(flags: &[&str]) -> Args {
     Args::parse_from(argv)
 }
 
+/// The configuration `flags` resolve to; see [`args_with`].
+#[cfg(test)]
+pub(crate) fn config_with(flags: &[&str]) -> Config {
+    Config::resolve(args_with(flags))
+        .expect("the flags resolve")
+        .0
+}
+
 #[cfg(test)]
 mod page_list_tests {
     use super::*;
+    use crate::print::Sheet;
+
+    /// [`Config::new`] for the flags `argv` parses to, after
+    /// [`Args::validate_format_flags`] accepts them.
+    fn presets(argv: &[&str]) -> Config {
+        let flags = Args::parse_from(argv);
+        flags.validate_format_flags().expect("the flags are valid");
+        Config::new(flags)
+    }
 
     fn base_args() -> Args {
         args_with(&[])
@@ -2304,13 +2035,13 @@ mod page_list_tests {
 
     #[test]
     fn ocr_windows_follow_the_resolution_or_the_comic_page_size() {
-        assert_eq!(args_with(&["-r", "300"]).ocr_dpi(2550, 3300), 300);
+        assert_eq!(config_with(&["-r", "300"]).ocr_dpi(2550, 3300), 300);
         assert_eq!(
-            args_with(&["--rx", "200", "--ry", "100"]).ocr_dpi(10, 10),
+            config_with(&["--rx", "200", "--ry", "100"]).ocr_dpi(10, 10),
             100
         );
-        assert_eq!(args_with(&[]).ocr_dpi(10, 10), 150);
-        let comic = Args::parse_from(["rrocket", "book.cbz", "out"]);
+        assert_eq!(config_with(&[]).ocr_dpi(10, 10), 150);
+        let comic = presets(&["rrocket", "book.cbz", "out"]);
         assert_eq!(comic.ocr_dpi(2200, 3300), 300);
         assert_eq!(comic.ocr_dpi(5, 3), 1);
     }
@@ -2575,7 +2306,7 @@ mod page_list_tests {
     #[cfg(feature = "cache")]
     #[test]
     fn the_prefetch_scale_is_the_resolution_unless_it_depends_on_the_page() {
-        let scale = |argv: &[&str]| args_with(argv).session_config().unwrap().prefetch_scale;
+        let scale = |argv: &[&str]| Config::resolve(args_with(argv)).unwrap().1.prefetch_scale;
         assert_eq!(scale(&["--rx", "144", "--ry", "36"]), Some((2.0, 0.5)));
         assert_eq!(scale(&["--scale-to", "400"]), None);
         assert_eq!(scale(&["--scale-to-y", "300"]), None);
@@ -2584,7 +2315,7 @@ mod page_list_tests {
     #[test]
     fn scale_to_flags_set_the_page_scales() {
         let page = (200.0, 100.0);
-        let scales = |argv: &[&str]| args_with(argv).scales(page);
+        let scales = |argv: &[&str]| config_with(argv).scales(page, Sheet::default());
         assert_eq!(scales(&["-r", "144"]), (2.0, 2.0));
         assert_eq!(scales(&["--rx", "144", "--ry", "36"]), (2.0, 0.5));
         assert_eq!(scales(&["--scale-to", "400", "-r", "300"]), (2.0, 2.0));
@@ -2762,29 +2493,25 @@ mod page_list_tests {
         // 36 × 44 in at 600 dpi: 570 Mpx, under the 8-bit threshold, over
         // the 16-bit one.
         let page = (36.0 * 72.0, 44.0 * 72.0);
-        let mut eight = Args::parse_from(["rrocket", "--print", "in.pdf"]);
-        let mut sixteen = Args::parse_from(["rrocket", "--print", "--depth", "16", "in.pdf"]);
-        let (eight_ok, sixteen_ok) = (
-            eight.validate_format_flags(),
-            sixteen.validate_format_flags(),
+        let eight = presets(&["rrocket", "--print", "in.pdf"]);
+        let sixteen = presets(&["rrocket", "--print", "--depth", "16", "in.pdf"]);
+        let sheet = Sheet::default();
+        assert_eq!(eight.page_dpi(page, sheet).0, crate::print::PRINT_DPI);
+        assert_eq!(
+            sixteen.page_dpi(page, sheet).0,
+            crate::print::LARGE_FORMAT_DPI
         );
-        assert!(eight_ok.is_ok() && sixteen_ok.is_ok());
-        eight.apply_print_preset();
-        sixteen.apply_print_preset();
-        assert_eq!(eight.page_dpi(page).0, crate::print::PRINT_DPI);
-        assert_eq!(sixteen.page_dpi(page).0, crate::print::LARGE_FORMAT_DPI);
         // The wide working space is painted at 16 bits at --depth 8.
         let profiled = |extra: &[&str]| {
-            let mut args = Args::parse_from(
-                [
-                    &["rrocket", "--print", "--output-profile", "p.icc"],
-                    extra,
-                    &["in.pdf"],
-                ]
-                .concat(),
-            );
-            args.apply_print_preset();
-            args.page_dpi(page).0
+            let argv = [
+                &["rrocket", "--print", "--output-profile", "p.icc"],
+                extra,
+                &["in.pdf"],
+            ]
+            .concat();
+            Config::new(Args::parse_from(argv))
+                .page_dpi(page, Sheet::default())
+                .0
         };
         assert_eq!(profiled(&[]), crate::print::LARGE_FORMAT_DPI);
         assert_eq!(
@@ -2805,7 +2532,9 @@ mod page_list_tests {
         let jpeg = args_with(&["--jpegcmyk", "--jpegopt", "quality=90"]);
         assert!(jpeg.validate_format_flags().is_ok());
         assert!(jpeg.cmyk() && jpeg.jpeg_output());
-        assert!(matches!(jpeg.output_format(), OutputFormat::Jpeg(o) if o.quality == 90));
+        assert!(
+            matches!(Config::new(jpeg).output_format(), OutputFormat::Jpeg(o) if o.quality == 90)
+        );
         assert!(!base_args().cmyk());
         for (argv, needle) in [
             (&["--cmyk"][..], "PPM has none; add --tiff or --jpeg"),
@@ -2840,19 +2569,15 @@ mod page_list_tests {
 
     #[test]
     fn fax_expands_to_bilevel_fax_coded_tiff_and_refuses_what_it_fixes() {
-        let mut fax = args_with(&["--fax", "--fax-resolution", "standard"]);
-        assert!(fax.validate_format_flags().is_ok());
-        fax.apply_fax_preset();
-        assert!(fax.mono && fax.tiff);
+        let fax = config_with(&["--fax", "--fax-resolution", "standard"]);
+        assert!(fax.mono());
         assert_eq!(fax.invert_when(), InvertWhen::Auto);
         assert_eq!(fax.dpi(), (204.0, 98.0));
         assert_eq!(
             fax.output_format(),
             OutputFormat::Tiff(encode::TiffCompression::Group3 { k: None })
         );
-        let mut g4 = args_with(&["--fax", "--tiffcompression", "g4", "--invert=never"]);
-        assert!(g4.validate_format_flags().is_ok());
-        g4.apply_fax_preset();
+        let g4 = config_with(&["--fax", "--tiffcompression", "g4", "--invert=never"]);
         assert_eq!(g4.invert_when(), InvertWhen::Never);
         assert_eq!(g4.dpi(), (204.0, 196.0));
         assert_eq!(
@@ -2885,9 +2610,14 @@ mod page_list_tests {
 
     #[test]
     fn fax_to_implies_fax_and_a_queue_needs_a_number() {
-        let mut to = args_with(&["--fax-to", "+1 555 0100", "--fax-queue", "Fax"]);
-        to.apply_fax_preset();
-        assert!(to.fax && to.mono && to.tiff);
+        let to = Config::new(args_with(&[
+            "--fax-to",
+            "+1 555 0100",
+            "--fax-queue",
+            "Fax",
+        ]));
+        assert!(to.flags.faxing() && to.mono());
+        assert!(matches!(to.output_format(), OutputFormat::Tiff(_)));
         assert!(Args::try_parse_from(["rrocket", "--fax-queue", "Fax", "in.pdf", "out"]).is_err());
         assert!(Args::try_parse_from(["rrocket", "--fax-to", "-x", "in.pdf", "out"]).is_err());
     }
@@ -2922,29 +2652,29 @@ mod page_list_tests {
         let printed = print_args(&["--print-file", "out.pdf"]);
         if cfg!(windows) {
             let args = printed.unwrap();
-            assert!(args.print);
+            assert!(args.flags.printing());
             assert_eq!(
-                args.print_file.as_deref(),
+                args.flags.print_file.as_deref(),
                 Some(std::path::Path::new("out.pdf"))
             );
         } else {
-            let err = printed.unwrap_err();
+            let Err(err) = printed else {
+                panic!("--print-file is taken off Windows");
+            };
             assert!(err.contains("Windows printer"), "{err}");
         }
     }
 
     #[test]
     fn tiff_compression_resolves_and_its_misuse_is_refused() {
-        let tiff = args_with(&["--tiff"]);
-        assert!(tiff.validate_format_flags().is_ok());
+        let tiff = config_with(&["--tiff"]);
         assert_eq!(
             tiff.output_format(),
             OutputFormat::Tiff(encode::TiffCompression::None)
         );
         assert_eq!(tiff.output_format().extension_with_mode(false, true), "tif");
         for (dpi, k) in [("196", 4), ("98", 2)] {
-            let fax = args_with(&["--tiff", "--mono", "--tiffcompression", "g3-2d", "-r", dpi]);
-            assert!(fax.validate_format_flags().is_ok());
+            let fax = config_with(&["--tiff", "--mono", "--tiffcompression", "g3-2d", "-r", dpi]);
             assert_eq!(
                 fax.output_format(),
                 OutputFormat::Tiff(encode::TiffCompression::Group3 {
@@ -2973,7 +2703,7 @@ mod page_list_tests {
         ] {
             let args = args_with(flags);
             assert!(args.transparent);
-            assert!(args.validate_format_flags().is_ok(), "{flags:?}");
+            assert!(Config::resolve(args).is_ok(), "{flags:?}");
         }
         for (flags, needle) in [
             (&["--transparent"][..], "PPM has none; add --png or --tiff"),
@@ -2984,11 +2714,15 @@ mod page_list_tests {
             (&["--transparent", "--png", "--crop"], "drop --crop"),
             (&["--transparent", "--fax"], "drop --fax"),
         ] {
-            let err = args_with(flags).validate_format_flags().unwrap_err();
+            let Err(err) = Config::resolve(args_with(flags)) else {
+                panic!("{flags:?} resolved");
+            };
             assert!(err.contains(needle), "{flags:?}: {err}");
         }
         let comic = Args::parse_from(["rrocket", "--transparent", "--png", "a.cbz", "out"]);
-        let err = comic.validate_format_flags().unwrap_err();
+        let Err(err) = Config::resolve(comic) else {
+            panic!("comic input resolved");
+        };
         assert!(err.contains("PDF input"), "{err}");
     }
 
@@ -3016,8 +2750,7 @@ mod page_list_tests {
         ] {
             assert!(parse_jpeg_options(bad).is_err(), "{bad}");
         }
-        let jpeg = args_with(&["--jpeg", "--jpegopt", "quality=40"]);
-        assert!(jpeg.validate_format_flags().is_ok());
+        let jpeg = config_with(&["--jpeg", "--jpegopt", "quality=40"]);
         assert!(matches!(jpeg.output_format(), OutputFormat::Jpeg(o) if o.quality == 40));
         for flags in [&["--jpegopt", "quality=40"][..], &["--jpeg", "--png"]] {
             assert!(
@@ -3027,14 +2760,13 @@ mod page_list_tests {
         }
     }
 
-    fn print_args(flags: &[&str]) -> Result<Args, String> {
+    fn print_args(flags: &[&str]) -> Result<Config, String> {
         let mut command_line = vec!["rrocket"];
         command_line.extend_from_slice(flags);
         command_line.push("in.pdf");
-        let mut parsed = Args::try_parse_from(command_line).map_err(|e| e.to_string())?;
+        let parsed = Args::try_parse_from(command_line).map_err(|e| e.to_string())?;
         parsed.validate_format_flags()?;
-        parsed.apply_print_preset();
-        Ok(parsed)
+        Ok(Config::new(parsed))
     }
 
     /// The Windows print route hands the driver 8-bit sRGB bitmaps: it
@@ -3070,23 +2802,29 @@ mod page_list_tests {
     fn print_needs_no_prefix_and_defaults_to_600_dpi_for_printing() {
         let args = print_args(&["--print"]).unwrap();
         assert_eq!(args.dpi(), (600.0, 600.0));
-        assert_eq!(args.session_config().unwrap().purpose, RenderPurpose::Print);
+        assert_eq!(
+            args.flags.session_config().unwrap().purpose,
+            RenderPurpose::Print
+        );
         // The resolution follows the page: 360 dpi for a 44 × 120 in roll.
         let (letter, roll) = ((612.0, 792.0), (3168.0, 8640.0));
-        assert_eq!(args.page_dpi(letter), (600.0, 600.0));
-        assert_eq!(args.page_dpi(roll), (360.0, 360.0));
-        assert_eq!(args.scales(roll), (5.0, 5.0));
+        assert_eq!(args.page_dpi(letter, Sheet::default()), (600.0, 600.0));
+        assert_eq!(args.page_dpi(roll, Sheet::default()), (360.0, 360.0));
+        assert_eq!(args.scales(roll, Sheet::default()), (5.0, 5.0));
         let args = print_args(&["--printer", "Office", "--rx", "300", "--ry", "600"]).unwrap();
-        assert!(args.print);
+        assert!(args.flags.printing());
         assert_eq!(args.dpi(), (300.0, 600.0));
         assert_eq!(
-            args.page_dpi(roll),
+            args.page_dpi(roll, Sheet::default()),
             (300.0, 600.0),
             "a resolution flag wins"
         );
         let args = print_args(&["--print", "--purpose", "view", "-r", "1200"]).unwrap();
         assert_eq!(args.dpi(), (1200.0, 1200.0));
-        assert_eq!(args.session_config().unwrap().purpose, RenderPurpose::View);
+        assert_eq!(
+            args.flags.session_config().unwrap().purpose,
+            RenderPurpose::View
+        );
         // Without --print the prefix is required.
         assert!(Args::try_parse_from(["rrocket", "in.pdf"]).is_err());
     }

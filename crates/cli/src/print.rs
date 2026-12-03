@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use color::SampleDepth;
 use encode::{PdfPage, PdfPageEncoder, RowImage, RowLayout};
 
-use crate::args::Args;
+use crate::args::Config;
 use crate::cleanup::{Page, SpreadHalf};
 use crate::render::{PageCollector, RenderError};
 
@@ -233,30 +233,82 @@ pub(crate) type PrintSpool = Spool<cups::Document>;
 #[cfg(windows)]
 pub(crate) type PrintSpool = Spool<windows::Job>;
 
-/// Begin the print job `args` asks for.  On Windows this opens the printer
-/// and starts the job, and records the printer's sheet in `args` for the
-/// resolution of each page (see [`Args::page_dpi`]).
+/// The sheet a print job's pages are fitted to: on Windows the printable
+/// areas of the printer's sheet; elsewhere none, the job's document
+/// holding each page at its own size.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Sheet {
+    #[cfg(windows)]
+    surfaces: Option<gdi::Surfaces>,
+}
+
+impl Sheet {
+    /// The sheet of the printer `spool` prints on.
+    pub(crate) const fn of(spool: &PrintSpool) -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                surfaces: Some(spool.out.surfaces()),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = spool;
+            Self {}
+        }
+    }
+
+    /// The print resolution `dpi` of a page of `page_pts` fitted to the
+    /// sheet.  On a Windows printer it is at most the printer's
+    /// resolution, times the page's fit scale
+    /// ([`gdi::Surfaces::render_dpi`]); for a page whose printed size is
+    /// known only once it is rendered (`reshapes`) it is the printer's
+    /// resolution alone ([`gdi::Surfaces::device_dpi`]), and the page is
+    /// scaled to its place.  Without a sheet it is `dpi`.
+    #[cfg_attr(
+        not(windows),
+        expect(
+            clippy::unused_self,
+            clippy::missing_const_for_fn,
+            reason = "only a Windows sheet changes the resolution"
+        )
+    )]
+    pub(crate) fn fit_dpi(self, page_pts: (f64, f64), dpi: f64, reshapes: bool) -> f64 {
+        #[cfg(windows)]
+        {
+            self.surfaces.map_or(dpi, |surfaces| {
+                if reshapes {
+                    surfaces.device_dpi(dpi)
+                } else {
+                    surfaces.render_dpi(page_pts, dpi)
+                }
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (page_pts, reshapes);
+            dpi
+        }
+    }
+}
+
+/// Begin the print job `config` asks for.  On Windows this opens the
+/// printer and starts the job; the printer's sheet ([`Sheet::of`]) fits
+/// the resolution of each page (see [`Config::page_dpi`]).
 ///
 /// # Errors
 ///
 /// The job could not be begun: on Linux and macOS the spool file could not
 /// be made; on Windows the printer could not be opened or cannot print the
 /// job as asked.
-#[cfg_attr(
-    not(windows),
-    expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "on Windows the job records the printer's sheet in `args`"
-    )
-)]
-pub(crate) fn begin(args: &mut Args) -> Result<PrintSpool, String> {
+pub(crate) fn begin(config: &Config) -> Result<PrintSpool, String> {
     #[cfg(not(windows))]
     {
-        cups::begin(args)
+        cups::begin(config)
     }
     #[cfg(windows)]
     {
-        windows::begin(args, None)
+        windows::begin(config, None)
     }
 }
 
@@ -266,14 +318,14 @@ pub(crate) fn begin(args: &mut Args) -> Result<PrintSpool, String> {
 /// # Errors
 ///
 /// No page was written, or the job was refused.
-pub(crate) fn complete(spool: PrintSpool, args: &Args) -> Result<(), String> {
+pub(crate) fn complete(spool: PrintSpool, config: &Config) -> Result<(), String> {
     #[cfg(not(windows))]
     {
-        cups::complete(spool, args)
+        cups::complete(spool, config)
     }
     #[cfg(windows)]
     {
-        let _ = args;
+        let _ = config;
         spool.out.finish()
     }
 }

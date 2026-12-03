@@ -1570,7 +1570,9 @@ through the fork's safe single-picture entry point `decode_still`
 Binary entry point. Thin glue over `rasterrocket` + `rasterrocket-encode`.
 
 ```
-clap args → SessionConfig → open_session → rayon ThreadPool
+clap Args → Config::resolve (flags validated, --fax / --print presets,
+              output profile read) → Config + SessionConfig
+  → open_session → rayon ThreadPool
   → pool.install(|| per page: prescan_session,
                     render_page_bands (streamed outputs) or render_page_canvas,
                     tone (gray, mono, invert) per band,
@@ -1578,6 +1580,13 @@ clap args → SessionConfig → open_session → rayon ThreadPool
   → pool.broadcast(release_gpu_thread_state) // teardown before pool drops
   → main returns ExitCode                   // RAM-output guard and pool drop
 ```
+
+`Args` holds the flags as clap parsed them and is not changed afterwards;
+`Config` (`args/config.rs`) is built from it once, and what the presets
+settle (bilevel TIFF and the fax resolution under `--fax`, the per-page
+print resolution under `--print`, the output profile's ICC tag) is read
+from `Config`'s methods only.  A Windows printer's sheet, known once its
+job begins, travels with the print document (`print::Sheet`).
 
 All rendering is inside `pool.install()`. The broadcast teardown is the last thing
 that happens before the pool is dropped, ensuring GPU decoders are released while

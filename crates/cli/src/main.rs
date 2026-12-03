@@ -29,7 +29,7 @@ mod tone;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use args::Args;
+use args::{Args, Config};
 use clap::Parser;
 use mimalloc::MiMalloc;
 use rayon::prelude::*;
@@ -75,9 +75,9 @@ fn read_stdin_pdf() -> Result<Vec<u8>, String> {
 /// # Errors
 ///
 /// The failure exit status, the error reported.
-fn begin_output(args: &mut Args) -> Result<(ram::RamDirGuard, ram::SpillPolicy), ExitCode> {
+fn begin_output(config: &Config) -> Result<(ram::RamDirGuard, ram::SpillPolicy), ExitCode> {
     interrupt::catch();
-    ram::redirect_to_ram(args).map_err(fail)
+    ram::redirect_to_ram(config).map_err(fail)
 }
 
 /// Every exit path returns through here rather than `std::process::exit`,
@@ -93,7 +93,7 @@ fn main() -> ExitCode {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
         .try_init();
 
-    let mut args = Args::parse();
+    let args = Args::parse();
     if args.list_printers {
         return match print::list_printers() {
             Ok(list) if list.is_empty() => {
@@ -108,38 +108,21 @@ fn main() -> ExitCode {
         };
     }
 
-    if args.odd_only && args.even_only {
-        return fail("--odd and --even are mutually exclusive");
-    }
-    if let Err(e) = args
-        .validate_format_flags()
-        .and_then(|()| args.validate_backend_env())
-    {
-        return fail(e);
-    }
-    args.apply_fax_preset();
-    args.apply_print_preset();
-
-    let mut session_config = match args.session_config() {
-        Ok(config) => config,
+    let (config, mut session_config) = match Config::resolve(args) {
+        Ok(resolved) => resolved,
         Err(e) => return fail(e),
     };
-    if let Some(profile) = &session_config.output_profile {
-        match encode::IccProfile::new(std::sync::Arc::clone(profile.bytes())) {
-            Ok(icc) => args.output_icc = Some(icc),
-            Err(e) => return fail(format_args!("--output-profile cannot be embedded: {e}")),
-        }
-    }
-    if let Err(e) = args.validate_profile_dependent_flags() {
-        return fail(e);
-    }
-    if let Some(warning) = args.untagged_output_warning() {
+    if let Some(warning) = config.untagged_output_warning() {
         note!("rrocket: warning: {warning}");
     }
 
     // The password is an input to decryption, not an authorisation: it is
     // passed whether or not the gate ran, and does nothing without it.
-    session_config.password = args.password.as_deref().map(pdf_raster::Password::from);
+    session_config.password = config
+        .flags
+        .password
+        .as_deref()
+        .map(pdf_raster::Password::from);
 
     // Dispatch on the input extension. Comic archives render via the comic crate
     // and share the PDF path's output encoder; everything else (incl. `.pdf` and
@@ -150,16 +133,16 @@ fn main() -> ExitCode {
     // after any prompt, so an interrupt before it ends the process at once,
     // with nothing to remove.
     #[cfg(not(feature = "comic"))]
-    if args.is_comic_input() {
+    if config.flags.is_comic_input() {
         return fail("comic-archive input needs a build with the `comic` feature");
     }
     #[cfg(feature = "comic")]
-    if args.is_comic_input() {
-        let (_ram_guard, spill_policy) = match begin_output(&mut args) {
+    if config.flags.is_comic_input() {
+        let (_ram_guard, spill_policy) = match begin_output(&config) {
             Ok(output) => output,
             Err(status) => return status,
         };
-        return match comic::run(&args, &spill_policy, session_config) {
+        return match comic::run(&config, &spill_policy, session_config) {
             Ok((0, _)) => fail("no pages rendered"),
             // Per-page errors were already printed to stderr inside `run`; a
             // non-zero exit makes the partial failure observable via `$?`,
@@ -171,7 +154,7 @@ fn main() -> ExitCode {
     }
 
     // `-` names standard input, read to its end and parsed from memory.
-    let stdin_pdf = if args.input() == "-" {
+    let stdin_pdf = if config.flags.input() == "-" {
         match read_stdin_pdf() {
             Ok(bytes) => Some(bytes),
             Err(e) => return fail(e),
@@ -186,12 +169,12 @@ fn main() -> ExitCode {
     // standard input leaves no terminal to prompt on, so only
     // `--decrypt-owned` or its environment variable authorise it.
     let encrypted = stdin_pdf.as_deref().map_or_else(
-        || pdf_raster::is_encrypted(std::path::Path::new(args.input())),
+        || pdf_raster::is_encrypted(std::path::Path::new(config.flags.input())),
         pdf_raster::is_encrypted_bytes,
     );
     if encrypted {
         // Never silently strip in production: require an explicit decision.
-        let authorized = decrypt_gate::prompt_decrypt(args.decrypt_owned);
+        let authorized = decrypt_gate::prompt_decrypt(config.flags.decrypt_owned);
         if !authorized {
             // Abort with the accurate, actionable error — not the
             // misleading "document has no pages", not a silent strip.
@@ -200,24 +183,24 @@ fn main() -> ExitCode {
         session_config.decrypt_authorized = true;
     }
 
-    let (_ram_guard, spill_policy) = match begin_output(&mut args) {
+    let (_ram_guard, spill_policy) = match begin_output(&config) {
         Ok(output) => output,
         Err(status) => return status,
     };
 
-    let pool = match pool::RenderPool::new(args.num_threads) {
+    let pool = match pool::RenderPool::new(config.flags.num_threads) {
         Ok(pool) => pool,
         Err(e) => return fail(format_args!("cannot start the render thread pool: {e}")),
     };
 
     let opened = stdin_pdf.map_or_else(
-        || pdf_raster::open_session(std::path::Path::new(args.input()), &session_config),
+        || pdf_raster::open_session(std::path::Path::new(config.flags.input()), &session_config),
         |bytes| pdf_raster::open_session_from_bytes(bytes, &session_config),
     );
     let session = match opened {
         Ok(session) => session,
         Err(e) => {
-            diagnostics::report_open_error(&e, &args, session_config.policy);
+            diagnostics::report_open_error(&e, &config, session_config.policy);
             return ExitCode::FAILURE;
         }
     };
@@ -230,7 +213,7 @@ fn main() -> ExitCode {
         return fail(format_args!("document has too many pages ({n} > i32::MAX)"));
     };
 
-    let (pages, page_warnings) = match args.build_page_list(total) {
+    let (pages, page_warnings) = match config.flags.build_page_list(total) {
         Ok(selection) => selection,
         Err(e) => return fail(e),
     };
@@ -239,7 +222,7 @@ fn main() -> ExitCode {
     }
 
     let n_pages = pages.len();
-    let log = progress::PageLog::new(args.timings, args.progress, n_pages);
+    let log = progress::PageLog::new(config.flags.timings, config.flags.progress, n_pages);
 
     #[expect(
         clippy::cast_sign_loss,
@@ -247,16 +230,15 @@ fn main() -> ExitCode {
     )]
     let total_u32 = total as u32;
 
-    if args.fax && u16::try_from(n_pages).is_err() {
+    let faxing = config.flags.faxing();
+    if faxing && u16::try_from(n_pages).is_err() {
         return fail(format_args!(
             "a fax document holds at most 65535 pages; {n_pages} are selected"
         ));
     }
-    let fax = args
-        .fax
-        .then(|| fax::FaxDocument::new(args.tiff_compression(), args.dpi()));
-    let mut spool = if args.print {
-        match print::begin(&mut args) {
+    let fax = faxing.then(|| fax::FaxDocument::new(config.tiff_compression(), config.dpi()));
+    let mut spool = if config.flags.printing() {
+        match print::begin(&config) {
             Ok(spool) => Some(spool),
             Err(e) => return fail(format_args!("nothing printed: {e}")),
         }
@@ -266,7 +248,7 @@ fn main() -> ExitCode {
     let print_pages = print::PageSink::new();
     let document = match (&fax, &spool) {
         (Some(fax), _) => render::Document::Fax(fax),
-        (_, Some(_)) => render::Document::Print(&print_pages),
+        (_, Some(spool)) => render::Document::Print(&print_pages, print::Sheet::of(spool)),
         (None, None) => render::Document::None,
     };
     // A fax document or print job is made whole or not at all: once a
@@ -289,7 +271,7 @@ fn main() -> ExitCode {
                 &session,
                 page_u32,
                 total_u32,
-                &args,
+                &config,
                 &spill_policy,
                 document,
             )
@@ -326,7 +308,7 @@ fn main() -> ExitCode {
     if let Some(spool) = spool {
         // Page errors are reported whether or not the spool failed.
         let pages_failed = !errors.is_empty();
-        let status = diagnostics::report_errors(errors, &args);
+        let status = diagnostics::report_errors(errors, &config);
         if interrupt::interrupted() {
             return fail("nothing printed: interrupted; the print job is aborted");
         }
@@ -339,19 +321,19 @@ fn main() -> ExitCode {
             note!("rrocket: nothing printed: pages failed to render");
             return status;
         }
-        if let Err(e) = print::complete(spool, &args) {
+        if let Err(e) = print::complete(spool, &config) {
             return fail(format_args!("nothing printed: {e}"));
         }
         return ExitCode::SUCCESS;
     }
     if interrupt::interrupted() {
-        let _ = diagnostics::report_errors(errors, &args);
+        let _ = diagnostics::report_errors(errors, &config);
         return fail("interrupted: the pages not yet begun were not rendered");
     }
     if let Some(document) = fax {
         // A fax missing pages would read as complete: none is written.
         if !errors.is_empty() {
-            let status = diagnostics::report_errors(errors, &args);
+            let status = diagnostics::report_errors(errors, &config);
             note!("rrocket: no fax document written: pages failed to render");
             return status;
         }
@@ -359,11 +341,11 @@ fn main() -> ExitCode {
         if let Err(e) = document.write(&path) {
             return fail(format_args!("fax document not written: {e}"));
         }
-        if let Some(number) = &args.fax_to
-            && let Err(e) = fax::submit(&path, number, args.fax_queue.as_deref())
+        if let Some(number) = &config.flags.fax_to
+            && let Err(e) = fax::submit(&path, number, config.flags.fax_queue.as_deref())
         {
             return fail(format_args!("fax to {number} not sent: {e}"));
         }
     }
-    diagnostics::report_errors(errors, &args)
+    diagnostics::report_errors(errors, &config)
 }

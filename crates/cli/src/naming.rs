@@ -2,20 +2,27 @@
 
 use crate::cleanup::SpreadHalf;
 
-use crate::args::{Args, OutputFormat};
+use crate::args::{Config, OutputFormat};
 
-/// Compute the output filename for a given page using `args.output_prefix`.
+/// Compute the output filename for a given page using `config.flags.output_prefix`.
 ///
 /// Kept as a thin wrapper around [`output_path_with_prefix`] so existing tests
 /// (and any future callers that don't need to override the prefix) stay simple.
 #[cfg(test)]
 pub(crate) fn output_path(
-    args: &Args,
+    config: &Config,
     page_num: i32,
     total_pages: i32,
     format: OutputFormat,
 ) -> String {
-    output_path_with_prefix(args.prefix(), args, page_num, total_pages, format, None)
+    output_path_with_prefix(
+        config.flags.prefix(),
+        config,
+        page_num,
+        total_pages,
+        format,
+        None,
+    )
 }
 
 /// Compute the output filename for a given page with an explicit prefix
@@ -37,27 +44,28 @@ pub(crate) fn output_path(
 /// - `--singlefile` → `"out.ppm"`
 pub(crate) fn output_path_with_prefix(
     prefix: &str,
-    args: &Args,
+    config: &Config,
     page_num: i32,
     total_pages: i32,
     format: OutputFormat,
     half: Option<SpreadHalf>,
 ) -> String {
-    let sep = args.separator;
-    let ext = format.extension_with_mode(args.luma_output(), args.mono);
+    let sep = config.flags.separator;
+    let ext = format.extension_with_mode(config.luma_output(), config.mono());
     let suffix = match half {
         None => "",
         Some(SpreadHalf::Left) => "a",
         Some(SpreadHalf::Right) => "b",
     };
-    if args.single_file {
+    if config.flags.single_file {
         return if suffix.is_empty() {
             format!("{prefix}.{ext}")
         } else {
             format!("{prefix}{sep}{suffix}.{ext}")
         };
     }
-    let digits = args
+    let digits = config
+        .flags
         .force_num_digits
         .map_or_else(|| digit_width(total_pages), usize::from);
     format!("{prefix}{sep}{page_num:0digits$}{suffix}.{ext}")
@@ -76,9 +84,9 @@ mod tests {
     use super::*;
     use clap::Parser as _;
 
-    use crate::args::Args;
+    use crate::args::{Args, Config};
 
-    fn make_args(prefix: &str, sep: char, force: Option<u8>) -> Args {
+    fn make_args(prefix: &str, sep: char, force: Option<u8>) -> Config {
         let sep = sep.to_string();
         let digits = force.map(|n| n.to_string());
         let mut argv = vec!["rrocket", "--sep", &sep];
@@ -86,7 +94,7 @@ mod tests {
             argv.extend(["--forcenum", digits]);
         }
         argv.extend(["in.pdf", prefix]);
-        Args::parse_from(argv)
+        Config::resolve(Args::parse_from(argv)).unwrap().0
     }
 
     #[test]
@@ -143,7 +151,7 @@ mod tests {
     #[test]
     fn single_file_drops_the_page_number() {
         let mut a = make_args("cover", '-', Some(3));
-        a.single_file = true;
+        a.flags.single_file = true;
         let path = |half| output_path_with_prefix("cover", &a, 4, 10, OutputFormat::Png, half);
         assert_eq!(path(None), "cover.png");
         assert_eq!(path(Some(SpreadHalf::Left)), "cover-a.png");
