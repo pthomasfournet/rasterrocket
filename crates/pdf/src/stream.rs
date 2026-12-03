@@ -81,7 +81,12 @@ pub(crate) fn decode_stream(raw: &[u8], dict: &Dictionary) -> Result<Decoded, St
     let mut truncated = None;
     for (i, filter) in filters.iter().enumerate() {
         let params = params_list.get(i).and_then(|o| o.as_ref());
-        let stage = apply_filter(filter, &data, params)?;
+        // The last stage of an image's chain outputs its samples, whose
+        // length the image dictionary gives.
+        let size_hint = (i + 1 == filters.len())
+            .then(|| image_samples_len(dict, params.and_then(Object::as_dict)))
+            .flatten();
+        let stage = apply_filter(filter, &data, params, size_hint)?;
         data = stage.bytes;
         truncated = truncated.or(stage.truncated);
         if data.len() > MAX_DECOMPRESSED {
@@ -119,13 +124,21 @@ pub fn is_decoded_filter(name: &[u8]) -> bool {
     DECODED_FILTERS.contains(&name)
 }
 
-fn apply_filter(filter: &[u8], data: &[u8], params: Option<&Object>) -> Result<Decoded, String> {
+/// Apply one filter of a chain to `data`; `size_hint`, when given, is the
+/// expected length of a `FlateDecode` stage's output.
+fn apply_filter(
+    filter: &[u8],
+    data: &[u8],
+    params: Option<&Object>,
+    size_hint: Option<usize>,
+) -> Result<Decoded, String> {
     match filter {
         b"FlateDecode" => apply_flate(
             data,
             params
                 .and_then(Object::as_dict)
                 .map(|d| d as &dyn DictLookup),
+            size_hint,
         )
         .map_err(|e| e.to_string()),
         b"LZWDecode" => apply_lzw(data, params),
@@ -153,13 +166,18 @@ fn apply_filter(filter: &[u8], data: &[u8], params: Option<&Object>) -> Result<D
 
 // ── FlateDecode ───────────────────────────────────────────────────────────────
 
-/// Decode `FlateDecode` data, then undo the predictor named by `params`.
-fn apply_flate(data: &[u8], params: Option<&dyn DictLookup>) -> Result<Decoded, std::io::Error> {
+/// Decode `FlateDecode` data, then undo the predictor named by `params`;
+/// `size_hint` is the expected length of the inflated data, if known.
+fn apply_flate(
+    data: &[u8],
+    params: Option<&dyn DictLookup>,
+    size_hint: Option<usize>,
+) -> Result<Decoded, std::io::Error> {
     if data.is_empty() {
         return Ok(Decoded::whole(Vec::new()));
     }
 
-    let mut out = decompress_zlib(data)?;
+    let mut out = decompress_zlib(data, size_hint)?;
 
     if let Some(p) = params {
         out.bytes = apply_png_predictor(out.bytes, p)
@@ -185,7 +203,92 @@ pub(crate) const MAX_DECOMPRESSED: usize = 1 << 26;
 /// An `InvalidData` error when the stream is malformed beyond recovery or
 /// its output exceeds 1 GiB.
 pub fn inflate(data: &[u8]) -> Result<Vec<u8>, std::io::Error> {
-    decompress_zlib(data).map(|out| out.bytes)
+    decompress_zlib(data, None).map(|out| out.bytes)
+}
+
+/// The most bytes a deflate stream of `n` bytes can inflate to, with slack
+/// for the zlib framing: a deflate block codes at most 258 bytes in one
+/// length/distance pair of at least two bits, about 1032 bytes a byte.
+const fn max_inflated_len(n: usize) -> usize {
+    n.saturating_mul(1032).saturating_add(1024)
+}
+
+/// The first output buffer length for inflating `data`: `guess`, the
+/// estimate from the input length alone, raised to `size_hint` where that
+/// is larger and `data` can inflate to it, and never past
+/// [`MAX_DECOMPRESSED`].  The buffer still doubles when the output does
+/// not fit.
+fn inflate_capacity(data: &[u8], guess: usize, size_hint: Option<usize>) -> usize {
+    let hint = size_hint.map_or(0, |h| h.min(max_inflated_len(data.len())));
+    guess.max(hint).min(MAX_DECOMPRESSED)
+}
+
+/// The length of the samples an image's stream decodes to, before the
+/// predictor of its final `FlateDecode` stage (parameters `params`) is
+/// undone: `/Height` rows of `/Width` pixels of `/BitsPerComponent` bits
+/// per colour component, each row padded to a byte (ISO 32000-2 §8.9.5),
+/// or under a predictor the rows its `/Columns`, `/Colors` and
+/// `/BitsPerComponent` give, a PNG predictor's with a tag byte each
+/// (§7.4.4.4).  The component count is that of a direct colour space; an
+/// indirect or ICC-based one counts four, the most but `DeviceN`'s.
+/// `None` when `dict` is not an image's or lacks a direct size.
+fn image_samples_len(dict: &Dictionary, params: Option<&Dictionary>) -> Option<usize> {
+    if dict.get(b"Subtype").and_then(Object::as_name) != Some(b"Image") {
+        return None;
+    }
+    let positive = |key: &[u8]| {
+        dict.get(key)
+            .and_then(Object::as_i64)
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0)
+    };
+    let rows = positive(b"Height")?;
+    let predictor = params.and_then(|p| p.get_i64(b"Predictor")).unwrap_or(1);
+    let (row_bits, tag) = if predictor >= 2 {
+        let param = |key: &[u8], default: i64| {
+            usize::try_from(params?.get_i64(key).unwrap_or(default).max(1)).ok()
+        };
+        let bits = param(b"Colors", 1)?
+            .checked_mul(param(b"BitsPerComponent", 8)?)?
+            .checked_mul(param(b"Columns", 1)?)?;
+        (bits, usize::from(predictor >= 10))
+    } else {
+        let mask = dict.get(b"ImageMask").and_then(Object::as_bool) == Some(true);
+        let (components, bpc) = if mask {
+            (1, 1)
+        } else {
+            (
+                colour_components(dict.get(b"ColorSpace")?),
+                positive(b"BitsPerComponent")?,
+            )
+        };
+        (
+            positive(b"Width")?
+                .checked_mul(components)?
+                .checked_mul(bpc)?,
+            0,
+        )
+    };
+    rows.checked_mul(row_bits.div_ceil(8).checked_add(tag)?)
+}
+
+/// The colour components of the colour space `cs` (ISO 32000-2 §8.6):
+/// four where it is indirect, ICC-based or unknown.
+fn colour_components(cs: &Object) -> usize {
+    let family = match cs {
+        Object::Array(a) => a.first().and_then(Object::as_name),
+        other => other.as_name(),
+    };
+    match family {
+        Some(b"DeviceGray" | b"G" | b"CalGray" | b"Indexed" | b"I" | b"Separation") => 1,
+        Some(b"DeviceRGB" | b"RGB" | b"CalRGB" | b"Lab") => 3,
+        Some(b"DeviceN") => cs
+            .as_array()
+            .and_then(|a| a.get(1))
+            .and_then(Object::as_array)
+            .map_or(4, <[Object]>::len),
+        _ => 4,
+    }
 }
 
 /// flate2-backed decompression with partial-output tolerance.
@@ -197,15 +300,18 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, std::io::Error> {
 ///
 /// Bounded at [`MAX_DECOMPRESSED`] via `Read::take`; `read_to_end` would
 /// otherwise grow the output `Vec` without limit.
-fn decompress_zlib_flate2(data: &[u8]) -> Result<Decoded, std::io::Error> {
+fn decompress_zlib_flate2(
+    data: &[u8],
+    size_hint: Option<usize>,
+) -> Result<Decoded, std::io::Error> {
     use flate2::read::{DeflateDecoder, ZlibDecoder};
     use std::io::Read;
 
     // 3× input is a good initial guess for typical text/PostScript-ish
     // payloads; capping at 16 MiB avoids reserving gigabytes when called
     // with a multi-hundred-MB compressed stream.
-    let initial_cap = data.len().saturating_mul(3).min(16 * 1024 * 1024);
-    let mut out = Vec::with_capacity(initial_cap);
+    let guess = data.len().saturating_mul(3).min(16 * 1024 * 1024);
+    let mut out = Vec::with_capacity(inflate_capacity(data, guess, size_hint));
     // +1 so we can detect the case where the decompressor *would* produce
     // more than the cap; if `read_to_end` consumes exactly the cap+1 byte
     // we know to error rather than silently truncate.
@@ -258,15 +364,15 @@ fn decompress_zlib_flate2(data: &[u8]) -> Result<Decoded, std::io::Error> {
 }
 
 #[cfg(feature = "libdeflate")]
-fn decompress_zlib(data: &[u8]) -> Result<Decoded, std::io::Error> {
+fn decompress_zlib(data: &[u8], size_hint: Option<usize>) -> Result<Decoded, std::io::Error> {
     use libdeflater::{DecompressionError, Decompressor};
 
     // libdeflate is a non-streaming, in-memory decoder: it needs the output
     // buffer sized up-front. Start at 4× input (typical text streams compress
     // 3-6×), then double on InsufficientSpace until either we succeed or hit
-    // the 1 GiB cap.
-    let initial_cap = data.len().saturating_mul(4).clamp(64, 16 * 1024 * 1024);
-    let mut out = vec![0u8; initial_cap];
+    // the 1 GiB cap.  An image's dictionary gives its length instead.
+    let guess = data.len().saturating_mul(4).clamp(64, 16 * 1024 * 1024);
+    let mut out = vec![0u8; inflate_capacity(data, guess, size_hint)];
     let mut decoder = Decompressor::new();
 
     loop {
@@ -296,20 +402,24 @@ fn decompress_zlib(data: &[u8]) -> Result<Decoded, std::io::Error> {
                 // path which tolerates partial output the way the
                 // pre-libdeflate code did for real-world malformed PDFs.
                 if data.len() > 2
-                    && let Ok(raw) = decompress_raw_deflate(&data[2..])
+                    && let Ok(raw) = decompress_raw_deflate(&data[2..], size_hint)
                 {
                     return Ok(Decoded::whole(raw));
                 }
-                return decompress_zlib_flate2(data);
+                return decompress_zlib_flate2(data, size_hint);
             }
         }
     }
 }
 
 #[cfg(feature = "libdeflate")]
-fn decompress_raw_deflate(data: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+fn decompress_raw_deflate(
+    data: &[u8],
+    size_hint: Option<usize>,
+) -> Result<Vec<u8>, std::io::Error> {
     use libdeflater::{DecompressionError, Decompressor};
-    let mut out = vec![0u8; data.len().saturating_mul(4).clamp(64, 16 * 1024 * 1024)];
+    let guess = data.len().saturating_mul(4).clamp(64, 16 * 1024 * 1024);
+    let mut out = vec![0u8; inflate_capacity(data, guess, size_hint)];
     let mut decoder = Decompressor::new();
     loop {
         match decoder.deflate_decompress(data, &mut out) {
@@ -340,8 +450,8 @@ fn decompress_raw_deflate(data: &[u8]) -> Result<Vec<u8>, std::io::Error> {
 }
 
 #[cfg(not(feature = "libdeflate"))]
-fn decompress_zlib(data: &[u8]) -> Result<Decoded, std::io::Error> {
-    decompress_zlib_flate2(data)
+fn decompress_zlib(data: &[u8], size_hint: Option<usize>) -> Result<Decoded, std::io::Error> {
+    decompress_zlib_flate2(data, size_hint)
 }
 
 // ── BrotliDecode ──────────────────────────────────────────────────────────────
@@ -1244,7 +1354,7 @@ mod tests {
             } else {
                 b"x\x9c+\xc9\xc8,\x06\x00\x04]\x01\xc1"
             };
-            let out = apply_filter(name, encoded, None).map(|d| d.bytes);
+            let out = apply_filter(name, encoded, None, None).map(|d| d.bytes);
             assert!(
                 out.as_deref() != Ok(encoded),
                 "{} passed its input through",
@@ -1259,7 +1369,7 @@ mod tests {
         ] {
             assert!(!is_decoded_filter(codec));
             assert_eq!(
-                apply_filter(codec, b"abc", None),
+                apply_filter(codec, b"abc", None, None),
                 Ok(Decoded::whole(b"abc".to_vec()))
             );
         }
@@ -1377,7 +1487,7 @@ mod tests {
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
         enc.write_all(original).unwrap();
         let compressed = enc.finish().unwrap();
-        let decompressed = apply_flate(&compressed, None).unwrap();
+        let decompressed = apply_flate(&compressed, None, None).unwrap();
         assert_eq!(decompressed, Decoded::whole(original.to_vec()));
     }
 
@@ -1417,7 +1527,7 @@ mod tests {
         let n = compressed.len();
         compressed[n - 1] ^= 0xFF;
 
-        let flate2 = decompress_zlib_flate2(&compressed).unwrap();
+        let flate2 = decompress_zlib_flate2(&compressed, None).unwrap();
         assert_eq!(flate2, Decoded::whole(original.clone()));
         let mut dict = Dictionary::new();
         dict.set(b"Filter", Object::Name(b"FlateDecode".to_vec()));
@@ -1439,9 +1549,103 @@ mod tests {
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
         enc.write_all(&original).unwrap();
         let compressed = enc.finish().unwrap();
-        let decompressed = apply_flate(&compressed, None).unwrap();
+        let decompressed = apply_flate(&compressed, None, None).unwrap();
         assert_eq!(decompressed.bytes.len(), original.len());
         assert_eq!(decompressed, Decoded::whole(original));
+    }
+
+    /// An image dictionary of `entries`.
+    fn image_dict(entries: &[(&str, Object)]) -> Dictionary {
+        let mut dict = Dictionary::new();
+        dict.set(b"Subtype", Object::Name(b"Image".to_vec()));
+        for (key, value) in entries {
+            dict.set(key, value.clone());
+        }
+        dict
+    }
+
+    fn params_dict(entries: &[(&str, i64)]) -> Dictionary {
+        let mut dict = Dictionary::new();
+        for &(key, value) in entries {
+            dict.set(key, Object::Integer(value));
+        }
+        dict
+    }
+
+    #[test]
+    fn image_samples_len_reads_the_image_dictionary() {
+        let name = |n: &str| Object::Name(n.as_bytes().to_vec());
+        let size = [
+            ("Width", Object::Integer(5)),
+            ("Height", Object::Integer(3)),
+            ("BitsPerComponent", Object::Integer(8)),
+        ];
+        let rgb = image_dict(&[&size[..], &[("ColorSpace", name("DeviceRGB"))]].concat());
+        assert_eq!(image_samples_len(&rgb, None), Some(45));
+        let gray4 = image_dict(&[
+            ("Width", Object::Integer(5)),
+            ("Height", Object::Integer(3)),
+            ("BitsPerComponent", Object::Integer(4)),
+            ("ColorSpace", name("G")),
+        ]);
+        assert_eq!(image_samples_len(&gray4, None), Some(9));
+        let mask = image_dict(&[
+            ("Width", Object::Integer(9)),
+            ("Height", Object::Integer(2)),
+            ("ImageMask", Object::Boolean(true)),
+        ]);
+        assert_eq!(image_samples_len(&mask, None), Some(4));
+        let icc = image_dict(&[&size[..], &[("ColorSpace", Object::Reference((7, 0)))]].concat());
+        assert_eq!(image_samples_len(&icc, None), Some(60));
+        let device_n = image_dict(
+            &[
+                &size[..],
+                &[(
+                    "ColorSpace",
+                    Object::Array(vec![
+                        name("DeviceN"),
+                        Object::Array(vec![name("A"), name("B"), name("C"), name("D"), name("E")]),
+                    ]),
+                )],
+            ]
+            .concat(),
+        );
+        assert_eq!(image_samples_len(&device_n, None), Some(75));
+        // Under a predictor the parameters give the rows; PNG rows carry a
+        // tag byte.
+        let png = params_dict(&[("Predictor", 15), ("Colors", 3), ("Columns", 5)]);
+        assert_eq!(image_samples_len(&rgb, Some(&png)), Some(48));
+        let tiff = params_dict(&[("Predictor", 2), ("Colors", 3), ("Columns", 5)]);
+        assert_eq!(image_samples_len(&rgb, Some(&tiff)), Some(45));
+        // Not an image, or no direct size: no length.
+        let mut form = rgb.clone();
+        form.set(b"Subtype", name("Form"));
+        assert_eq!(image_samples_len(&form, None), None);
+        let mut indirect = rgb;
+        indirect.set(b"Height", Object::Reference((8, 0)));
+        assert_eq!(image_samples_len(&indirect, None), None);
+    }
+
+    /// An image stream inflates to the same bytes whether its dictionary
+    /// gives its length exactly, too short or too long.
+    #[test]
+    fn flate_image_decodes_alike_under_any_size() {
+        let samples: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
+        let compressed = flate_compress(&samples);
+        for height in [1_000, 999, 1, 100_000] {
+            let dict = image_dict(&[
+                ("Filter", Object::Name(b"FlateDecode".to_vec())),
+                ("Width", Object::Integer(100)),
+                ("Height", Object::Integer(height)),
+                ("BitsPerComponent", Object::Integer(8)),
+                ("ColorSpace", Object::Name(b"DeviceRGB".to_vec())),
+            ]);
+            assert_eq!(
+                decode_stream(&compressed, &dict).unwrap(),
+                Decoded::whole(samples.clone()),
+                "height {height}"
+            );
+        }
     }
 
     // ── Filter-chain DoS guards ────────────────────────────────────────────────
