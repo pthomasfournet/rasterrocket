@@ -151,6 +151,23 @@ byte-identical on the benchmark images and passes the full test suite.
   Both stage their two 8-lane vectors per 16-sample block through
   `math::join16`.
 
+## Tier-1 decoder speed
+
+Each change keeps decoded output bit-identical: every `f32` sample of
+`decode` and every byte of `decode_u8`, in full, at a third of each side and
+in strict mode, on 1 695 codestreams extracted from the four JPX fixtures and
+431 PDFs of a scanned-book archive (up to four from each). Timings are
+`decode_u8` at full resolution on one core, baseline `-C target-cpu=x86-64`
+builds, on the 24 largest of those codestreams (17 MB, where the
+bitplane passes are about half the instructions).
+
+- `arithmetic_decoder.rs`: the probability table is padded from the 47
+  states of Table C.2 to 128 entries, the range of the context's seven-bit
+  index, and `bitplane.rs` holds 32 contexts instead of 19, indexed by the
+  label masked to that range, so neither lookup has a bounds check. The
+  padding is never reached. 45.38 G → 44.95 G user instructions (−0.9 %),
+  60.88 G → 60.35 G cycles (fewest of three runs each).
+
 ## Truncation report
 
 - `j2c/tile.rs`, `j2c/decode.rs`: `DecoderContext::completeness` reports,

@@ -189,6 +189,8 @@ impl<'a> ArithmeticDecoder<'a> {
     /// We use the version from Annex G from <https://www.itu.int/rec/T-REC-T.88-201808-I>.
     #[inline(always)]
     pub(crate) fn decode(&mut self, context: &mut ArithmeticDecoderContext) -> u32 {
+        // The index has seven bits and the table 128 entries, so the lookup
+        // needs no bounds check.
         let qe_entry = &QE_TABLE[context.index() as usize];
 
         self.a -= qe_entry.qe;
@@ -352,9 +354,22 @@ macro_rules! qe {
     };
 }
 
+/// [`QE_STATES`] padded to the range of the seven-bit index of
+/// [`ArithmeticDecoderContext`]. The padding entries are never reached:
+/// every `nmps` and `nlps` is below 47.
+static QE_TABLE: [QeData; 128] = {
+    let mut table = [QE_STATES[46]; 128];
+    let mut i = 0;
+    while i < QE_STATES.len() {
+        table[i] = QE_STATES[i];
+        i += 1;
+    }
+    table
+};
+
 /// QE values and associated data from Table C.2.
 #[rustfmt::skip]
-static QE_TABLE: [QeData; 47] = qe!(
+const QE_STATES: [QeData; 47] = qe!(
     0x5601, 1, 1, true,
     0x3401, 2, 6, false,
     0x1801, 3, 9, false,
