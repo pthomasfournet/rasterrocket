@@ -22,6 +22,7 @@ use std::process::Command;
 
 include!("kernels/floor_div_params.rs");
 include!("kernels/kernel_list.rs");
+include!("shim/nvjpeg2k_layout.rs");
 
 #[cfg(feature = "d3d12")]
 #[path = "build_support/dxil_build.rs"]
@@ -296,7 +297,7 @@ fn main() {
     emit_device_pages_cfg();
 
     println!("cargo:rerun-if-changed=kernels/");
-    println!("cargo:rerun-if-changed=shim/nvjpeg2k_shim.cpp");
+    println!("cargo:rerun-if-changed=shim/");
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=NVCC_CCBIN");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -565,12 +566,47 @@ fn compile_slang_kernels(kernels_dir: &Path, out_dir: &Path) {
     }
 }
 
+/// The constants of `shim/nvjpeg2k_layout.rs` as the nvcc arguments
+/// `-DRR_<name>=<value>`, which the shim's static assertions compare with
+/// `nvjpeg2k.h`.
+fn nvjpeg2k_layout_defines() -> Vec<String> {
+    macro_rules! defines {
+        ($($name:ident),* $(,)?) => {
+            vec![$(format!("-DRR_{}={}", stringify!($name), $name)),*]
+        };
+    }
+    defines![
+        NVJPEG2K_IMAGE_INFO_SIZE,
+        NVJPEG2K_IMAGE_INFO_IMAGE_WIDTH,
+        NVJPEG2K_IMAGE_INFO_IMAGE_HEIGHT,
+        NVJPEG2K_IMAGE_INFO_NUM_COMPONENTS,
+        NVJPEG2K_COMPONENT_INFO_SIZE,
+        NVJPEG2K_COMPONENT_INFO_WIDTH,
+        NVJPEG2K_COMPONENT_INFO_HEIGHT,
+        NVJPEG2K_COMPONENT_INFO_PRECISION,
+        NVJPEG2K_COMPONENT_INFO_SGN,
+        NVJPEG2K_IMAGE_SIZE,
+        NVJPEG2K_IMAGE_PIXEL_DATA,
+        NVJPEG2K_IMAGE_PITCH_IN_BYTES,
+        NVJPEG2K_IMAGE_PIXEL_TYPE,
+        NVJPEG2K_IMAGE_NUM_COMPONENTS,
+        NVJPEG2K_IMAGE_TYPE_SIZE,
+        NVJPEG2K_STATUS_SIZE,
+        NVJPEG2K_UINT8,
+        NVJPEG2K_UINT16,
+        NVJPEG2K_STATUS_SUCCESS,
+        NVJPEG2K_STATUS_BAD_JPEG,
+        NVJPEG2K_STATUS_IMPLEMENTATION_NOT_SUPPORTED,
+    ]
+}
+
 /// Compile `shim/nvjpeg2k_shim.cpp` into a static library in `OUT_DIR`:
 /// `libnvjpeg2k_shim.a` (nvcc compiles, `ar` archives) or, for MSVC,
 /// `nvjpeg2k_shim.lib` (`nvcc --lib`).  nvcc is the C++ compiler so the CUDA
 /// headers `nvjpeg2k.h` includes are on the include path.  The MSVC build
 /// enables C++ exception handling (`/EHsc`) and links the shared C runtime
-/// (`/MD`), as Rust's MSVC targets do.
+/// (`/MD`), as Rust's MSVC targets do.  The shim is compiled with the
+/// [`nvjpeg2k_layout_defines`].
 fn compile_nvjpeg2k_shim(out_dir: &Path, nvcc: &OsStr, host: &HostCompiler) {
     let shim_src = Path::new("shim/nvjpeg2k_shim.cpp");
     let include_arg = nvjpeg2k_include_dir().map(|dir| {
@@ -578,6 +614,7 @@ fn compile_nvjpeg2k_shim(out_dir: &Path, nvcc: &OsStr, host: &HostCompiler) {
         arg.push(dir);
         arg
     });
+    let layout = nvjpeg2k_layout_defines();
     println!("cargo:rustc-link-search=native={}", out_dir.display());
 
     if target_is_windows() {
@@ -586,6 +623,7 @@ fn compile_nvjpeg2k_shim(out_dir: &Path, nvcc: &OsStr, host: &HostCompiler) {
             host.apply(&mut Command::new(nvcc))
                 .args(["-x", "c++", "-O2", "-Xcompiler", "/EHsc,/MD"])
                 .args(&include_arg)
+                .args(&layout)
                 .args(["--lib", "-o"])
                 .arg(&shim_lib)
                 .arg(shim_src),
@@ -601,6 +639,7 @@ fn compile_nvjpeg2k_shim(out_dir: &Path, nvcc: &OsStr, host: &HostCompiler) {
         host.apply(&mut Command::new(nvcc))
             .args(["-x", "c++", "-O2"])
             .args(&include_arg)
+            .args(&layout)
             .args(["-c", "-o"])
             .arg(&shim_obj)
             .arg(shim_src),

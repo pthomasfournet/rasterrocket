@@ -7,7 +7,44 @@
 // covers std::exception and its subclasses (including nvjpeg2k::ExceptionJPEG).
 // POSIX signals and hardware faults are not catchable here.
 
+#include <cstddef>
 #include <nvjpeg2k.h>
+
+// The layout and enumerator values the Rust declarations assume
+// (`shim/nvjpeg2k_layout.rs`), passed by the build as `RR_<name>` macros.
+#define RR_CHECK_SIZE(type, name) \
+    static_assert(sizeof(type) == RR_##name, "sizeof(" #type ") differs from " #name)
+#define RR_CHECK_OFFSET(type, field, name) \
+    static_assert(offsetof(type, field) == RR_##name, \
+                  "offsetof(" #type ", " #field ") differs from " #name)
+#define RR_CHECK_VALUE(value, name) \
+    static_assert(static_cast<long long>(value) == RR_##name, #value " differs from " #name)
+
+RR_CHECK_SIZE(nvjpeg2kImageInfo_t, NVJPEG2K_IMAGE_INFO_SIZE);
+RR_CHECK_OFFSET(nvjpeg2kImageInfo_t, image_width, NVJPEG2K_IMAGE_INFO_IMAGE_WIDTH);
+RR_CHECK_OFFSET(nvjpeg2kImageInfo_t, image_height, NVJPEG2K_IMAGE_INFO_IMAGE_HEIGHT);
+RR_CHECK_OFFSET(nvjpeg2kImageInfo_t, num_components, NVJPEG2K_IMAGE_INFO_NUM_COMPONENTS);
+
+RR_CHECK_SIZE(nvjpeg2kImageComponentInfo_t, NVJPEG2K_COMPONENT_INFO_SIZE);
+RR_CHECK_OFFSET(nvjpeg2kImageComponentInfo_t, component_width, NVJPEG2K_COMPONENT_INFO_WIDTH);
+RR_CHECK_OFFSET(nvjpeg2kImageComponentInfo_t, component_height, NVJPEG2K_COMPONENT_INFO_HEIGHT);
+RR_CHECK_OFFSET(nvjpeg2kImageComponentInfo_t, precision, NVJPEG2K_COMPONENT_INFO_PRECISION);
+RR_CHECK_OFFSET(nvjpeg2kImageComponentInfo_t, sgn, NVJPEG2K_COMPONENT_INFO_SGN);
+
+RR_CHECK_SIZE(nvjpeg2kImage_t, NVJPEG2K_IMAGE_SIZE);
+RR_CHECK_OFFSET(nvjpeg2kImage_t, pixel_data, NVJPEG2K_IMAGE_PIXEL_DATA);
+RR_CHECK_OFFSET(nvjpeg2kImage_t, pitch_in_bytes, NVJPEG2K_IMAGE_PITCH_IN_BYTES);
+RR_CHECK_OFFSET(nvjpeg2kImage_t, pixel_type, NVJPEG2K_IMAGE_PIXEL_TYPE);
+RR_CHECK_OFFSET(nvjpeg2kImage_t, num_components, NVJPEG2K_IMAGE_NUM_COMPONENTS);
+RR_CHECK_SIZE(nvjpeg2kImageType_t, NVJPEG2K_IMAGE_TYPE_SIZE);
+RR_CHECK_SIZE(nvjpeg2kStatus_t, NVJPEG2K_STATUS_SIZE);
+
+RR_CHECK_VALUE(NVJPEG2K_UINT8, NVJPEG2K_UINT8);
+RR_CHECK_VALUE(NVJPEG2K_UINT16, NVJPEG2K_UINT16);
+RR_CHECK_VALUE(NVJPEG2K_STATUS_SUCCESS, NVJPEG2K_STATUS_SUCCESS);
+RR_CHECK_VALUE(NVJPEG2K_STATUS_BAD_JPEG, NVJPEG2K_STATUS_BAD_JPEG);
+RR_CHECK_VALUE(NVJPEG2K_STATUS_IMPLEMENTATION_NOT_SUPPORTED,
+               NVJPEG2K_STATUS_IMPLEMENTATION_NOT_SUPPORTED);
 
 extern "C" {
 

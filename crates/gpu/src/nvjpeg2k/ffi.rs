@@ -112,21 +112,36 @@ pub(super) struct Nvjpeg2kImage {
     pub(super) num_components: u32,
 }
 
-/// `NVJPEG2K_UINT8` — one unsigned byte per sample per component.
-pub(super) const NVJPEG2K_UINT8: i32 = 0;
+// The header's layout and enumerator values: the shim asserts them
+// against `nvjpeg2k.h`, the assertions below against these declarations.
+include!("../../shim/nvjpeg2k_layout.rs");
 
-/// `NVJPEG2K_UINT16` — one unsigned 16-bit integer per sample per component.
-pub(super) const NVJPEG2K_UINT16: i32 = 1;
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<Nvjpeg2kImageInfo>() == NVJPEG2K_IMAGE_INFO_SIZE);
+    assert!(offset_of!(Nvjpeg2kImageInfo, image_width) == NVJPEG2K_IMAGE_INFO_IMAGE_WIDTH);
+    assert!(offset_of!(Nvjpeg2kImageInfo, image_height) == NVJPEG2K_IMAGE_INFO_IMAGE_HEIGHT);
+    assert!(offset_of!(Nvjpeg2kImageInfo, num_components) == NVJPEG2K_IMAGE_INFO_NUM_COMPONENTS);
 
-pub(super) const NVJPEG2K_STATUS_SUCCESS: nvjpeg2kStatus_t = 0;
-/// Returned by the library for a malformed/truncated codestream, and also
-/// returned by the shims when a C++ exception is caught during decode.
-pub(super) const NVJPEG2K_STATUS_BAD_JPEG: nvjpeg2kStatus_t = 3;
-/// Returned when the requested feature is not supported, and also used by the
-/// C++ exception shims as the sentinel value for any caught exception.  Callers
-/// that receive this code cannot distinguish the two cases; both are treated as
-/// "fall back to the CPU decoder".
-pub(super) const NVJPEG2K_STATUS_IMPLEMENTATION_NOT_SUPPORTED: nvjpeg2kStatus_t = 9;
+    assert!(size_of::<Nvjpeg2kImageComponentInfo>() == NVJPEG2K_COMPONENT_INFO_SIZE);
+    assert!(
+        offset_of!(Nvjpeg2kImageComponentInfo, component_width) == NVJPEG2K_COMPONENT_INFO_WIDTH
+    );
+    assert!(
+        offset_of!(Nvjpeg2kImageComponentInfo, component_height) == NVJPEG2K_COMPONENT_INFO_HEIGHT
+    );
+    assert!(offset_of!(Nvjpeg2kImageComponentInfo, precision) == NVJPEG2K_COMPONENT_INFO_PRECISION);
+    assert!(offset_of!(Nvjpeg2kImageComponentInfo, sgn) == NVJPEG2K_COMPONENT_INFO_SGN);
+
+    assert!(size_of::<Nvjpeg2kImage>() == NVJPEG2K_IMAGE_SIZE);
+    assert!(offset_of!(Nvjpeg2kImage, pixel_data) == NVJPEG2K_IMAGE_PIXEL_DATA);
+    assert!(offset_of!(Nvjpeg2kImage, pitch_in_bytes) == NVJPEG2K_IMAGE_PITCH_IN_BYTES);
+    assert!(offset_of!(Nvjpeg2kImage, pixel_type) == NVJPEG2K_IMAGE_PIXEL_TYPE);
+    assert!(offset_of!(Nvjpeg2kImage, num_components) == NVJPEG2K_IMAGE_NUM_COMPONENTS);
+    assert!(size_of::<i32>() == NVJPEG2K_IMAGE_TYPE_SIZE);
+    assert!(size_of::<nvjpeg2kStatus_t>() == NVJPEG2K_STATUS_SIZE);
+    assert!(align_of::<Nvjpeg2kImage>() == align_of::<usize>());
+};
 
 unsafe extern "C" {
     // ── Exception-safe shims (from shim/nvjpeg2k_shim.cpp) ───────────────────
