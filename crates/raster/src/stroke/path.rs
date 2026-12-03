@@ -33,11 +33,10 @@ const MITER_NEARLY_STRAIGHT: f64 = 0.999_9;
 /// is applied later, by [`crate::XPath`].
 #[must_use]
 pub(super) fn flatten_path(path: &Path, flatness: f64) -> Path {
-    use crate::path::flatten::{CurveData, flatten_curve};
+    use crate::path::flatten::flatten_curve;
 
     let flatness_sq = flatness * flatness;
     let mut builder = PathBuilder::new();
-    let mut curve_data: Option<CurveData> = None;
 
     let mut i = 0usize;
     while i < path.pts.len() {
@@ -61,7 +60,7 @@ pub(super) fn flatten_path(path: &Path, flatness: f64) -> Path {
             let p3 = path.pts[i + 2];
 
             let mut flat_pts: Vec<crate::path::PathPoint> = Vec::new();
-            flatten_curve(p0, p1, p2, p3, flatness_sq, &mut flat_pts, &mut curve_data);
+            flatten_curve(p0, p1, p2, p3, flatness_sq, &mut flat_pts);
 
             for pt in &flat_pts {
                 let _ = builder.line_to(pt.x, pt.y);
