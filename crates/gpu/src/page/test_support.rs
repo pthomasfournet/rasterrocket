@@ -383,9 +383,16 @@ pub(crate) fn push_fill(
     tables: bool,
 ) {
     let (width, height) = (page.width(), page.height());
-    for o in
-        raster::fill::aa_fill_outlines(path, &IDENTITY, 0.1, clip, width, height, even_odd, false)
-    {
+    for o in raster::fill::aa_fill_outlines(
+        path,
+        &IDENTITY,
+        0.1,
+        clip,
+        width,
+        height,
+        raster::FillRule::even_odd(even_odd),
+        false,
+    ) {
         let (x0, y0, x1, y1) = o.window;
         if tables {
             let table = o.table();

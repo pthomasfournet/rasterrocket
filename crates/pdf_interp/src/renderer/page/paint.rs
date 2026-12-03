@@ -7,7 +7,7 @@ use std::sync::Arc;
 use color::{Sample as _, SampleDepth};
 
 use raster::{
-    eo_fill, fill, fill_area,
+    FillRule, FillShape, fill, fill_area,
     path::PathBuilder,
     pipe::{ChannelMask, GrayBlend, Pattern, PipeSrc, PipeState},
     stroke::{StrokeParams, stroke},
@@ -442,8 +442,8 @@ impl PageRenderer<'_> {
     /// [`Self::fill_path`] when `zero_area_lines`, else
     /// [`Self::fill_path_area`].
     fn fill_path_with(&mut self, path: &raster::path::Path, even_odd: bool, zero_area_lines: bool) {
-        let rule = FillRule {
-            even_odd,
+        let rule = PathFill {
+            rule: FillRule::even_odd(even_odd),
             zero_area_lines,
         };
         // Stroke adjustment is always on: a lone axis-aligned quadrilateral
@@ -464,7 +464,7 @@ impl PageRenderer<'_> {
     pub(super) fn fill_within(
         &mut self,
         path: &raster::path::Path,
-        rule: FillRule,
+        rule: PathFill,
         region: Option<PixelRect>,
     ) {
         #[cfg(device_pages)]
@@ -729,9 +729,9 @@ impl PageRenderer<'_> {
 
 /// Which points of a path a fill paints.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct FillRule {
-    /// The even-odd rule, else non-zero winding.
-    pub(super) even_odd: bool,
+pub(super) struct PathFill {
+    /// Which points the path encloses.
+    pub(super) rule: FillRule,
     /// Whether a subpath enclosing no area is drawn as a line
     /// (`raster::fill`), else left empty (`raster::fill_area`).
     pub(super) zero_area_lines: bool,
@@ -750,13 +750,19 @@ pub(super) fn fill_device_path<P: color::Pixel>(
     src: &PipeSrc<'_, P::Sample>,
     flatness: f64,
     antialias: bool,
-    rule: FillRule,
+    fill_by: PathFill,
 ) {
-    let m = &DEVICE_MATRIX;
-    match (rule.zero_area_lines, rule.even_odd) {
-        (true, false) => fill(bitmap, clip, path, pipe, src, m, flatness, antialias),
-        (true, true) => eo_fill(bitmap, clip, path, pipe, src, m, flatness, antialias),
-        (false, eo) => fill_area(bitmap, clip, path, pipe, src, m, flatness, antialias, eo),
+    let shape = FillShape {
+        path,
+        matrix: &DEVICE_MATRIX,
+        flatness,
+        antialias,
+        rule: fill_by.rule,
+    };
+    if fill_by.zero_area_lines {
+        fill(bitmap, clip, &shape, pipe, src);
+    } else {
+        fill_area(bitmap, clip, &shape, pipe, src);
     }
 }
 

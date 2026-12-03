@@ -12,7 +12,7 @@ use proptest::prelude::*;
 
 use crate::bitmap::Bitmap;
 use crate::clip::Clip;
-use crate::fill::{eo_fill, fill};
+use crate::fill::{FillRule, FillShape, fill};
 use crate::path::{Path, PathBuilder};
 use crate::pipe::PipeSrc;
 use crate::scanner::REANCHOR_ROWS;
@@ -251,16 +251,19 @@ const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 /// The red channel of `path` filled white over black, one byte per pixel.
 fn render(path: &Path, clip: &Clip, w: u32, h: u32, aa: bool, eo: bool) -> Vec<u8> {
     let mut bmp: Bitmap<Rgb8> = Bitmap::new(w, h, 1, false);
-    let paint = if eo { eo_fill::<Rgb8> } else { fill::<Rgb8> };
-    paint(
+    let shape = FillShape {
+        path,
+        matrix: &IDENTITY,
+        flatness: 0.25,
+        antialias: aa,
+        rule: FillRule::even_odd(eo),
+    };
+    fill::<Rgb8>(
         &mut bmp,
         clip,
-        path,
+        &shape,
         &simple_pipe(),
         &PipeSrc::Solid(&[255, 255, 255]),
-        &IDENTITY,
-        0.25,
-        aa,
     );
     (0..h)
         .flat_map(|y| bmp.row(y).iter().map(|p| p.r))

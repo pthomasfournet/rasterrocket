@@ -2,7 +2,9 @@
 
 use color::{Pixel, Rgb8, Rgb16, Sample, SampleDepth};
 use raster::types::BlendMode;
-use raster::{Bitmap, Clip, ClipRows, GlyphBitmap, PipeSrc, PipeState, RowClip};
+use raster::{
+    Bitmap, Clip, ClipRows, FillRule, FillShape, GlyphBitmap, PipeSrc, PipeState, RowClip,
+};
 
 use crate::page::reference::render_page;
 use crate::page::test_support::{
@@ -107,9 +109,33 @@ fn cpu_fills<P: Pixel>(
         let pipe = pipe::<P::Sample>(*alpha);
         let src = PipeSrc::Solid(&colour);
         if *eo {
-            raster::eo_fill(&mut bitmap, clip, path, &pipe, &src, &IDENTITY, 0.1, true);
+            raster::fill(
+                &mut bitmap,
+                clip,
+                &FillShape {
+                    path,
+                    matrix: &IDENTITY,
+                    flatness: 0.1,
+                    antialias: true,
+                    rule: FillRule::EvenOdd,
+                },
+                &pipe,
+                &src,
+            );
         } else {
-            raster::fill(&mut bitmap, clip, path, &pipe, &src, &IDENTITY, 0.1, true);
+            raster::fill(
+                &mut bitmap,
+                clip,
+                &FillShape {
+                    path,
+                    matrix: &IDENTITY,
+                    flatness: 0.1,
+                    antialias: true,
+                    rule: FillRule::NonZero,
+                },
+                &pipe,
+                &src,
+            );
         }
     }
     widened(&bitmap)
@@ -323,22 +349,28 @@ fn a_clipped_opaque_outline_hides_nothing_below_it() {
         raster::fill(
             &mut bitmap,
             &rect,
-            &fills[0].0,
+            &FillShape {
+                path: &fills[0].0,
+                matrix: &IDENTITY,
+                flatness: 0.1,
+                antialias: true,
+                rule: FillRule::NonZero,
+            },
             &pipe::<u8>(255),
             &PipeSrc::Solid(&c0),
-            &IDENTITY,
-            0.1,
-            true,
         );
         raster::fill(
             &mut bitmap,
             &clip,
-            &fills[1].0,
+            &FillShape {
+                path: &fills[1].0,
+                matrix: &IDENTITY,
+                flatness: 0.1,
+                antialias: true,
+                rule: FillRule::NonZero,
+            },
             &pipe::<u8>(255),
             &PipeSrc::Solid(&c1),
-            &IDENTITY,
-            0.1,
-            true,
         );
         let want_both = widened(&bitmap);
         assert_ne!(want, want_both);

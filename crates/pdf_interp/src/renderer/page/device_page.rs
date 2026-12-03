@@ -46,7 +46,7 @@ use raster::types::BlendMode;
 use raster::{aa_stroke_outline, hairline_runs};
 
 use super::canvas::{CanvasKind, PageCanvas};
-use super::paint::FillRule;
+use super::paint::PathFill;
 use super::shared::{PageMemos, WarnedOps, Watchdog, WorkBudget};
 use super::{DEVICE_MATRIX, PageRenderer};
 use crate::content::Operator;
@@ -438,7 +438,7 @@ impl PageRenderer<'_> {
 
     /// Record the fill of `path` under `rule` that [`Self::fill_within`]
     /// would paint.
-    pub(super) fn record_device_fill(&mut self, path: &raster::path::Path, rule: FillRule) {
+    pub(super) fn record_device_fill(&mut self, path: &raster::path::Path, rule: PathFill) {
         let paint = match self.solid_device_paint(false) {
             Ok(paint) => paint,
             Err(reason) => return self.refuse_device(reason),
@@ -451,7 +451,7 @@ impl PageRenderer<'_> {
             &paint.clip,
             self.width,
             self.height,
-            rule.even_odd,
+            rule.rule,
             rule.zero_area_lines,
         );
         if let Some(recording) = self.device_page.as_mut()

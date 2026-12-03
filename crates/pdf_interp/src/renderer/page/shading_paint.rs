@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use raster::clip::Clip;
+use raster::fill::{FillRule, FillShape};
 use raster::path::{Path, PathBuilder};
 use raster::pipe::{Pattern, Shifted};
 use raster::shading::shaded_fill;
@@ -18,7 +19,7 @@ use raster::stroke::{StrokeParams, stroke, stroke_outline};
 use raster::xpath::XPath;
 
 use super::canvas::{CanvasKind, CanvasPattern, CanvasSource, with_canvas};
-use super::paint::{FillRule, PaintParams, fill_device_path};
+use super::paint::{PaintParams, PathFill, fill_device_path};
 use super::pixel_rect::PixelRect;
 use super::{DEVICE_MATRIX, PageRenderer};
 use crate::renderer::color::RasterColor;
@@ -263,17 +264,14 @@ impl PageRenderer<'_> {
                     let Some(pattern) = pattern.at() else {
                         return;
                     };
-                    shaded_fill(
-                        b,
-                        &clip,
-                        &area,
-                        &pipe,
-                        pattern.as_dyn(),
-                        &DEVICE_MATRIX,
+                    let shape = FillShape {
+                        path: &area,
+                        matrix: &DEVICE_MATRIX,
                         flatness,
-                        true,
-                        false,
-                    );
+                        antialias: true,
+                        rule: FillRule::NonZero,
+                    };
+                    shaded_fill(b, &clip, &shape, &pipe, pattern.as_dyn());
                 });
             }
             ShadingResult::Mesh(_)
@@ -290,7 +288,7 @@ impl PageRenderer<'_> {
     pub(super) fn fill_with_shading(
         &mut self,
         path: &Path,
-        rule: FillRule,
+        rule: PathFill,
         clip: Clip,
         pipe: &PaintParams,
         flatness: f64,
@@ -323,7 +321,7 @@ impl PageRenderer<'_> {
         let mut clip = clip;
         clip.clip_to_path(
             &XPath::new(path, &DEVICE_MATRIX, flatness, true),
-            rule.even_odd,
+            rule.rule.is_even_odd(),
         );
         self.paint_mesh(shading, &clip, pipe, transfer.as_deref());
     }

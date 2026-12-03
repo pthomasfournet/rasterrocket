@@ -20,7 +20,7 @@ use path::{MAX_DASHES, dash_count, dash_cycle, flatten_path, make_dashed_path, m
 use crate::bitmap::Bitmap;
 use crate::clip::{Clip, ClipResult};
 use crate::coverage::AreaOutline;
-use crate::fill::{aa_fill_outlines, fill_area};
+use crate::fill::{FillRule, FillShape, aa_fill_outlines, fill_area};
 use crate::path::{Path, PathBuilder, collinear};
 use crate::pipe::{PipeSrc, PipeState, render_bitmap_span};
 use crate::types::{LineCap, LineJoin, floor_i32};
@@ -307,7 +307,7 @@ pub fn aa_stroke_outline(
         clip,
         width,
         height,
-        false,
+        FillRule::NonZero,
         false,
     )
     .pop()
@@ -416,13 +416,15 @@ fn stroke_wide<P: Pixel>(
     fill_area::<P>(
         bitmap,
         clip,
-        &outline,
+        &FillShape {
+            path: &outline,
+            matrix: &DEVICE,
+            flatness: device_flatness(matrix, params),
+            antialias: params.vector_antialias,
+            rule: FillRule::NonZero,
+        },
         pipe,
         src,
-        &DEVICE,
-        device_flatness(matrix, params),
-        params.vector_antialias,
-        false,
     );
 }
 

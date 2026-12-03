@@ -55,7 +55,7 @@ pub(crate) mod testutil;
 
 pub use bitmap::{Bitmap, BitmapAllocError, BitmapBuffers, interleave_alpha, push_with_alpha};
 pub use clip::{Clip, ClipResult, ClipRows, RegionKey, RowClip};
-pub use fill::{eo_fill, fill, fill_area};
+pub use fill::{FillRule, FillShape, fill, fill_area};
 pub use glyph::{GlyphBitmap, blit_glyph, fill_glyph};
 pub use path::{Path, PathBuilder, PathFlags, PathPoint, StrokeAdjustHint};
 pub use pipe::{ChannelMask, GrayBlend, Pattern, PipeSrc, PipeState};

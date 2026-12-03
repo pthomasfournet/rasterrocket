@@ -101,7 +101,7 @@ rasterrocket_interp::PageRenderer::try_with_page_group_in(&PageView::whole(..), 
     │                                 previous page (PageBuffer); initial CTM
     ▼
 PageRenderer::execute(ops)           dispatch loop:
-    ├── path ops  ──────────────────▶ raster::fill / stroke / eo_fill
+    ├── path ops  ──────────────────▶ raster::fill / fill_area / stroke
     ├── text ops  ──────────────────▶ font::FontFace → GlyphBitmap
     │                                 raster::fill_glyph
     ├── image ops ──────────────────▶ resources::resolve_image
