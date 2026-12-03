@@ -227,24 +227,24 @@ impl GpuCtx {
             return Err(message.into());
         }
 
-        let load =
-            |ptx_src: &str, name: &str| -> Result<CudaFunction, Box<dyn std::error::Error>> {
-                let header = cuda_diag::ptx_header(ptx_src);
-                if let Some(message) = device.and_then(|d| cuda_diag::arch_mismatch(&header, d)) {
-                    return Err(message.into());
-                }
-                let ptx = Ptx::from_src(ptx_src);
-                let module: Arc<CudaModule> = ctx
-                    .load_module(ptx)
-                    .map_err(|e| cuda_diag::load_failure(e, &header, driver, device))?;
-                Ok(module.load_function(name)?)
-            };
+        let load = |ptx_src: &str| -> Result<Arc<CudaModule>, Box<dyn std::error::Error>> {
+            let header = cuda_diag::ptx_header(ptx_src);
+            if let Some(message) = device.and_then(|d| cuda_diag::arch_mismatch(&header, d)) {
+                return Err(message.into());
+            }
+            let ptx = Ptx::from_src(ptx_src);
+            Ok(ctx
+                .load_module(ptx)
+                .map_err(|e| cuda_diag::load_failure(e, &header, driver, device))?)
+        };
 
+        // One module per PTX file; each holds every kernel of its file.
+        let icc = load(PTX_ICC_CLUT)?;
         let kernels = GpuKernels {
-            icc_cmyk_matrix: load(PTX_ICC_CLUT, "icc_cmyk_matrix")?,
-            icc_cmyk_clut: load(PTX_ICC_CLUT, "icc_cmyk_clut")?,
+            icc_cmyk_matrix: icc.load_function("icc_cmyk_matrix")?,
+            icc_cmyk_clut: icc.load_function("icc_cmyk_clut")?,
             #[cfg(feature = "cache")]
-            blit_image: load(PTX_BLIT_IMAGE, "blit_image")?,
+            blit_image: load(PTX_BLIT_IMAGE)?.load_function("blit_image")?,
         };
         live::register(&ctx);
         Ok(Self {
