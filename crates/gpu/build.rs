@@ -260,6 +260,27 @@ fn nvjpeg2k_include_dir() -> Option<PathBuf> {
 /// when it fails; `missing` is the hint added when the tool cannot be
 /// started at all.
 fn run_tool(cmd: &mut Command, what: &str, missing: &str) {
+    let _ = tool_output(cmd, what, missing);
+}
+
+/// [`run_tool`] for an nvcc step compiling `src`: what nvcc reports on a
+/// successful run (its warnings, and the host compiler's) is passed on as
+/// cargo warnings, one per line, prefixed with `what`, except a line that
+/// only names the source file, which MSVC prints for every compile.
+/// Warnings do not fail the build.
+fn run_nvcc(cmd: &mut Command, what: &str, src: &Path) {
+    let output = tool_output(cmd, what, "");
+    let name = src.file_name().map(|n| n.to_string_lossy());
+    for line in tool_diagnostic(&output).lines() {
+        let line = line.trim();
+        if !line.is_empty() && name.as_deref() != Some(line) {
+            println!("cargo:warning={what}: {line}");
+        }
+    }
+}
+
+/// The output of `cmd` run as [`run_tool`] runs it, after it succeeded.
+fn tool_output(cmd: &mut Command, what: &str, missing: &str) -> std::process::Output {
     let output = cmd.output().unwrap_or_else(|e| {
         panic!(
             "failed to run {} for {what}: {e}{missing}",
@@ -273,6 +294,7 @@ fn run_tool(cmd: &mut Command, what: &str, missing: &str) {
         output.status,
         tool_diagnostic(&output),
     );
+    output
 }
 
 /// Emit the `device_pages` cfg: set when the crate is built with a backend
@@ -472,14 +494,14 @@ fn compile_cuda_kernels(kernels_dir: &Path, out_dir: &Path, nvcc: &OsStr, host: 
     for kernel in CUDA_KERNELS {
         let src = kernels_dir.join(format!("{kernel}.cu"));
         let ptx = out_dir.join(format!("{kernel}.ptx"));
-        run_tool(
+        run_nvcc(
             host.apply(&mut Command::new(nvcc))
                 .args(["--ptx", &format!("-arch={arch}"), "-O3"])
                 .arg("-o")
                 .arg(&ptx)
                 .arg(&src),
             &format!("{kernel}.cu (arch={arch})"),
-            "",
+            &src,
         );
     }
 }
@@ -615,7 +637,7 @@ fn compile_nvjpeg2k_shim(out_dir: &Path, nvcc: &OsStr, host: &HostCompiler) {
 
     if target_is_windows() {
         let shim_lib = out_dir.join("nvjpeg2k_shim.lib");
-        run_tool(
+        run_nvcc(
             host.apply(&mut Command::new(nvcc))
                 .args(["-x", "c++", "-O2", "-Xcompiler", "/EHsc,/MD"])
                 .args(&include_arg)
@@ -624,14 +646,14 @@ fn compile_nvjpeg2k_shim(out_dir: &Path, nvcc: &OsStr, host: &HostCompiler) {
                 .arg(&shim_lib)
                 .arg(shim_src),
             "nvjpeg2k_shim.lib",
-            "",
+            shim_src,
         );
         return;
     }
 
     let shim_obj = out_dir.join("nvjpeg2k_shim.o");
     let shim_lib = out_dir.join("libnvjpeg2k_shim.a");
-    run_tool(
+    run_nvcc(
         host.apply(&mut Command::new(nvcc))
             .args(["-x", "c++", "-O2"])
             .args(&include_arg)
@@ -640,7 +662,7 @@ fn compile_nvjpeg2k_shim(out_dir: &Path, nvcc: &OsStr, host: &HostCompiler) {
             .arg(&shim_obj)
             .arg(shim_src),
         "nvjpeg2k_shim.o",
-        "",
+        shim_src,
     );
     run_tool(
         Command::new("ar").arg("rcs").arg(&shim_lib).arg(&shim_obj),
