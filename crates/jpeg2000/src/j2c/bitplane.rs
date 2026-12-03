@@ -318,6 +318,34 @@ impl Coefficient {
         magnitude as f32
     }
 
+    /// [`Self::reconstructed`] without a region of interest (a shift of
+    /// zero), multiplied by `step`, computed without branches so that a row
+    /// of coefficients vectorises.
+    ///
+    /// The value is that of [`Self::reconstructed`] times `step` in every
+    /// bit: negation commutes with the rounded sum and product, so the
+    /// magnitude plus the midpoint offset is scaled first and the sign
+    /// applied last, and only to a non-zero magnitude, whose value is `+0.0`
+    /// whatever its sign bit. The offset `2^(bit_position - 1)` is built from
+    /// its exponent bits; `bit_position` is at most 31.
+    #[inline(always)]
+    pub(crate) fn reconstructed_scaled(
+        self,
+        state: CoefficientState,
+        irreversible: bool,
+        step: f32,
+    ) -> f32 {
+        let magnitude = self.0 & 0x7FFF_FFFF;
+        let bit_position = u32::from(state.decoded_bit_position());
+        let non_zero = magnitude != 0;
+        let midpoint = non_zero & (irreversible | (bit_position != 0));
+        let half_step = f32::from_bits((bit_position + 126) << 23);
+        let offset = if midpoint { half_step } else { 0.0 };
+        let value = (magnitude as i32 as f32 + offset) * step;
+        let negative = (self.0 >> 31) & u32::from(non_zero);
+        f32::from_bits(value.to_bits() ^ (negative << 31))
+    }
+
     fn set_sign(&mut self, sign: u8) {
         self.0 |= (sign as u32) << 31;
     }
@@ -1701,5 +1729,55 @@ mod fast_path {
             | ((((flags & FLAG_SIGNIFICANT_RIGHT as usize) != 0) as usize) << 2)
             | ((((flags & FLAG_SIGNIFICANT_BOTTOM_RIGHT as usize) != 0) as usize) << 1)
             | (((flags & FLAG_SIGNIFICANT_BOTTOM as usize) != 0) as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Coefficient, CoefficientState};
+
+    /// The branch-free reconstruction equals the branching one times the
+    /// step in every bit, over every bit position, both signs, both
+    /// wavelets, and magnitudes and steps across the range.
+    #[test]
+    fn scaled_reconstruction_matches_reconstruction() {
+        let magnitudes = [
+            0,
+            1,
+            2,
+            3,
+            5,
+            0x80,
+            0xFFFF,
+            0x0012_3457,
+            0x00FF_FFFF,
+            0x0100_0001,
+            0x4000_0000,
+            0x7FFF_FFFF,
+        ];
+        // Dequantisation steps are finite and positive.
+        let steps = [1.0, 0.375, 3.0e-5, 1.7, 1.0e30];
+        for bit_position in 0..=31 {
+            let state = CoefficientState::with_decoded_bit_position(bit_position);
+            for &magnitude in &magnitudes {
+                for sign in 0..2 {
+                    let coefficient = Coefficient::from_sign_magnitude(sign, magnitude);
+                    for irreversible in [false, true] {
+                        for &step in &steps {
+                            let expected =
+                                coefficient.reconstructed(&state, irreversible, 0) * step;
+                            let actual =
+                                coefficient.reconstructed_scaled(state, irreversible, step);
+                            assert_eq!(
+                                actual.to_bits(),
+                                expected.to_bits(),
+                                "{magnitude:#x} sign {sign} bit {bit_position} \
+                                 irreversible {irreversible} step {step}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

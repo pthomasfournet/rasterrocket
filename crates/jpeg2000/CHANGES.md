@@ -168,6 +168,20 @@ bitplane passes are about half the instructions).
   padding is never reached. 45.38 G → 44.95 G user instructions (−0.9 %),
   60.88 G → 60.35 G cycles (fewest of three runs each).
 
+- `bitplane.rs` (`Coefficient::reconstructed_scaled`), `decode.rs`
+  (`Reconstruction::store`, `store_ht`): a code-block without a region of
+  interest is reconstructed and dequantised without branches, so the rows
+  vectorise. The midpoint offset `2^(p - 1)` is built from its exponent
+  bits, the magnitude plus offset is scaled first and the sign applied last,
+  and only to a non-zero magnitude; negation commutes with the rounded sum
+  and product, so every value is the branching path's in every bit (test:
+  `bitplane::tests::scaled_reconstruction_matches_reconstruction`). A
+  code-block with a region of interest keeps the branching path. On a
+  cross-section of 72 of the codestreams (3 MB): 26.96 G → 22.81 G user
+  instructions (−15.4 %), 31.39 G → 27.76 G cycles for three passes,
+  2 356 → 2 132 ms; on the 24 largest: 44.95 G → 40.21 G (−10.5 %),
+  4 350 → 4 096 ms.
+
 ## Truncation report
 
 - `j2c/tile.rs`, `j2c/decode.rs`: `DecoderContext::completeness` reports,

@@ -482,24 +482,51 @@ impl Reconstruction {
         rows: impl Iterator<Item = (&'a [Coefficient], &'a [CoefficientState])>,
         out: &mut [f32],
     ) {
-        self.store_rows(rows, out, |(coefficients, coefficient_states), out_row| {
-            for ((output, coefficient), coefficient_state) in
-                out_row.iter_mut().zip(coefficients).zip(coefficient_states)
-            {
-                *output = self.reconstructed(coefficient, coefficient_state);
-            }
-        });
+        if self.roi_shift == 0 {
+            self.store_rows(rows, out, |(coefficients, coefficient_states), out_row| {
+                for ((output, coefficient), coefficient_state) in
+                    out_row.iter_mut().zip(coefficients).zip(coefficient_states)
+                {
+                    *output = coefficient.reconstructed_scaled(
+                        *coefficient_state,
+                        self.irreversible,
+                        self.dequantization_step,
+                    );
+                }
+            });
+        } else {
+            self.store_rows(rows, out, |(coefficients, coefficient_states), out_row| {
+                for ((output, coefficient), coefficient_state) in
+                    out_row.iter_mut().zip(coefficients).zip(coefficient_states)
+                {
+                    *output = self.reconstructed(coefficient, coefficient_state);
+                }
+            });
+        }
     }
 
     /// [`Self::store`] for the doubled-domain sample rows of an HT code
     /// block.
     fn store_ht<'a>(&self, rows: impl Iterator<Item = &'a [u32]>, out: &mut [f32]) {
-        self.store_rows(rows, out, |samples, out_row| {
-            for (output, &sample) in out_row.iter_mut().zip(samples) {
-                let (coefficient, coefficient_state) = ht::coefficient(sample);
-                *output = self.reconstructed(&coefficient, &coefficient_state);
-            }
-        });
+        if self.roi_shift == 0 {
+            self.store_rows(rows, out, |samples, out_row| {
+                for (output, &sample) in out_row.iter_mut().zip(samples) {
+                    let (coefficient, coefficient_state) = ht::coefficient(sample);
+                    *output = coefficient.reconstructed_scaled(
+                        coefficient_state,
+                        self.irreversible,
+                        self.dequantization_step,
+                    );
+                }
+            });
+        } else {
+            self.store_rows(rows, out, |samples, out_row| {
+                for (output, &sample) in out_row.iter_mut().zip(samples) {
+                    let (coefficient, coefficient_state) = ht::coefficient(sample);
+                    *output = self.reconstructed(&coefficient, &coefficient_state);
+                }
+            });
+        }
     }
 
     #[inline(always)]
