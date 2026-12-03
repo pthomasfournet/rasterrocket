@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use cudarc::driver::{CudaSlice, CudaStream, DriverError};
 
 use crate::GpuCtx;
+use crate::lost::LostLatch;
 
 /// The device allocations of dropped pooled page buffers of one context.
 ///
@@ -98,27 +99,37 @@ impl GpuCtx {
     /// thread's stream, ordered after the last use of the allocation on
     /// any stream.
     ///
+    /// The buffer's row download and clear fail once the context is lost
+    /// ([`GpuCtx::is_lost`]).
+    ///
     /// # Errors
     /// Returns the underlying [`DriverError`] if the dimensions overflow,
     /// the allocation fails (typically VRAM exhaustion) or the zeroing
-    /// cannot be queued.
+    /// cannot be queued, and the context's error when it is lost.
     pub fn page_buffer(&self, width: u32, height: u32) -> Result<DevicePageBuffer, DriverError> {
         let len = rgba_len(width, height)?;
-        let stream = self.stream();
-        let rgba = match self.page_buffers.take(len) {
-            Some(mut rgba) => {
-                stream.memset_zeros(&mut rgba.slice_mut(..len))?;
-                rgba
-            }
-            None => stream.alloc_zeros::<u8>(len)?,
-        };
-        Ok(DevicePageBuffer {
-            rgba: ManuallyDrop::new(rgba),
-            width,
-            height,
-            stream,
-            pool: Some(Arc::clone(&self.page_buffers)),
-        })
+        self.lost.watch(
+            &self.cuda,
+            |e| e,
+            || {
+                let stream = self.stream();
+                let rgba = match self.page_buffers.take(len) {
+                    Some(mut rgba) => {
+                        stream.memset_zeros(&mut rgba.slice_mut(..len))?;
+                        rgba
+                    }
+                    None => stream.alloc_zeros::<u8>(len)?,
+                };
+                Ok(DevicePageBuffer {
+                    rgba: ManuallyDrop::new(rgba),
+                    width,
+                    height,
+                    stream,
+                    pool: Some(Arc::clone(&self.page_buffers)),
+                    lost: Some(Arc::clone(&self.lost)),
+                })
+            },
+        )
     }
 }
 
@@ -150,6 +161,9 @@ pub struct DevicePageBuffer {
     stream: Arc<CudaStream>,
     /// The pool the allocation returns to on drop; `None` frees it.
     pool: Option<Arc<PageBufferPool>>,
+    /// The lost-context latch of the lending context; `None` for a buffer
+    /// of [`Self::new`].
+    lost: Option<Arc<LostLatch>>,
 }
 
 impl Drop for DevicePageBuffer {
@@ -181,7 +195,17 @@ impl DevicePageBuffer {
             height,
             stream,
             pool: None,
+            lost: None,
         })
+    }
+
+    /// `op`, under the lost-context check of the lending context when
+    /// there is one ([`LostLatch::watch`]).
+    fn watched<T>(&self, op: impl FnOnce() -> Result<T, DriverError>) -> Result<T, DriverError> {
+        match &self.lost {
+            Some(lost) => lost.watch(self.stream.context(), |e| e, op),
+            None => op(),
+        }
     }
 
     /// Width × height × 4 bytes — the size of the page in the device
@@ -242,10 +266,12 @@ impl DevicePageBuffer {
         if range.is_empty() {
             return Ok(());
         }
-        let view = self.rgba.slice(range);
-        crate::staging::download_banded(&self.stream, &view, self.row_bytes(), |r, band| {
-            #[expect(clippy::cast_possible_truncation, reason = "r < y1 - y0, a u32")]
-            f(y0 + r as u32, band);
+        self.watched(|| {
+            let view = self.rgba.slice(range);
+            crate::staging::download_banded(&self.stream, &view, self.row_bytes(), |r, band| {
+                #[expect(clippy::cast_possible_truncation, reason = "r < y1 - y0, a u32")]
+                f(y0 + r as u32, band);
+            })
         })
     }
 
@@ -271,8 +297,15 @@ impl DevicePageBuffer {
         if range.is_empty() {
             return Ok(());
         }
-        let mut view = self.rgba.slice_mut(range);
-        self.stream.memset_zeros(&mut view)
+        let lost = self.lost.clone();
+        let op = || {
+            let mut view = self.rgba.slice_mut(range);
+            self.stream.memset_zeros(&mut view)
+        };
+        match lost {
+            Some(lost) => lost.watch(&Arc::clone(self.stream.context()), |e| e, op),
+            None => op(),
+        }
     }
 }
 

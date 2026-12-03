@@ -260,6 +260,10 @@ fn blit_on_cuda(
         log::debug!("blit_image: GPU image blit skipped — no GpuCtx attached");
         return BlitOutcome::NotStarted;
     };
+    if gpu_ctx.is_lost() {
+        log::debug!("blit_image: GPU image blit skipped — the CUDA context is lost");
+        return BlitOutcome::NotStarted;
+    }
     // Lend the page's device buffer from the context's pool on the first
     // GPU image; later images on the same page reuse it.
     if state.page_buffer.is_none() {

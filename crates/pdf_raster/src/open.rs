@@ -758,6 +758,13 @@ pub(crate) fn init_gpu_ctx(
                 .map(Arc::new)
                 .map_err(|e| e.to_string())
         })
+        .and_then(|ctx| {
+            if ctx.is_lost() {
+                Err(format!("the CUDA context of device {ordinal} is lost"))
+            } else {
+                Ok(ctx)
+            }
+        })
     });
 
     match cached {

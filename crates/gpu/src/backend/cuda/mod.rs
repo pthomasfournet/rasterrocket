@@ -94,6 +94,15 @@ impl CudaBackend {
 
 impl crate::backend::sealed::Sealed for CudaBackend {}
 
+impl CudaBackend {
+    /// `op` under the context's lost-context check
+    /// ([`crate::lost::LostLatch::watch`]): refused once the context is
+    /// lost, and a failure synchronises the context to find whether it is.
+    fn watch<T>(&self, op: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.ctx.lost.watch(&self.ctx.cuda, be, op)
+    }
+}
+
 impl GpuBackend for CudaBackend {
     const NAME: &'static str = "cuda";
     type DeviceBuffer = CudaSlice<u8>;
@@ -143,7 +152,12 @@ impl GpuBackend for CudaBackend {
     }
 
     fn begin_page(&self) -> Result<()> {
-        self.recorder.begin_page()
+        self.watch(|| self.recorder.begin_page())
+    }
+
+    /// Fails once the context is lost ([`GpuCtx::is_lost`]).
+    fn refuse_lost(&self) -> Result<()> {
+        self.ctx.lost.refuse().map_err(be)
     }
 
     fn record_blit_image(&self, params: params::BlitParams<'_, Self>) -> Result<()> {
@@ -208,12 +222,12 @@ impl GpuBackend for CudaBackend {
 
     /// Waits for the last copy recorded against `buf`.
     fn host_bytes<'a>(&self, buf: &'a Self::HostBuffer) -> Result<&'a [u8]> {
-        buf.as_slice().map_err(be)
+        self.watch(|| buf.as_slice().map_err(be))
     }
 
     /// Waits for the last copy recorded against `buf`.
     fn host_bytes_mut<'a>(&self, buf: &'a mut Self::HostBuffer) -> Result<&'a mut [u8]> {
-        buf.as_mut_slice().map_err(be)
+        self.watch(|| buf.as_mut_slice().map_err(be))
     }
 
     /// Synchronises the calling thread's stream: copies and kernels a page
@@ -227,19 +241,19 @@ impl GpuBackend for CudaBackend {
     }
 
     fn submit_page(&self) -> Result<Self::PageFence> {
-        self.recorder.submit_page()
+        self.watch(|| self.recorder.submit_page())
     }
 
     fn wait_page(&self, fence: Self::PageFence) -> Result<()> {
-        self.recorder.wait_page(fence)
+        self.watch(|| self.recorder.wait_page(fence))
     }
 
     fn upload(&self, dst: &mut Self::DeviceBuffer, src: &[u8]) -> Result<()> {
-        transfer::upload(&self.ctx, dst, src)
+        self.watch(|| transfer::upload(&self.ctx, dst, src))
     }
 
     fn download(&self, src: &Self::DeviceBuffer, dst: &mut [u8]) -> Result<()> {
-        transfer::download(&self.ctx, src, dst)
+        self.watch(|| transfer::download(&self.ctx, src, dst))
     }
 
     /// The pool of the context, shared by every backend over it.

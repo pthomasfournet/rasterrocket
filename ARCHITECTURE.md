@@ -1089,9 +1089,18 @@ for Vulkan and `Option<Arc<D3d12Backend>>` for Direct3D 12 as parallel
 fields (`renderer/page/devices.rs`), and the image cache as the
 backend-erased `gpu::cache::ImageCache`.
 
-**`GpuCtx`** (CUDA) — one per process, holds the CUDA context and all compiled
-PTX kernels as `cudarc` modules.  Shared via `Arc<GpuCtx>`.  `cudarc` is pinned
-to the `cuda-13030` driver-API binding, so a CUDA 13.x driver is required.
+**`GpuCtx`** (CUDA) — one per device (`SessionConfig::cuda_device`, an
+ordinal or a name substring resolved to an ordinal before the registry
+lookup; device 0 without one), holds the CUDA context and all compiled
+PTX kernels as `cudarc` modules, one module per PTX file.  Shared via
+`Arc<GpuCtx>`.  `cudarc` is pinned to the `cuda-13030` driver-API binding,
+so a CUDA 13.x driver is required.  The CUDA blit's page buffers are lent
+from a pool on the context.  After any failed operation the context is
+synchronised; an error that leaves a CUDA context unusable (an illegal
+address, a launch failure or timeout, an uncorrectable ECC error) latches
+it lost (`GpuCtx::is_lost`, `gpu::lost`): its ICC conversion, blit, page
+buffers and `CudaBackend` then refuse work, the renderer converts and
+draws on the CPU, and a later session is not given the context.
 
 **`VulkanBackend`** — one per device, shared by every session naming it by any
 selector (`SessionConfig::vulkan_device`, an entry of `gpu_devices`, or none:

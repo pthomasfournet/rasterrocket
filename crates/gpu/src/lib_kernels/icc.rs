@@ -63,9 +63,20 @@ impl GpuCtx {
     /// # Errors
     ///
     /// Returns an error if `cmyk.len()` is not a multiple of 4, if the pixel
-    /// count exceeds [`MAX_KERNEL_PIXELS`], or if GPU data transfer or
-    /// kernel launch fails.
+    /// count exceeds [`MAX_KERNEL_PIXELS`], if GPU data transfer or kernel
+    /// launch fails, or if the context is lost ([`GpuCtx::is_lost`]).
     pub fn icc_cmyk_to_rgb_gpu(
+        &self,
+        cmyk: &[u8],
+        grid: Option<&CmykGrid>,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        self.lost.watch(&self.cuda, Into::into, || {
+            self.icc_cmyk_to_rgb_on_device(cmyk, grid)
+        })
+    }
+
+    /// [`Self::icc_cmyk_to_rgb_gpu`] without the lost-context check.
+    fn icc_cmyk_to_rgb_on_device(
         &self,
         cmyk: &[u8],
         grid: Option<&CmykGrid>,

@@ -183,7 +183,7 @@ pub(super) fn cmyk_clut_to_rgb<T: ClutSample>(
             }
             break 'device run(d3d12, cmyk, grid);
         }
-        let Some(ctx) = icc.gpu_ctx else {
+        let Some(ctx) = icc.gpu_ctx.filter(|ctx| !ctx.is_lost()) else {
             break 'device DeviceIcc::Declined;
         };
         run(

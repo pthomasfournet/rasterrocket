@@ -45,6 +45,7 @@ mod build_tools;
 mod cuda_diag;
 mod lib_kernels;
 mod live;
+mod lost;
 
 #[cfg(feature = "cache")]
 pub mod blit;
@@ -154,6 +155,9 @@ pub struct GpuCtx {
     /// Allocations of dropped page buffers ([`GpuCtx::page_buffer`]).
     #[cfg(feature = "cache")]
     pub(crate) page_buffers: Arc<cache::PageBufferPool>,
+    /// The first error that left the context unusable, shared with the
+    /// page buffers it lends.
+    pub(crate) lost: Arc<lost::LostLatch>,
 }
 
 thread_local! {
@@ -268,8 +272,19 @@ impl GpuCtx {
             scratch: backend::DeviceScratch::new(),
             #[cfg(feature = "cache")]
             page_buffers: Arc::default(),
+            lost: Arc::default(),
             kernels,
         })
+    }
+
+    /// Whether the context is lost: an operation on it failed with an
+    /// error that leaves a CUDA context unusable (an illegal address, a
+    /// launch failure or timeout, an uncorrectable ECC error), after which
+    /// every operation of the context, its backend and its page buffers
+    /// fails with that error before it queues work.
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        self.lost.error().is_some()
     }
 
     /// The ordinal of the CUDA device of this context.
