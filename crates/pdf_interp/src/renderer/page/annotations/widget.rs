@@ -8,7 +8,7 @@
 //! stored appearance may not show its value.  The content is written in a
 //! box of the widget's size, its sides swapped when `/MK /R` turns it a
 //! quarter turn, which the form matrix turns and places on `/Rect`.  It is
-//! drawn with the resources of [`resources`]: `/DR` with the `/DA` font,
+//! drawn with the resources of [`super::text::resources`]: `/DR` with the `/DA` font,
 //! and `ZaDb` for check marks, added as standard fonts when `/DR` lacks
 //! them.
 
@@ -21,7 +21,7 @@ use super::content::{
     self, circle, colour_op, n, number, numbers, rectangle, resolve_array, string, text_or_stream,
 };
 use super::rich::{self, Base};
-use super::text::{self, CHECK_FONT, DefaultAppearance, decode_text_string, plain_text};
+use super::text::{CHECK_FONT, DefaultAppearance, decode_text_string, plain_text};
 use super::typeset::{
     AUTO_MULTILINE_SIZE, LEADING, Style, TextBlock, Typesetter, aligned_x, hex, right_to_left,
     show_line, visual_chars, write_block, write_single_line,
@@ -213,12 +213,12 @@ impl Field {
     pub(super) const fn rotation(&self) -> u16 {
         self.rotation
     }
-}
 
-/// The resources a field's appearance is drawn with: [`text::resources`]
-/// over the form's `/DR` with the field's `/DA` font.
-pub(super) fn resources(doc: &Document, form: &AcroForm, field: &Field) -> Dictionary {
-    text::resources(doc, form.dr.as_ref(), &[&field.da.font])
+    /// The font resource name of the field's `/DA`, which its appearance
+    /// is drawn with over the form's `/DR` ([`super::text::resources`]).
+    pub(super) fn font(&self) -> &[u8] {
+        &self.da.font
+    }
 }
 
 /// The appearance content of `field` in `rect`, its text set by `ts`.

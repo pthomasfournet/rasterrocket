@@ -170,6 +170,17 @@ impl<'doc> PageResources<'doc> {
         }
     }
 
+    /// This set under an identity no earlier set holds: for a set built
+    /// over a dictionary, what [`Self::with_resources`] builds again over
+    /// the same dictionary.
+    #[must_use]
+    pub fn rebuilt(&self) -> Self {
+        Self {
+            identity: ResourceIdentity::synthetic(),
+            ..self.inherited()
+        }
+    }
+
     /// Construct a [`PageResources`] over the resource dictionary
     /// `resources` itself, such as an interactive form's default resources
     /// (`/AcroForm /DR`), rather than over an object's `/Resources` entry.

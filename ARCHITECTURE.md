@@ -672,7 +672,8 @@ renderer/
     annotations/
       mod.rs         — annotation appearance streams: /F flags, /OC,
                        appearance state, Algorithm 8.1 fit, NoRotate;
-                       synthesised appearances drawn as forms
+                       synthesised appearances drawn as forms, in
+                       resources built once per pass for each font
       markup.rs      — appearances synthesised for markup annotations
                        without /AP /N, from geometry and colours
       widget.rs      — appearances synthesised for form field widgets

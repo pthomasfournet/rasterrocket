@@ -23,7 +23,7 @@ use pdf::{Dictionary, Document, Object, ObjectId};
 use super::super::gstate::{Ctm, ctm_multiply};
 use super::PageRenderer;
 use crate::RenderPurpose;
-use crate::resources::DictView;
+use crate::resources::{DictView, PageResources};
 use raster::types::BlendMode;
 use typeset::Typesetter;
 
@@ -97,6 +97,8 @@ pub(super) fn render_annotations(renderer: &mut PageRenderer<'_>, page_id: Objec
     };
 
     let form = widget::AcroForm::of(doc);
+    let mut appearances =
+        AppearanceResources::new(form.as_ref().and_then(widget::AcroForm::default_resources));
     for entry in entries {
         match entry {
             Object::Reference(id) => {
@@ -109,13 +111,53 @@ pub(super) fn render_annotations(renderer: &mut PageRenderer<'_>, page_id: Objec
                     );
                     continue;
                 };
-                render_one_annotation(renderer, &annot, Some(id), form.as_ref());
+                render_one_annotation(renderer, &annot, Some(id), form.as_ref(), &mut appearances);
             }
             Object::Dictionary(annot) => {
-                render_one_annotation(renderer, &annot, None, form.as_ref());
+                render_one_annotation(renderer, &annot, None, form.as_ref(), &mut appearances);
             }
             _ => {}
         }
+    }
+}
+
+/// The resources synthesised appearances draw with during one annotation
+/// pass: [`text::resources`] over the form's default resources with the
+/// font an appearance requests, and the resource set over it, built once
+/// for each font.
+struct AppearanceResources<'a, 'doc> {
+    /// The form's default resources `/DR`.
+    dr: Option<&'a Dictionary>,
+    /// For each font requested so far, its resources and their set.
+    sets: Vec<(Vec<u8>, Dictionary, PageResources<'doc>)>,
+}
+
+impl<'a, 'doc> AppearanceResources<'a, 'doc> {
+    const fn new(dr: Option<&'a Dictionary>) -> Self {
+        Self {
+            dr,
+            sets: Vec::new(),
+        }
+    }
+
+    /// The resources with `font`, and a set over them as
+    /// [`PageResources::with_resources`] builds it afresh.
+    fn with_font(
+        &mut self,
+        renderer: &PageRenderer<'doc>,
+        font: &[u8],
+    ) -> (&Dictionary, PageResources<'doc>) {
+        let index = if let Some(index) = self.sets.iter().position(|(f, ..)| f == font) {
+            index
+        } else {
+            let page = &renderer.stream.resources;
+            let resources = text::resources(page.doc(), self.dr, &[font]);
+            let set = default_resources_set(page, &resources);
+            self.sets.push((font.to_vec(), resources, set));
+            self.sets.len() - 1
+        };
+        let (_, resources, set) = &self.sets[index];
+        (resources, set.rebuilt())
     }
 }
 
@@ -135,12 +177,13 @@ const fn shown_for(flags: i64, purpose: RenderPurpose) -> bool {
 /// Render the annotation dictionary `annot` (object `id`, or direct when
 /// `None`) into `renderer`'s bitmap; `form` is the document's interactive
 /// form, whose default resources widget and free text appearances draw
-/// with.
-fn render_one_annotation(
-    renderer: &mut PageRenderer<'_>,
+/// with, from `appearances`.
+fn render_one_annotation<'doc>(
+    renderer: &mut PageRenderer<'doc>,
     annot: &Dictionary,
     id: Option<ObjectId>,
     form: Option<&widget::AcroForm>,
+    appearances: &mut AppearanceResources<'_, 'doc>,
 ) {
     let doc = renderer.stream.resources.doc();
     let flags = DictView::new(doc, annot).i64(b"F").unwrap_or(0);
@@ -171,10 +214,9 @@ fn render_one_annotation(
         }
         if !has_normal_appearance {
             if let Some(rect) = read_rect(doc, annot) {
-                let dr = form.and_then(widget::AcroForm::default_resources);
-                let resources = text::resources(doc, dr, &[popup::FONT]);
+                let resources = appearances.with_font(renderer, popup::FONT);
                 let no_rotate_rect = (flags & NO_ROTATE != 0).then_some(rect);
-                draw_text_appearance(renderer, &resources, id, no_rotate_rect, |ts| {
+                draw_text_appearance(renderer, resources, id, no_rotate_rect, |ts| {
                     Some(popup::appearance(doc, parent.as_ref(), rect, ts))
                 });
             }
@@ -186,7 +228,7 @@ fn render_one_annotation(
         && let Some(field) = widget::Field::to_synthesise(doc, annot, form, has_normal_appearance)
     {
         if let Some(rect) = read_rect(doc, annot) {
-            draw_widget(renderer, form, &field, rect, id);
+            draw_widget(renderer, &field, rect, id, appearances);
         }
         return;
     }
@@ -196,8 +238,10 @@ fn render_one_annotation(
         };
         let no_rotate_rect = (flags & NO_ROTATE != 0).then_some(rect);
         match DictView::new(doc, annot).name(b"Subtype").as_deref() {
-            Some(b"FreeText") => draw_free_text(renderer, annot, rect, form, id, no_rotate_rect),
-            Some(b"Line") => draw_line(renderer, annot, form, id, no_rotate_rect),
+            Some(b"FreeText") => {
+                draw_free_text(renderer, annot, rect, form, id, no_rotate_rect, appearances);
+            }
+            Some(b"Line") => draw_line(renderer, annot, id, no_rotate_rect, appearances),
             _ => {
                 if let Some(appearance) = markup::markup(doc, annot, rect) {
                     draw_synthesized(renderer, appearance, id, no_rotate_rect);
@@ -283,15 +327,16 @@ fn draw_synthesized(
     renderer.gstate.restore();
 }
 
-/// Draw the synthesised appearance that `build` writes, if any, with `resources`,
-/// derived from the form's default resources, in effect; `build` sets its
-/// text with a [`encoder::FontTypesetter`] over those resources.  When the
-/// text needs characters its [`encoder::CharacterFonts`] lack, they are
-/// added, their fonts put in the resources, and `build` sets it again.
-/// The remaining arguments are those of [`draw_synthesized`].
-fn draw_text_appearance(
-    renderer: &mut PageRenderer<'_>,
-    resources: &Dictionary,
+/// Draw the synthesised appearance that `build` writes, if any, with
+/// `resources`, derived from the form's default resources, and `set`, the
+/// resource set over them, in effect; `build` sets its text with a
+/// [`encoder::FontTypesetter`] over those resources.  When the text needs
+/// characters its [`encoder::CharacterFonts`] lack, they are added, their
+/// fonts put in the resources, and `build` sets it again.  The remaining
+/// arguments are those of [`draw_synthesized`].
+fn draw_text_appearance<'doc>(
+    renderer: &mut PageRenderer<'doc>,
+    (resources, mut set): (&Dictionary, PageResources<'doc>),
     id: Option<ObjectId>,
     no_rotate_rect: Option<[f64; 4]>,
     build: impl Fn(&mut dyn Typesetter) -> Option<Synthesized>,
@@ -302,17 +347,16 @@ fn draw_text_appearance(
     let mut resources = std::borrow::Cow::Borrowed(resources);
     let mut characters = encoder::CharacterFonts::default();
     loop {
-        let missing = with_resources(renderer, &resources, |renderer| {
-            let mut ts = encoder::FontTypesetter::new(renderer, &characters);
-            let appearance = build(&mut ts);
-            let missing = ts.missing_characters();
-            if missing.is_empty()
-                && let Some(appearance) = appearance
-            {
-                draw_synthesized(renderer, appearance, id, no_rotate_rect);
-            }
-            missing
-        });
+        let page_resources = std::mem::replace(&mut renderer.stream.resources, set);
+        let mut ts = encoder::FontTypesetter::new(renderer, &characters);
+        let appearance = build(&mut ts);
+        let missing = ts.missing_characters();
+        if missing.is_empty()
+            && let Some(appearance) = appearance
+        {
+            draw_synthesized(renderer, appearance, id, no_rotate_rect);
+        }
+        renderer.stream.resources = page_resources;
         if missing.is_empty() {
             return;
         }
@@ -324,38 +368,34 @@ fn draw_text_appearance(
         characters.extend(missing);
         characters.add_to(&mut fonts);
         resources.set(b"Font", Object::Dictionary(fonts));
+        set = default_resources_set(&renderer.stream.resources, resources);
     }
 }
 
-/// Run `f` with `resources`, derived from the form's default resources,
-/// in effect in `renderer` instead of the page's.
-fn with_resources<R>(
-    renderer: &mut PageRenderer<'_>,
+/// The resource set over `resources`, derived from the form's default
+/// resources, for drawing in place of the page's resources `page`.
+fn default_resources_set<'doc>(
+    page: &PageResources<'doc>,
     resources: &Dictionary,
-    f: impl FnOnce(&mut PageRenderer<'_>) -> R,
-) -> R {
+) -> PageResources<'doc> {
     // The default resources are no object's `/Resources`; object 0, which
     // no document defines, identifies them to the font cache.
-    let dr = renderer.stream.resources.with_resources((0, 0), resources);
-    let page_resources = std::mem::replace(&mut renderer.stream.resources, dr);
-    let result = f(renderer);
-    renderer.stream.resources = page_resources;
-    result
+    page.with_resources((0, 0), resources)
 }
 
 /// Draw the synthesised appearance of the widget of `field` in `rect`,
-/// turned by its `/MK /R` rotation.
-fn draw_widget(
-    renderer: &mut PageRenderer<'_>,
-    form: &widget::AcroForm,
+/// turned by its `/MK /R` rotation, in the resources of its `/DA` font.
+fn draw_widget<'doc>(
+    renderer: &mut PageRenderer<'doc>,
     field: &widget::Field,
     rect: [f64; 4],
     id: Option<ObjectId>,
+    appearances: &mut AppearanceResources<'_, 'doc>,
 ) {
     let doc = renderer.stream.resources.doc();
-    let resources = widget::resources(doc, form, field);
+    let resources = appearances.with_font(renderer, field.font());
     let (local, matrix) = rotated_box(rect, field.rotation());
-    draw_text_appearance(renderer, &resources, id, None, |ts| {
+    draw_text_appearance(renderer, resources, id, None, |ts| {
         Some(Synthesized {
             content: widget::content(doc, field, local, ts),
             bbox: local,
@@ -396,46 +436,39 @@ fn rotated_box(rect: [f64; 4], rotation: u16) -> ([f64; 4], Ctm) {
 
 /// Draw the synthesised appearance of the free text annotation `annot`
 /// with the normalised rectangle `rect`.
-fn draw_free_text(
-    renderer: &mut PageRenderer<'_>,
+fn draw_free_text<'doc>(
+    renderer: &mut PageRenderer<'doc>,
     annot: &Dictionary,
     rect: [f64; 4],
     form: Option<&widget::AcroForm>,
     id: Option<ObjectId>,
     no_rotate_rect: Option<[f64; 4]>,
+    appearances: &mut AppearanceResources<'_, 'doc>,
 ) {
     let doc = renderer.stream.resources.doc();
     let free_text = free_text::FreeText::of(doc, annot, rect, form);
-    let resources = text::resources(
-        doc,
-        form.and_then(widget::AcroForm::default_resources),
-        &[free_text.font()],
-    );
-    draw_text_appearance(renderer, &resources, id, no_rotate_rect, |ts| {
+    let resources = appearances.with_font(renderer, free_text.font());
+    draw_text_appearance(renderer, resources, id, no_rotate_rect, |ts| {
         Some(free_text.appearance(ts))
     });
 }
 
 /// Draw the synthesised appearance of the line annotation `annot`, its
 /// caption set in the form's default resources.
-fn draw_line(
-    renderer: &mut PageRenderer<'_>,
+fn draw_line<'doc>(
+    renderer: &mut PageRenderer<'doc>,
     annot: &Dictionary,
-    form: Option<&widget::AcroForm>,
     id: Option<ObjectId>,
     no_rotate_rect: Option<[f64; 4]>,
+    appearances: &mut AppearanceResources<'_, 'doc>,
 ) {
     let doc = renderer.stream.resources.doc();
     let Some(line) = line::Line::of(doc, annot) else {
         return;
     };
     if line.has_caption() {
-        let resources = text::resources(
-            doc,
-            form.and_then(widget::AcroForm::default_resources),
-            &[line::FONT],
-        );
-        draw_text_appearance(renderer, &resources, id, no_rotate_rect, |ts| {
+        let resources = appearances.with_font(renderer, line::FONT);
+        draw_text_appearance(renderer, resources, id, no_rotate_rect, |ts| {
             line.appearance(Some(ts))
         });
     } else if let Some(appearance) = line.appearance(None) {
