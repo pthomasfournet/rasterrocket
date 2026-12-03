@@ -154,7 +154,7 @@ fn main() -> ExitCode {
     }
 
     // `-` names standard input, read to its end and parsed from memory.
-    let stdin_pdf = if config.flags.input() == "-" {
+    let stdin_pdf = if config.flags.reads_stdin() {
         match read_stdin_pdf() {
             Ok(bytes) => Some(bytes),
             Err(e) => return fail(e),
@@ -169,7 +169,7 @@ fn main() -> ExitCode {
     // standard input leaves no terminal to prompt on, so only
     // `--decrypt-owned` or its environment variable authorise it.
     let encrypted = stdin_pdf.as_deref().map_or_else(
-        || pdf_raster::is_encrypted(std::path::Path::new(config.flags.input())),
+        || pdf_raster::is_encrypted(config.flags.input()),
         pdf_raster::is_encrypted_bytes,
     );
     if encrypted {
@@ -194,7 +194,7 @@ fn main() -> ExitCode {
     };
 
     let opened = stdin_pdf.map_or_else(
-        || pdf_raster::open_session(std::path::Path::new(config.flags.input()), &session_config),
+        || pdf_raster::open_session(config.flags.input(), &session_config),
         |bytes| pdf_raster::open_session_from_bytes(bytes, &session_config),
     );
     let session = match opened {
@@ -337,7 +337,9 @@ fn main() -> ExitCode {
             note!("rrocket: no fax document written: pages failed to render");
             return status;
         }
-        let path = format!("{}.tif", spill_policy.next_prefix());
+        let mut path = spill_policy.next_prefix().to_os_string();
+        path.push(".tif");
+        let path = std::path::PathBuf::from(path);
         if let Err(e) = document.write(&path) {
             return fail(format_args!("fax document not written: {e}"));
         }

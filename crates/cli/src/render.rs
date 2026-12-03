@@ -2,6 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Seek, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use encode::{
@@ -252,8 +253,9 @@ fn write_cmyk_page(
         reason = "page_num and total_pages ≤ i32::MAX; validated in main before calling this function"
     )]
     let (number, total) = (page_num as i32, total_pages as i32);
-    let path_of =
-        |prefix: &str| output_path_with_prefix(prefix, config, number, total, format, None);
+    let path_of = |prefix: &std::ffi::OsStr| {
+        output_path_with_prefix(prefix, config, number, total, format, None)
+    };
     spill.write_page(path_of, |mut out| {
         write_jpeg(
             &cmyk,
@@ -326,7 +328,7 @@ pub(crate) fn write_cleaned(
         // RAM or disk per file: under RAM output the spill policy writes to
         // the RAM directory while pages fit there and to the user's prefix
         // from then on; otherwise it always writes to the user's prefix.
-        let path_of = |prefix: &str| {
+        let path_of = |prefix: &std::ffi::OsStr| {
             output_path_with_prefix(prefix, config, page_num, total_pages, format, half)
         };
         spill.write_page(path_of, |mut out| {
@@ -413,16 +415,22 @@ pub(crate) const OUTPUT_BUFFER_BYTES: usize = encode::PACKED_WRITE_BYTES;
 /// # Errors
 /// The creation, encoding, final flush or rename failed.
 pub(crate) fn write_output(
-    out_path: &str,
+    out_path: &Path,
     encode: impl FnOnce(BufWriter<File>) -> Result<BufWriter<File>, RenderError>,
 ) -> Result<u64, RenderError> {
-    let cannot_create =
-        |e: std::io::Error| std::io::Error::new(e.kind(), format!("cannot create {out_path}: {e}"));
+    let cannot_create = |e: std::io::Error| {
+        std::io::Error::new(
+            e.kind(),
+            format!("cannot create {}: {e}", out_path.display()),
+        )
+    };
     match fs::OpenOptions::new().write(true).open(out_path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(cannot_create(e).into()),
         _ => {}
     }
-    let part = format!("{out_path}.part");
+    let mut part = out_path.as_os_str().to_os_string();
+    part.push(".part");
+    let part = PathBuf::from(part);
     let file = File::create(&part).map_err(cannot_create)?;
     let out = BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, file);
     let written = encode(out)
@@ -432,14 +440,24 @@ pub(crate) fn write_output(
         })
         .and_then(|bytes| {
             fs::rename(&part, out_path).map_err(|e| {
-                std::io::Error::new(e.kind(), format!("cannot rename {part} to {out_path}: {e}"))
+                std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "cannot rename {} to {}: {e}",
+                        part.display(),
+                        out_path.display()
+                    ),
+                )
             })?;
             Ok(bytes)
         });
     if written.is_err()
         && let Err(e) = fs::remove_file(&part)
     {
-        note!("rrocket: warning: could not remove the incomplete {part}: {e}");
+        note!(
+            "rrocket: warning: could not remove the incomplete {}: {e}",
+            part.display()
+        );
     }
     written
 }
@@ -496,6 +514,7 @@ fn encode_page<W: Write + Seek>(
 mod tests {
     use std::fs;
     use std::io::Write as _;
+    use std::path::Path;
 
     use super::{RenderError, write_output};
 
@@ -509,7 +528,7 @@ mod tests {
         let part = format!("{path}.part");
         fs::write(path, b"earlier run").unwrap();
 
-        let bytes = write_output(path, |mut out| {
+        let bytes = write_output(Path::new(path), |mut out| {
             out.write_all(b"page")?;
             assert!(fs::exists(&part).unwrap(), "pages are written to {part}");
             assert_eq!(fs::read(path).unwrap(), b"earlier run");
@@ -522,7 +541,7 @@ mod tests {
 
         let failed = dir.path().join("out-2.ppm");
         let failed = failed.to_str().unwrap();
-        let result = write_output(failed, |mut out| {
+        let result = write_output(Path::new(failed), |mut out| {
             out.write_all(b"half a pa")?;
             Err(RenderError::Io(std::io::Error::other("encoder failed")))
         });

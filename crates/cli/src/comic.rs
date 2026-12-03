@@ -5,7 +5,6 @@
 //! identically across input types.
 
 use std::ops::ControlFlow;
-use std::path::Path;
 
 use color::{Gray8, Gray16};
 use comic::{ComicError, ComicOptions, RenderedPage, open_comic};
@@ -79,8 +78,7 @@ pub(crate) fn run(
         opts.max_archive_bytes = mib << 20;
     }
 
-    let mut pages =
-        open_comic(Path::new(config.flags.input()), &opts).map_err(RunError::Archive)?;
+    let mut pages = open_comic(config.flags.input(), &opts).map_err(RunError::Archive)?;
 
     // A comic with more pages than `i32::MAX` cannot be page-listed or named;
     // fail hard rather than silently mis-number, matching the PDF path.

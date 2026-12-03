@@ -1,6 +1,8 @@
 //! Command-line argument definitions.
 
+use std::ffi::{OsStr, OsString};
 use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 
 use camera::CameraOptions;
 use clap::Parser;
@@ -77,12 +79,12 @@ pub(crate) struct Args {
     /// passed after a literal `--` (or as `./-name.pdf`) so it is not parsed
     /// as an option.
     #[arg(required_unless_present = "list_printers")]
-    input: Option<String>,
+    input: Option<PathBuf>,
 
     /// Output filename prefix (page number and extension are appended).
     /// Not given with --print, which writes no files.
     #[arg(required_unless_present_any = ["print", "printer", "print_file", "list_printers"])]
-    pub output_prefix: Option<String>,
+    output_prefix: Option<OsString>,
 
     // ── Page range ──────────────────────────────────────────────────────────
     /// First page to render (1-based, default: 1).
@@ -540,7 +542,7 @@ pub(crate) struct Args {
     /// The path must not exist: the directory is created for the run and
     /// removed, with its contents, on exit or interrupt.
     #[arg(long = "ram-path", value_name = "PATH", conflicts_with = "no_ram")]
-    pub ram_path: Option<String>,
+    pub ram_path: Option<PathBuf>,
 
     /// Comic input: the most an archive's entries may decompress to in
     /// total, in MiB (default 4096).  An archive over it is refused whole as
@@ -1372,13 +1374,18 @@ impl Args {
     /// The input path, `-` for standard input; empty only under
     /// `--list-printers`, which clap admits without an input and which
     /// renders nothing.
-    pub(crate) fn input(&self) -> &str {
-        self.input.as_deref().unwrap_or("")
+    pub(crate) fn input(&self) -> &Path {
+        self.input.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    /// Whether the input is standard input: `-`.
+    pub(crate) fn reads_stdin(&self) -> bool {
+        self.input() == Path::new("-")
     }
 
     /// Whether the input is a comic archive, by its extension.
     pub(crate) fn is_comic_input(&self) -> bool {
-        std::path::Path::new(self.input())
+        self.input()
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| {
@@ -1418,8 +1425,8 @@ impl Args {
     }
 
     /// The output prefix; empty under `--print`, which writes no files.
-    pub(crate) fn prefix(&self) -> &str {
-        self.output_prefix.as_deref().unwrap_or("")
+    pub(crate) fn prefix(&self) -> &OsStr {
+        self.output_prefix.as_deref().unwrap_or_default()
     }
 
     /// Whether the pages are printed: `--print`, or `--printer`, which
@@ -1447,7 +1454,8 @@ impl Args {
         }
         if let Some(prefix) = &self.output_prefix {
             return Err(format!(
-                "--print writes no files; drop the output prefix {prefix:?}"
+                "--print writes no files; drop the output prefix \"{}\"",
+                prefix.display()
             ));
         }
         if self.is_comic_input() {

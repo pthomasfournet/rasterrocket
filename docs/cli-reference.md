@@ -23,7 +23,7 @@ the CropBox, not the MediaBox, is rendered by default).
   `--decrypt-owned`, since no terminal is left to prompt on. A path that
   begins with `-` must follow a literal `--` (or be written `./-name.pdf`) so
   it is not read as an option.
-- `<OUTPUT_PREFIX>` — output filename prefix. The page number and extension are appended automatically, the number zero-padded to the width of the document's page count (prefix `out` → `out-1.ppm` … `out-9.ppm` for a 9-page document, `out-01.ppm` … `out-12.ppm` for a 12-page one). A bare prefix such as `out` writes to a temporary directory in RAM, not the current directory; see [Output destination](#output-destination-ram-backed-by-default).
+- `<OUTPUT_PREFIX>` — output filename prefix. The page number and extension are appended automatically, the number zero-padded to the width of the document's page count (prefix `out` → `out-1.ppm` … `out-9.ppm` for a 9-page document, `out-01.ppm` … `out-12.ppm` for a 12-page one). A bare prefix such as `out` writes to a temporary directory in RAM, not the current directory; see [Output destination](#output-destination-ram-backed-by-default). The input, the prefix, `--ram-path`, `--output-profile` and `--print-file` are taken as the system gives them, so a name that is not valid UTF-8 is used byte for byte.
 
 **Comic archives:** pages are the archive's image entries, ordered by a
 numeric-aware natural sort, decoded from JPEG/PNG/WebP/TIFF/JPEG XL/AVIF (a multi-page TIFF

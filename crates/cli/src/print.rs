@@ -79,10 +79,10 @@ pub(crate) enum Duplex {
 /// The job name for the input `input`: its file name, `rrocket` for
 /// standard input, with control characters replaced by spaces and cut to
 /// [`MAX_TITLE_BYTES`] on a character boundary.
-pub(crate) fn job_title(input: &str) -> String {
-    let name = Path::new(input)
+pub(crate) fn job_title(input: &Path) -> String {
+    let name = input
         .file_name()
-        .filter(|_| input != "-")
+        .filter(|_| input != Path::new("-"))
         .map_or_else(|| "rrocket".into(), |name| name.to_string_lossy());
     let mut title: String = name
         .chars()
@@ -504,6 +504,7 @@ fn printer_list(queues: &[&str], default: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::path::Path;
 
     use color::Gray8;
     use encode::PdfPage;
@@ -607,11 +608,11 @@ mod tests {
 
     #[test]
     fn titles_are_file_names_without_control_characters_within_255_bytes() {
-        assert_eq!(job_title("/docs/report.pdf"), "report.pdf");
-        assert_eq!(job_title("-"), "rrocket");
-        assert_eq!(job_title("a\nb\x1b.pdf"), "a b .pdf");
+        assert_eq!(job_title(Path::new("/docs/report.pdf")), "report.pdf");
+        assert_eq!(job_title(Path::new("-")), "rrocket");
+        assert_eq!(job_title(Path::new("a\nb\x1b.pdf")), "a b .pdf");
         let long = "é".repeat(200);
-        let title = job_title(&long);
+        let title = job_title(Path::new(&long));
         assert!(title.len() <= 255 && title.chars().all(|c| c == 'é'));
     }
 

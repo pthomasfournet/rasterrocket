@@ -348,7 +348,7 @@ pub(crate) fn write_page_banded(
         reason = "total_pages ≤ i32::MAX; validated in main before calling this function"
     )]
     let (number, total) = (page_num as i32, total_pages as i32);
-    let path_of = |prefix: &str| {
+    let path_of = |prefix: &std::ffi::OsStr| {
         output_path_with_prefix(prefix, config, number, total, config.output_format(), None)
     };
     // A page that finds the RAM file system full is rendered again for

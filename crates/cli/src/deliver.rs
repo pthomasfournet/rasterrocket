@@ -2,8 +2,10 @@
 //! program runs with its arguments and no shell, and its standard output
 //! goes to standard error, keeping standard output for rrocket's own.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::io;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// Parse a CUPS destination name (`lp -d`), a queue optionally followed by
@@ -28,15 +30,15 @@ pub(crate) fn parse_queue(s: &str) -> Result<String, String> {
 pub(crate) fn lp_args(
     queue: Option<&str>,
     options: Vec<String>,
-    file: Option<&str>,
-) -> Vec<String> {
-    let mut argv = Vec::new();
+    file: Option<&Path>,
+) -> Vec<OsString> {
+    let mut argv: Vec<OsString> = Vec::new();
     if let Some(queue) = queue {
-        argv.extend(["-d".to_owned(), queue.to_owned()]);
+        argv.extend(["-d".into(), queue.into()]);
     }
-    argv.extend(options);
+    argv.extend(options.into_iter().map(OsString::from));
     if let Some(file) = file {
-        argv.extend(["--".to_owned(), file.to_owned()]);
+        argv.extend(["--".into(), file.into()]);
     }
     argv
 }
@@ -80,13 +82,15 @@ fn spawn_error(program: &str, missing: &str, e: &io::Error) -> String {
 /// the kept document, if any.
 pub(crate) fn submit(
     program: &str,
-    argv: &[String],
+    argv: &[OsString],
     stdin: Stdio,
     what: &str,
-    kept: Option<&str>,
+    kept: Option<&Path>,
     missing: &str,
 ) -> Result<(), SubmitError> {
-    let kept = kept.map_or_else(String::new, |path| format!("; the document is at {path}"));
+    let kept = kept.map_or_else(String::new, |path| {
+        format!("; the document is at {}", path.display())
+    });
     let status = Command::new(program)
         .args(argv)
         .stdin(stdin)
@@ -139,6 +143,7 @@ pub(crate) fn query(program: &str, argv: &[&str], missing: &str) -> Result<Strin
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::process::Stdio;
 
     use super::{SubmitError, lp_args, parse_queue, submit};
@@ -157,7 +162,7 @@ mod tests {
     fn lp_takes_the_queue_then_options_then_the_file() {
         let options = vec!["-o".to_owned(), "x=1".to_owned()];
         assert_eq!(
-            lp_args(Some("Q"), options.clone(), Some("f")),
+            lp_args(Some("Q"), options.clone(), Some(Path::new("f"))),
             ["-d", "Q", "-o", "x=1", "--", "f"]
         );
         assert_eq!(lp_args(None, options, None), ["-o", "x=1"]);
@@ -170,7 +175,7 @@ mod tests {
             &[],
             Stdio::null(),
             "the job",
-            Some("/kept.pdf"),
+            Some(Path::new("/kept.pdf")),
             "install it",
         );
         assert_eq!(
