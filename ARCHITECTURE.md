@@ -253,7 +253,8 @@ each row gives every pixel the exact fraction of its area inside the outline
 under the non-zero or even-odd rule, as a byte `round(255 · area)`. Moving an
 outline and its window by whole pixels moves the coverage exactly, and a
 pixel's coverage does not depend on the window, so tiles and bands of a page
-match the whole-page render. A `CoverageTable` holds a region's coverage as
+match the whole-page render. A dropped `AreaRaster` leaves its vectors to
+the thread's next one. A `CoverageTable` holds a region's coverage as
 per-row spans, each fully covered or carrying one byte per pixel. With
 vector antialiasing off, paths are scan-converted at pixel centres by
 `XPathScanner`.

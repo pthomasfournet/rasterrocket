@@ -225,25 +225,88 @@ pub struct AreaRaster {
     row_start: Vec<u32>,
     /// Scratch: one row's coverage bytes.
     line: Vec<u8>,
+    /// Scratch: the next free slot of each row in `sorted`.
+    cursor: Vec<u32>,
+}
+
+/// The vectors of an [`AreaRaster`], kept on a thread between rasterisers.
+#[derive(Default)]
+struct Buffers {
+    cells: Vec<Cell>,
+    sorted: Vec<Cell>,
+    row_start: Vec<u32>,
+    line: Vec<u8>,
+    cursor: Vec<u32>,
+}
+
+impl Buffers {
+    /// The bytes the vectors hold allocated.
+    const fn capacity_bytes(&self) -> usize {
+        (self.cells.capacity() + self.sorted.capacity()) * size_of::<Cell>()
+            + (self.row_start.capacity() + self.cursor.capacity()) * size_of::<u32>()
+            + self.line.capacity()
+    }
+}
+
+/// Vectors holding more than this many bytes are freed with their
+/// rasteriser rather than kept for the next.
+const RETAINED_BYTES: usize = 4 << 20;
+
+thread_local! {
+    /// The vectors of the calling thread's last dropped rasteriser, empty.
+    static SPARE_BUFFERS: std::cell::Cell<Option<Buffers>> = const { std::cell::Cell::new(None) };
+}
+
+impl Drop for AreaRaster {
+    /// Keep the vectors, emptied, for the thread's next rasteriser.
+    fn drop(&mut self) {
+        let mut buffers = Buffers {
+            cells: std::mem::take(&mut self.cells),
+            sorted: std::mem::take(&mut self.sorted),
+            row_start: std::mem::take(&mut self.row_start),
+            line: std::mem::take(&mut self.line),
+            cursor: std::mem::take(&mut self.cursor),
+        };
+        if buffers.capacity_bytes() > RETAINED_BYTES {
+            return;
+        }
+        buffers.cells.clear();
+        // A thread being torn down keeps nothing.
+        let _ = SPARE_BUFFERS.try_with(|spare| spare.set(Some(buffers)));
+    }
 }
 
 impl AreaRaster {
     /// A rasteriser over the pixels `[x0, x1] × [y0, y1]`; an inverted range
     /// gives an empty window.
+    ///
+    /// The vectors of the thread's last dropped rasteriser are reused.
     #[must_use]
     pub fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
         let span = |a: i32, b: i32| {
             i32::try_from((i64::from(b) - i64::from(a) + 1).max(0)).unwrap_or(i32::MAX)
         };
+        let Buffers {
+            cells,
+            sorted,
+            row_start,
+            line,
+            cursor,
+        } = SPARE_BUFFERS
+            .try_with(std::cell::Cell::take)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         Self {
             x0,
             y0,
             width: span(x0, x1),
             height: span(y0, y1),
-            cells: Vec::new(),
-            sorted: Vec::new(),
-            row_start: Vec::new(),
-            line: Vec::new(),
+            cells,
+            sorted,
+            row_start,
+            line,
+            cursor,
         }
     }
 
@@ -540,13 +603,12 @@ impl AreaRaster {
                 area: 0,
             },
         );
-        {
-            let mut cursor: Vec<u32> = self.row_start[..n_rows].to_vec();
-            for c in &self.cells {
-                let slot = &mut cursor[c.y as usize];
-                self.sorted[*slot as usize] = *c;
-                *slot += 1;
-            }
+        self.cursor.clear();
+        self.cursor.extend_from_slice(&self.row_start[..n_rows]);
+        for c in &self.cells {
+            let slot = &mut self.cursor[c.y as usize];
+            self.sorted[*slot as usize] = *c;
+            *slot += 1;
         }
         self.cells.clear();
         let width = self.width as usize;

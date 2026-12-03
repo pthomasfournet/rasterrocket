@@ -461,3 +461,29 @@ fn the_cell_walk_deposits_as_the_pixel_by_pixel_walk() {
         );
     }
 }
+
+/// A rasteriser made after another was dropped on the thread, reusing its
+/// vectors, gives the coverage a fresh one gives, whatever the first held.
+#[test]
+fn a_rasteriser_reusing_vectors_matches_a_fresh_one() {
+    let shape = [(1.3, 0.7), (9.6, 2.2), (4.1, 8.9)];
+    let want = render(&[&shape], false, 12, 10);
+    let mut first = AreaRaster::new(0, 0, 40, 40);
+    for (i, &(x0, y0)) in rect(0.5, 0.5, 39.5, 39.5).iter().enumerate() {
+        let (x1, y1) = rect(0.5, 0.5, 39.5, 39.5)[(i + 1) % 4];
+        first.add_line(x0, y0, x1, y1);
+    }
+    // Dropped with deposits not consumed and with sorted rows.
+    drop(first);
+    assert_eq!(render(&[&shape], false, 12, 10), want);
+    let mut second = AreaRaster::new(0, 0, 40, 40);
+    second.add_line(0.0, 0.0, 30.0, 40.0);
+    second.add_line(30.0, 40.0, 0.0, 0.0);
+    second.rows(false, |_, _, _| {});
+    drop(second);
+    assert_eq!(
+        render(&[&shape], true, 12, 10),
+        render(&[&shape], false, 12, 10)
+    );
+    assert_eq!(render(&[&shape], false, 12, 10), want);
+}
