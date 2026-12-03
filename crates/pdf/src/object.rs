@@ -3,6 +3,10 @@
 //! [`Object`] has one variant per PDF object type (ISO 32000-1 §7.3).  The
 //! parser is a hand-rolled recursive descent over a borrowed byte slice.
 
+use std::sync::LazyLock;
+
+use memchr::memmem;
+
 use crate::dictionary::Dictionary;
 use crate::lexer::{
     is_delim, is_number_byte, is_ws, parse_number, parse_u64, read_hex_string, read_literal_string,
@@ -375,61 +379,180 @@ const MAX_NESTING: usize = 256;
 /// object, or no terminator), so the caller fails loudly rather than
 /// scanning unbounded.
 fn find_endstream(data: &[u8], start: usize) -> Option<usize> {
-    const KW: &[u8] = b"endstream";
-    if start > data.len() {
-        return None;
-    }
-    let scan_end = start.saturating_add(MAX_STREAM_SCAN).min(data.len());
-    let window = &data[start..scan_end];
+    find_endstream_in_blocks(data, start, FIRST_CANDIDATE_BLOCK, LAST_CANDIDATE_BLOCK)
+}
 
-    // The first `endstream` that counts as a keyword, and the first run of
-    // its bytes in any context.
-    let mut first_raw: Option<usize> = None;
-    let mut first_bytes: Option<usize> = None;
-    let mut last_eol_preceded: Option<usize> = None;
+/// The spans of the window whose keyword candidates [`find_endstream`]
+/// gathers at once: the first, and the largest the span doubles to.  The
+/// span bounds how far past the end of the scan the substring searches
+/// read, and a small first span keeps that short for a short body.
+const FIRST_CANDIDATE_BLOCK: usize = 1 << 9;
+const LAST_CANDIDATE_BLOCK: usize = 1 << 16;
 
-    let keyword_at_rel = |rel: usize, kw: &[u8]| keyword_at(data, start + rel, kw);
-    let byte_before = |rel: usize| (start + rel).checked_sub(1).map(|before| data[before]);
-    // Whether an `endobj` may still end the body: no other object's
-    // `obj` keyword lies between it and the body.
-    let mut endobj_ends_body = true;
-    // The start of the next object's `N G obj` header.
-    let mut next_header: Option<usize> = None;
-    for rel in 0..window.len() {
-        let rest = &window[rel..];
-        if !rest.starts_with(KW) {
-            let ws_before = byte_before(rel).is_none_or(is_ws);
-            if ws_before && keyword_at_rel(rel, b"obj") {
-                if first_raw.is_none() {
-                    endobj_ends_body = false;
-                }
-                if next_header.is_none() && first_raw.is_none() {
-                    next_header = object_header_start(data, start, start + rel);
+/// Occurrences of `obj`, which `endobj` contains three bytes in.
+static OBJ_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"obj"));
+/// Occurrences of `stream`, which `endstream` contains three bytes in.
+static STREAM_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"stream"));
+
+/// [`find_endstream`], visiting only the positions at which one of the
+/// keywords `obj`, `endobj`, `stream` or `endstream` may begin, gathered
+/// a span of the window at a time: `first_block` bytes, doubling up to
+/// `last_block`.
+///
+/// [`EndstreamScan::step`] changes nothing at a position where none of
+/// those keywords begins, so visiting a superset of their positions in
+/// ascending order gives the result of visiting every position.  Each
+/// keyword contains `obj` or `stream`, either at its start or three bytes
+/// in (`end`), so the positions are each occurrence of the two substrings
+/// and the position three bytes before it.
+fn find_endstream_in_blocks(
+    data: &[u8],
+    start: usize,
+    first_block: usize,
+    last_block: usize,
+) -> Option<usize> {
+    let mut scan = EndstreamScan::new(data, start)?;
+    let mut candidates = Vec::new();
+    let mut block = first_block.max(1);
+    let mut lo = 0;
+    while lo < scan.window.len() {
+        let hi = lo.saturating_add(block).min(scan.window.len());
+        block = block.saturating_mul(2).min(last_block.max(1));
+        // A keyword that begins before `hi` lies within `KEYWORD_SPAN`
+        // bytes of it; the haystack reaches past the window as
+        // `keyword_at` does, into the rest of the data.
+        let hay_end = (start + hi).saturating_add(KEYWORD_SPAN).min(data.len());
+        let hay = &data[start + lo..hay_end];
+        candidates.clear();
+        for hit in OBJ_FINDER
+            .find_iter(hay)
+            .chain(STREAM_FINDER.find_iter(hay))
+        {
+            let at = lo + hit;
+            for rel in [at.checked_sub(3), Some(at)].into_iter().flatten() {
+                if (lo..hi).contains(&rel) {
+                    candidates.push(rel);
                 }
             }
-            let found = first_raw.or(first_bytes).is_some();
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        for &rel in &candidates {
+            match scan.step(rel) {
+                Step::Continue => {}
+                Step::Stop => return scan.finish(),
+                Step::Body(end) => return Some(end),
+            }
+        }
+        lo = hi;
+    }
+    scan.finish()
+}
+
+/// The length of the longest keyword [`EndstreamScan::step`] matches,
+/// `endstream`.
+const KEYWORD_SPAN: usize = b"endstream".len();
+
+/// What one position of the window decides about the stream body.
+enum Step {
+    /// Nothing yet: the scan goes on.
+    Continue,
+    /// The scan ends; [`EndstreamScan::finish`] chooses among the
+    /// candidates met.
+    Stop,
+    /// The body ends at this index.
+    Body(usize),
+}
+
+/// The scan of [`find_endstream`] over the window of `data` that begins
+/// at `start`: the candidates met so far, position by position.
+struct EndstreamScan<'d> {
+    data: &'d [u8],
+    start: usize,
+    window: &'d [u8],
+    /// The first `endstream` that counts as a keyword.
+    first_raw: Option<usize>,
+    /// The first run of the bytes `endstream` in any context.
+    first_bytes: Option<usize>,
+    last_eol_preceded: Option<usize>,
+    /// Whether an `endobj` may still end the body: no other object's
+    /// `obj` keyword lies between it and the body.
+    endobj_ends_body: bool,
+    /// The start of the next object's `N G obj` header.
+    next_header: Option<usize>,
+}
+
+impl<'d> EndstreamScan<'d> {
+    /// The scan from `start`, or `None` when `start` lies past the data.
+    fn new(data: &'d [u8], start: usize) -> Option<Self> {
+        if start > data.len() {
+            return None;
+        }
+        let scan_end = start.saturating_add(MAX_STREAM_SCAN).min(data.len());
+        Some(Self {
+            data,
+            start,
+            window: &data[start..scan_end],
+            first_raw: None,
+            first_bytes: None,
+            last_eol_preceded: None,
+            endobj_ends_body: true,
+            next_header: None,
+        })
+    }
+
+    fn keyword_at_rel(&self, rel: usize, kw: &[u8]) -> bool {
+        keyword_at(self.data, self.start + rel, kw)
+    }
+
+    fn byte_before(&self, rel: usize) -> Option<u8> {
+        (self.start + rel)
+            .checked_sub(1)
+            .map(|before| self.data[before])
+    }
+
+    /// Examine position `rel` of the window.  Where none of `obj`,
+    /// `endobj`, `stream` or `endstream` begins, nothing changes and the
+    /// step is [`Step::Continue`].
+    fn step(&mut self, rel: usize) -> Step {
+        const KW: &[u8] = b"endstream";
+        let (data, start) = (self.data, self.start);
+        let rest = &self.window[rel..];
+        if !rest.starts_with(KW) {
+            let ws_before = self.byte_before(rel).is_none_or(is_ws);
+            if ws_before && self.keyword_at_rel(rel, b"obj") {
+                if self.first_raw.is_none() {
+                    self.endobj_ends_body = false;
+                }
+                if self.next_header.is_none() && self.first_raw.is_none() {
+                    self.next_header = object_header_start(data, start, start + rel);
+                }
+            }
+            let found = self.first_raw.or(self.first_bytes).is_some();
             // Past a header with no `endstream` keyword before it, that
             // object's `stream` or `endobj` keyword shows the header opens
             // another object: the body ends before it.
-            let after_header = next_header.is_some() && first_raw.is_none();
+            let after_header = self.next_header.is_some() && self.first_raw.is_none();
             if after_header
                 && ws_before
-                && keyword_at_rel(rel, b"endobj")
+                && self.keyword_at_rel(rel, b"endobj")
                 && data.get(start + rel + 6).is_none_or(|&b| is_ws(b))
             {
-                break;
+                return Step::Stop;
             }
             if after_header
-                && keyword_at_rel(rel, b"stream")
-                && byte_before(rel).is_some_and(|b| is_ws(b) || b == b'>')
+                && self.keyword_at_rel(rel, b"stream")
+                && self.byte_before(rel).is_some_and(|b| is_ws(b) || b == b'>')
             {
-                break;
+                return Step::Stop;
             }
-            if keyword_at_rel(rel, b"endobj") {
+            if self.keyword_at_rel(rel, b"endobj") {
                 // A whole-word `endobj` before any `endstream` keyword ends
                 // the body itself.
-                if first_raw.is_none()
-                    && endobj_ends_body
+                if self.first_raw.is_none()
+                    && self.endobj_ends_body
                     && ws_before
                     && data.get(start + rel + 6).is_none_or(|&b| is_ws(b))
                 {
@@ -437,24 +560,24 @@ fn find_endstream(data: &[u8], start: usize) -> Option<usize> {
                         "stream at offset {start}: `endobj` before any `endstream`; \
                          the body ends at `endobj`"
                     );
-                    return Some(trim_eol_before(data, start, start + rel));
+                    return Step::Body(trim_eol_before(data, start, start + rel));
                 }
                 if found {
-                    break;
+                    return Step::Stop;
                 }
             }
-            let opens_stream = rest.starts_with(b"stream") && !window[..rel].ends_with(b"end");
+            let opens_stream = rest.starts_with(b"stream") && !self.window[..rel].ends_with(b"end");
             if found && opens_stream {
-                break;
+                return Step::Stop;
             }
-            continue;
+            return Step::Continue;
         }
         let kw = start + rel;
-        if first_bytes.is_none() {
-            first_bytes = Some(kw);
+        if self.first_bytes.is_none() {
+            self.first_bytes = Some(kw);
         }
-        if !keyword_at_rel(rel, KW) {
-            continue;
+        if !self.keyword_at_rel(rel, KW) {
+            return Step::Continue;
         }
         // A keyword the object's `endobj` follows after whitespace is the
         // terminator, whatever byte of the body precedes it: done, with no
@@ -467,34 +590,40 @@ fn find_endstream(data: &[u8], start: usize) -> Option<usize> {
             p += 1;
         }
         if data[p..].starts_with(b"endobj") {
-            return Some(trim_eol_before(data, start, kw));
+            return Step::Body(trim_eol_before(data, start, kw));
         }
         // Otherwise `endstream` right after a delimiter is text, as in a
         // string `(endstream is …)`; after data glued to it, as in
         // `ETendstream`, a candidate.
-        if byte_before(rel).is_some_and(is_delim) {
-            continue;
+        if self.byte_before(rel).is_some_and(is_delim) {
+            return Step::Continue;
         }
-        if first_raw.is_none() {
-            first_raw = Some(kw);
+        if self.first_raw.is_none() {
+            self.first_raw = Some(kw);
         }
         // A delimiter EOL before the keyword makes it the likelier one.
         if kw > start && matches!(data[kw - 1], b'\r' | b'\n') {
-            last_eol_preceded = Some(kw);
+            self.last_eol_preceded = Some(kw);
         }
+        Step::Continue
     }
 
-    if let Some(kw) = last_eol_preceded.or(first_raw) {
-        return Some(trim_eol_before(data, start, kw));
+    /// The end of the body once the scan stops, by the preference order of
+    /// [`find_endstream`].
+    fn finish(self) -> Option<usize> {
+        let (data, start) = (self.data, self.start);
+        if let Some(kw) = self.last_eol_preceded.or(self.first_raw) {
+            return Some(trim_eol_before(data, start, kw));
+        }
+        if let Some(header) = self.next_header {
+            log::warn!(
+                "stream at offset {start}: no `endstream` before the next object's header \
+                 at offset {header}; the body ends there"
+            );
+            return Some(trim_eol_before(data, start, header));
+        }
+        self.first_bytes.map(|kw| trim_eol_before(data, start, kw))
     }
-    if let Some(header) = next_header {
-        log::warn!(
-            "stream at offset {start}: no `endstream` before the next object's header \
-             at offset {header}; the body ends there"
-        );
-        return Some(trim_eol_before(data, start, header));
-    }
-    first_bytes.map(|kw| trim_eol_before(data, start, kw))
 }
 
 /// The start of the object header `N G obj` whose `obj` keyword is at
@@ -1130,6 +1259,89 @@ mod tests {
         let data = b"abc\nendstream junk endobj more\nendstream\n";
         let end = find_endstream(data, 0).expect("found");
         assert_eq!(&data[..end], b"abc");
+    }
+
+    /// [`find_endstream`] visiting every position of the window.
+    fn find_endstream_bytewise(data: &[u8], start: usize) -> Option<usize> {
+        let mut scan = EndstreamScan::new(data, start)?;
+        for rel in 0..scan.window.len() {
+            match scan.step(rel) {
+                Step::Continue => {}
+                Step::Stop => return scan.finish(),
+                Step::Body(end) => return Some(end),
+            }
+        }
+        scan.finish()
+    }
+
+    /// Fragments that assemble into bodies dense in keywords, partial
+    /// keywords, headers, delimiters and line ends.
+    const FRAGMENTS: [&[u8]; 20] = [
+        b"endstream",
+        b"endobj",
+        b"stream",
+        b"obj",
+        b"end",
+        b"endst",
+        b"ob",
+        b" ",
+        b"\n",
+        b"\r",
+        b"\r\n",
+        b"\x0c",
+        b"\0",
+        b"(",
+        b">",
+        b"ET",
+        b"1 0 ",
+        b"12 3 ",
+        b"x",
+        b"e",
+    ];
+
+    /// Keywords straddling the boundaries of the production spans are
+    /// found as the bytewise scan finds them.
+    #[test]
+    fn find_endstream_across_candidate_spans() {
+        let tails: [&[u8]; 3] = [
+            b"\nendstream\nendobj",
+            b"\nendstream x\n2 0 obj\nendobj",
+            b" 3 0 obj stream",
+        ];
+        for boundary in [FIRST_CANDIDATE_BLOCK, 3 * FIRST_CANDIDATE_BLOCK] {
+            for pos in boundary - 20..boundary + 4 {
+                for tail in tails {
+                    let mut data = vec![b'x'; pos];
+                    data.extend_from_slice(tail);
+                    assert_eq!(
+                        find_endstream(&data, 0),
+                        find_endstream_bytewise(&data, 0),
+                        "keyword at {pos}: {:?}",
+                        String::from_utf8_lossy(tail)
+                    );
+                }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4096))]
+
+        /// Visiting only the keyword candidates, in blocks of any size,
+        /// ends the body where visiting every position does.
+        #[test]
+        fn find_endstream_candidates_match_the_bytewise_scan(
+            parts in proptest::collection::vec(0..FRAGMENTS.len(), 0..48),
+            start in 0usize..8,
+            first_block in 1usize..12,
+            last_block in 1usize..40,
+        ) {
+            let data: Vec<u8> = parts.iter().flat_map(|&i| FRAGMENTS[i].iter().copied()).collect();
+            let start = start.min(data.len());
+            let expected = find_endstream_bytewise(&data, start);
+            proptest::prop_assert_eq!(find_endstream_in_blocks(&data, start, first_block, last_block), expected);
+            proptest::prop_assert_eq!(find_endstream(&data, start), expected);
+        }
     }
 
     /// The content of the stream object `6 0 obj <</Length len>> stream<eol>

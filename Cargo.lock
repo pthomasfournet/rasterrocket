@@ -1744,6 +1744,7 @@ dependencies = [
  "libdeflater",
  "log",
  "md-5",
+ "memchr",
  "memmap2",
  "proptest",
  "rc4",
