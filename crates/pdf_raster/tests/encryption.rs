@@ -16,7 +16,7 @@ mod common;
 use std::{path::Path, process::Command};
 
 use common::{assemble_pdf, render, stream_object, with_page_tree};
-use pdf::{Document, OpenOptions, Password};
+use pdf::{Document, EncryptionError, OpenOptions, Password, PdfError};
 use rasterrocket::{
     BackendPolicy, RasterError, RasterOptions, SessionConfig, open_session,
     open_session_from_bytes, raster_pdf_from_bytes,
@@ -279,6 +279,17 @@ fn every_variant_decrypts_to_the_plaintext_and_renders_identically() {
                 .err()
                 .unwrap_or_else(|| panic!("{}: wrong password must fail", variant.name));
             assert!(is_encrypted_error(&err), "{}: {err}", variant.name);
+            for (given, expected) in [
+                (Some("wrong"), EncryptionError::WrongPassword),
+                (None, EncryptionError::PasswordRequired),
+            ] {
+                match Document::from_bytes_with(enc.clone(), &open_options(true, given)) {
+                    Err(PdfError::EncryptedDocument(e)) => {
+                        assert_eq!(e, expected, "{}", variant.name);
+                    }
+                    other => panic!("{}: {:?}", variant.name, other.err()),
+                }
+            }
             let err = open_session_from_bytes(enc, &authorised(None))
                 .err()
                 .unwrap_or_else(|| panic!("{}: no password must fail", variant.name));
@@ -328,9 +339,10 @@ fn the_authorisation_gate_holds_whatever_the_password() {
                 .expect("one page result");
             let err = page.expect_err("unauthorised raster_pdf must fail");
             assert!(err.to_string().contains("not authorised"), "{err}");
-            assert!(
-                Document::from_bytes_with(enc.clone(), &open_options(false, password)).is_err()
-            );
+            assert!(matches!(
+                Document::from_bytes_with(enc.clone(), &open_options(false, password)),
+                Err(PdfError::EncryptedDocument(EncryptionError::NotAuthorised))
+            ));
         }
         // Authorised, the simple API renders the document.
         let mut opts = RasterOptions::default();
@@ -382,6 +394,13 @@ fn public_key_handler_is_refused_with_its_name() {
         .err()
         .expect("must refuse");
     let text = err.to_string();
+    assert!(
+        matches!(
+            err,
+            PdfError::EncryptedDocument(EncryptionError::Unsupported(_))
+        ),
+        "{text}"
+    );
     assert!(text.contains("Adobe.PubSec"), "{text}");
     assert!(text.contains("Standard"), "{text}");
 }

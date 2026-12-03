@@ -208,7 +208,7 @@ pub use page::{
     validate_page_bytes,
 };
 pub use page_buffer::{PageBuffer, PageInfo};
-pub use pdf::Password;
+pub use pdf::{EncryptionError, Password};
 pub use pdf_interp::renderer::FinishedCanvas;
 pub use pdf_interp::renderer::{
     ContentFailure, DOCUMENT_IMAGE_BUDGET_BYTES, DevicePage, GlyphCounts, GroupSpaceApproximations,
@@ -316,16 +316,6 @@ pub fn is_encrypted(path: &Path) -> bool {
 #[must_use]
 pub fn is_encrypted_bytes(bytes: &[u8]) -> bool {
     pdf::is_encrypted_bytes(bytes).unwrap_or(false)
-}
-
-/// Message shown when an encrypted document's decryption is not authorised.
-///
-/// Used when the CLI liability gate is declined, or on a non-interactive
-/// run with no operator bypass.  Never the misleading "document has no
-/// pages".
-#[must_use]
-pub fn decrypt_gate_declined_message() -> String {
-    pdf::msg_gate_declined()
 }
 
 // ── PageSet ───────────────────────────────────────────────────────────────────

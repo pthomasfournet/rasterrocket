@@ -195,7 +195,7 @@ fn main() -> ExitCode {
         if !authorized {
             // Abort with the accurate, actionable error — not the
             // misleading "document has no pages", not a silent strip.
-            return fail(pdf_raster::decrypt_gate_declined_message());
+            return fail(decrypt_gate::declined_message());
         }
         session_config.decrypt_authorized = true;
     }

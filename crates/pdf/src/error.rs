@@ -41,12 +41,57 @@ pub enum PdfError {
         /// Number of pages in the document.
         total: u32,
     },
-    /// The document is encrypted and cannot be opened: decryption was not
-    /// authorised, the security handler or one of its parameters is
-    /// unsupported or malformed, or the password is missing or wrong.  The
-    /// string states which, and what the caller can do about it.
-    EncryptedDocument(String),
+    /// The document is encrypted and cannot be opened; the
+    /// [`EncryptionError`] says why.
+    EncryptedDocument(EncryptionError),
 }
+
+/// Why an encrypted document cannot be opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EncryptionError {
+    /// The caller did not authorise decryption
+    /// ([`OpenOptions`](crate::OpenOptions)).
+    NotAuthorised,
+    /// The trailer's `/Encrypt` entry cannot be read or is not a
+    /// dictionary; the string states which.
+    UnreadableDictionary(String),
+    /// The security handler, or one of its parameters, is unsupported or
+    /// malformed; the string names it.
+    Unsupported(String),
+    /// The document has a user password and none was given.
+    PasswordRequired,
+    /// The password given is neither the document's user nor its owner
+    /// password.
+    WrongPassword,
+}
+
+impl fmt::Display for EncryptionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAuthorised => f.write_str(
+                "document is encrypted (PDF Standard Security Handler); decryption was not \
+                 authorised",
+            ),
+            Self::UnreadableDictionary(detail) => write!(
+                f,
+                "document is encrypted but its /Encrypt dictionary cannot be read: {detail}"
+            ),
+            Self::Unsupported(detail) => {
+                write!(f, "document is encrypted and cannot be decrypted: {detail}")
+            }
+            Self::PasswordRequired => {
+                f.write_str("document is encrypted and requires a password (none was given)")
+            }
+            Self::WrongPassword => f.write_str(
+                "document is encrypted and the supplied password is neither its user nor its \
+                 owner password",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EncryptionError {}
 
 impl fmt::Display for PdfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -66,17 +111,17 @@ impl fmt::Display for PdfError {
             Self::PageOutOfRange { page, total } => {
                 write!(f, "page {page} out of range (document has {total} pages)")
             }
-            Self::EncryptedDocument(msg) => write!(f, "{msg}"),
+            Self::EncryptedDocument(e) => write!(f, "{e}"),
         }
     }
 }
 
 impl std::error::Error for PdfError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        if let Self::Io(e) = self {
-            Some(e)
-        } else {
-            None
+        match self {
+            Self::Io(e) => Some(e),
+            Self::EncryptedDocument(e) => Some(e),
+            _ => None,
         }
     }
 }

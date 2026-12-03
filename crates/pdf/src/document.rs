@@ -21,7 +21,7 @@ use crate::{
     derived::{ContentKey, Derived, DerivedCache, Source},
     dictionary::Dictionary,
     direct_nodes::{DirectNodes, PAGES_ROOT_SLOT},
-    error::PdfError,
+    error::{EncryptionError, PdfError},
     linearization::LinearizationHints,
     object::{MAX_OBJECT_NUMBER, Object, ObjectId, parse_indirect_object},
     object_cache::ObjectCache,
@@ -443,9 +443,7 @@ impl Document {
         };
         if let Some(encrypt) = doc.xref.trailer.get(b"Encrypt").cloned() {
             if !options.decrypt_authorized {
-                return Err(PdfError::EncryptedDocument(
-                    crate::crypt::msg_gate_declined(),
-                ));
+                return Err(PdfError::EncryptedDocument(EncryptionError::NotAuthorised));
             }
             doc.install_security_handler(
                 &encrypt,
@@ -470,17 +468,19 @@ impl Document {
             Object::Reference(id) => {
                 self.encrypt_id = Some(id.0);
                 self.get_dict(*id).map_err(|e| {
-                    PdfError::EncryptedDocument(format!(
-                        "document is encrypted but its /Encrypt dictionary cannot be read: {e}"
+                    PdfError::EncryptedDocument(EncryptionError::UnreadableDictionary(
+                        e.to_string(),
                     ))
                 })?
             }
             Object::Dictionary(d) => Arc::new(d.clone()),
             other => {
-                return Err(PdfError::EncryptedDocument(format!(
-                    "document is encrypted but /Encrypt is {}, not a dictionary",
-                    other.enum_variant()
-                )));
+                return Err(PdfError::EncryptedDocument(
+                    EncryptionError::UnreadableDictionary(format!(
+                        "/Encrypt is {}, not a dictionary",
+                        other.enum_variant()
+                    )),
+                ));
             }
         };
         let id0 = self

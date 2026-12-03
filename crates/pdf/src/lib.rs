@@ -28,13 +28,13 @@ mod stream;
 mod xref;
 
 pub use budget::BudgetCache;
-pub use crypt::{OpenOptions, Password, msg_gate_declined};
+pub use crypt::{OpenOptions, Password};
 pub use derived::{ContentKey, DERIVED_BUDGET, Derived};
 pub use dictionary::Dictionary;
 pub use document::{
     ContentFailure, Document, PageContent, Resolved, is_encrypted, is_encrypted_bytes,
 };
-pub use error::PdfError;
+pub use error::{EncryptionError, PdfError};
 pub use lexer::{decode_hex_digits, decode_literal_string, decode_name, parse_number};
 pub use linearization::LinearizationHints;
 pub use object::{MAX_OBJECT_NUMBER, Object, ObjectId, Stream, StringFormat, parse_object};
