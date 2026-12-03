@@ -47,8 +47,6 @@ pub struct StrokeParams<'a> {
     /// joins) are flattened in device space, to this distance under the
     /// matrix's area scale.
     pub flatness: f64,
-    /// Whether stroke adjustment is enabled.
-    pub stroke_adjust: bool,
     /// Dash array; empty slice means solid line.
     pub line_dash: &'a [f64],
     /// Phase offset into the dash array.
@@ -495,7 +493,6 @@ mod tests {
             line_join: LineJoin::Miter,
             miter_limit: 10.0,
             flatness: 1.0,
-            stroke_adjust: false,
             line_dash: &[],
             line_dash_phase: 0.0,
             vector_antialias: false,
@@ -504,8 +501,8 @@ mod tests {
     }
 
     /// The red channel of column 8, rows 0..20, after an antialiased stroke
-    /// of width `w` along `y = at` with stroke adjustment `adjust`.
-    fn stroked_column(w: f64, at: f64, adjust: bool) -> Vec<u8> {
+    /// of width `w` along `y = at`.
+    fn stroked_column(w: f64, at: f64) -> Vec<u8> {
         let mut bmp: Bitmap<Rgb8> = Bitmap::new(16, 20, 4, false);
         let clip = Clip::new(0.0, 0.0, 16.0, 20.0, true);
         let mut b = PathBuilder::new();
@@ -513,7 +510,6 @@ mod tests {
         b.line_to(18.0, at).unwrap();
         let params = StrokeParams {
             line_width: w,
-            stroke_adjust: adjust,
             vector_antialias: true,
             ..default_params()
         };
@@ -535,7 +531,7 @@ mod tests {
     /// alone.
     #[test]
     fn aa_stroke_covers_its_exact_area() {
-        let on_boundary = stroked_column(1.0, 10.0, false);
+        let on_boundary = stroked_column(1.0, 10.0);
         assert!(
             on_boundary[9].abs_diff(on_boundary[10]) <= 1,
             "{on_boundary:?}"
@@ -543,26 +539,13 @@ mod tests {
         assert!(on_boundary[9].abs_diff(128) <= 1, "{on_boundary:?}");
         assert_eq!(on_boundary[8] | on_boundary[11], 0, "{on_boundary:?}");
 
-        let on_row = stroked_column(1.0, 10.5, false);
+        let on_row = stroked_column(1.0, 10.5);
         assert_eq!(on_row[10], 255, "{on_row:?}");
         assert_eq!(on_row[9] | on_row[11], 0, "{on_row:?}");
 
-        let thin = stroked_column(0.3, 10.5, false);
+        let thin = stroked_column(0.3, 10.5);
         assert_eq!(thin[10], 77, "{thin:?}");
         assert_eq!(thin[9] | thin[11], 0, "{thin:?}");
-    }
-
-    /// Stroke adjustment snaps a one-unit stroke to one whole row: its far
-    /// edge lands on the row boundary, not short of it.
-    #[test]
-    fn adjusted_aa_stroke_fills_whole_rows() {
-        let adjusted = stroked_column(1.0, 10.2, true);
-        assert_eq!(
-            adjusted.iter().filter(|&&v| v != 0).count(),
-            1,
-            "{adjusted:?}"
-        );
-        assert_eq!(adjusted.iter().copied().max(), Some(255), "{adjusted:?}");
     }
 
     /// `stroke_narrow` should paint pixels along a diagonal line segment.
@@ -1102,7 +1085,6 @@ mod overlap_tests {
             line_join: join,
             miter_limit: 10.0,
             flatness: 0.1,
-            stroke_adjust: false,
             line_dash: &[],
             line_dash_phase: 0.0,
             vector_antialias: true,

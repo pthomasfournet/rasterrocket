@@ -138,7 +138,6 @@ impl GlyphStroke {
             flatness: self.flatness,
             line_dash: &[],
             line_dash_phase: 0.0,
-            stroke_adjust: false,
             vector_antialias: true,
             shift: (0.0, 0.0),
         };

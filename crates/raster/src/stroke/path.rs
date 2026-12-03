@@ -293,7 +293,7 @@ pub(super) fn make_dashed_path(path: &Path, line_dash: &[f64], line_dash_phase: 
 /// - **Round join**: a Bezier-approximated circular arc.
 /// - **Bevel join**: a flat triangle closing the outside corner.
 ///
-/// Stroke-adjust hints are emitted when `params.stroke_adjust` is `true`.
+/// The outline carries no stroke-adjust hints.
 #[must_use]
 #[expect(
     clippy::too_many_lines,
@@ -314,19 +314,8 @@ pub(super) fn make_stroke_path(path: &Path, w: f64, params: &super::StrokeParams
 
     let mut out = PathBuilder::new();
 
-    let mut subpath_start0: usize = 0;
     let mut subpath_start1: usize = 0;
-    let mut seg: usize = 0;
     let mut closed = false;
-    let mut left0: usize = 0;
-    let mut left1: usize = 0;
-    let mut right0: usize = 0;
-    let mut right1: usize = 0;
-    let mut join0: usize = 0;
-    let mut join1: usize = 0;
-    let mut left_first: usize = 0;
-    let mut right_first: usize = 0;
-    let mut first_pt: usize = 0;
     // The inner corner the current segment starts at, when its joint with
     // the previous segment is trimmed (see `inner_corner`).
     let mut start_corner: Option<PathPoint> = None;
@@ -339,11 +328,9 @@ pub(super) fn make_stroke_path(path: &Path, w: f64, params: &super::StrokeParams
     while i1 < path.pts.len() {
         let first = path.flags[i0].is_first();
         if first {
-            subpath_start0 = i0;
             subpath_start1 = i1;
-            seg = 0;
             closed = path.flags[i0].is_closed();
-            start_corner = if closed && !params.stroke_adjust {
+            start_corner = if closed {
                 closing_corner(path, i0, w)
             } else {
                 None
@@ -397,7 +384,6 @@ pub(super) fn make_stroke_path(path: &Path, w: f64, params: &super::StrokeParams
         if seg_dist == 0.0 {
             i0 = j0;
             i1 = j1;
-            seg += 1;
             start_corner = None;
             continue;
         }
@@ -408,7 +394,7 @@ pub(super) fn make_stroke_path(path: &Path, w: f64, params: &super::StrokeParams
         let wdy = 0.5 * w * dy;
         let vertex = path.pts[j0];
         // The inner corner of the joint at the segment's end, when trimmed.
-        let end_corner = if (last && !closed) || params.stroke_adjust {
+        let end_corner = if last && !closed {
             None
         } else {
             let next = path.pts[k0];
@@ -438,9 +424,6 @@ pub(super) fn make_stroke_path(path: &Path, w: f64, params: &super::StrokeParams
             _ => PathPoint::new(origin.x - wdy, origin.y + wdx),
         };
         out.move_to(start.x, start.y);
-        if i0 == subpath_start0 {
-            first_pt = out.pts_len() - 1;
-        }
 
         if first && !closed {
             // Open start of subpath → draw start cap.
@@ -486,7 +469,6 @@ pub(super) fn make_stroke_path(path: &Path, w: f64, params: &super::StrokeParams
         }
 
         // ── Draw the left side of the stroke rectangle ────────────────────────
-        let left2 = out.pts_len() - 1;
         match end_corner {
             Some(corner) if !on_plus(corner, vertex) => {
                 let _ = out.line_to(corner.x, corner.y);
@@ -540,11 +522,9 @@ pub(super) fn make_stroke_path(path: &Path, w: f64, params: &super::StrokeParams
         start_corner = end_corner;
 
         // ── Close the segment rectangle ───────────────────────────────────────
-        let right2 = out.pts_len() - 1;
-        let _ = out.close(params.stroke_adjust);
+        let _ = out.close(false);
 
         // ── Draw the join ─────────────────────────────────────────────────────
-        let join2 = out.pts_len();
         if !last || closed {
             // Compute tangent for the *next* segment (j1 → k0).
             let dn = 1.0
@@ -730,91 +710,8 @@ pub(super) fn make_stroke_path(path: &Path, w: f64, params: &super::StrokeParams
             let _ = out.close(false);
         }
 
-        // ── Stroke adjustment hints ───────────────────────────────────────────
-        if params.stroke_adjust {
-            if seg == 0 && !closed {
-                match params.line_cap {
-                    LineCap::Butt => {
-                        out.add_stroke_adjust_hint(first_pt, left2 + 1, first_pt, first_pt + 1);
-                        if last {
-                            out.add_stroke_adjust_hint(first_pt, left2 + 1, left2 + 1, left2 + 2);
-                        }
-                    }
-                    LineCap::Projecting => {
-                        if last {
-                            out.add_stroke_adjust_hint(
-                                first_pt + 1,
-                                left2 + 2,
-                                first_pt + 1,
-                                first_pt + 2,
-                            );
-                            out.add_stroke_adjust_hint(
-                                first_pt + 1,
-                                left2 + 2,
-                                left2 + 2,
-                                left2 + 3,
-                            );
-                        } else {
-                            out.add_stroke_adjust_hint(
-                                first_pt + 1,
-                                left2 + 1,
-                                first_pt + 1,
-                                first_pt + 2,
-                            );
-                        }
-                    }
-                    LineCap::Round => {}
-                }
-            }
-            if seg >= 1 {
-                if seg >= 2 {
-                    out.add_stroke_adjust_hint(left1, right1, left0 + 1, right0);
-                    out.add_stroke_adjust_hint(left1, right1, join0, left2);
-                } else {
-                    out.add_stroke_adjust_hint(left1, right1, first_pt, left2);
-                }
-                out.add_stroke_adjust_hint(left1, right1, right2 + 1, right2 + 1);
-            }
-            left0 = left1;
-            left1 = left2;
-            right0 = right1;
-            right1 = right2;
-            join0 = join1;
-            join1 = join2;
-            if seg == 0 {
-                left_first = left2;
-                right_first = right2;
-            }
-            if last {
-                if seg >= 2 {
-                    out.add_stroke_adjust_hint(left1, right1, left0 + 1, right0);
-                    out.add_stroke_adjust_hint(left1, right1, join0, out.pts_len() - 1);
-                } else {
-                    out.add_stroke_adjust_hint(left1, right1, first_pt, out.pts_len() - 1);
-                }
-                if closed {
-                    out.add_stroke_adjust_hint(left1, right1, first_pt, left_first);
-                    out.add_stroke_adjust_hint(left1, right1, right_first + 1, right_first + 1);
-                    out.add_stroke_adjust_hint(left_first, right_first, left1 + 1, right1);
-                    out.add_stroke_adjust_hint(left_first, right_first, join1, out.pts_len() - 1);
-                }
-                if !closed && seg > 0 {
-                    match params.line_cap {
-                        LineCap::Butt => {
-                            out.add_stroke_adjust_hint(left1 - 1, left1 + 1, left1 + 1, left1 + 2);
-                        }
-                        LineCap::Projecting => {
-                            out.add_stroke_adjust_hint(left1 - 1, left1 + 2, left1 + 2, left1 + 3);
-                        }
-                        LineCap::Round => {}
-                    }
-                }
-            }
-        }
-
         i0 = j0;
         i1 = j1;
-        seg += 1;
     }
 
     out.build()

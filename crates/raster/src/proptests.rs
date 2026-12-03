@@ -159,7 +159,6 @@ fn hairline(path: &Path, clip: &Clip, w: u32, h: u32) -> Vec<bool> {
         line_join: LineJoin::Miter,
         miter_limit: 10.0,
         flatness: 0.25,
-        stroke_adjust: false,
         line_dash: &[],
         line_dash_phase: 0.0,
         vector_antialias: false,

@@ -795,7 +795,6 @@ impl StrokeShape {
             flatness: self.flatness,
             line_dash: &self.line_dash,
             line_dash_phase: self.line_dash_phase,
-            stroke_adjust: false,
             vector_antialias: self.vector_antialias,
             shift: self.shift,
         }

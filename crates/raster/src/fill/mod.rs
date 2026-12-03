@@ -396,7 +396,6 @@ fn zero_area_lines(xpath: &XPath, flatness: f64) -> Option<XPath> {
         line_join: LineJoin::Miter,
         miter_limit: 10.0,
         flatness,
-        stroke_adjust: false,
         line_dash: &[],
         line_dash_phase: 0.0,
         vector_antialias: true,
