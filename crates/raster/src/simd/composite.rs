@@ -40,7 +40,9 @@
 //! nearest for the operand range here (`v ≤ 255²`), matching
 //! `color::convert::div255` in the general path bit for bit, so output does
 //! not depend on which tier a span takes.  It stays pure u16 lane
-//! arithmetic (max intermediate 65 407).
+//! arithmetic (max intermediate 65 407).  Both vector tiers compute it as
+//! `mulhi_u16(t, 257)`, one addition and one multiply: for `t < 2¹⁶`,
+//! `⌊257t / 2¹⁶⌋ = ⌊(t + t/256) / 256⌋ = ⌊(t + ⌊t/256⌋) / 256⌋`.
 
 /// Exact `v / 255` (rounded to nearest) for `v` in `[0, 255²]`.
 ///
@@ -358,8 +360,8 @@ unsafe fn composite_avx512(
     use std::arch::x86_64::{
         __m256i, __m512i, __mmask32, _mm256_loadu_si256, _mm256_mask_storeu_epi8,
         _mm256_maskz_loadu_epi8, _mm256_storeu_si256, _mm512_add_epi16, _mm512_cvtepi16_epi8,
-        _mm512_cvtepu8_epi16, _mm512_loadu_si512, _mm512_mullo_epi16, _mm512_permutexvar_epi16,
-        _mm512_set1_epi16, _mm512_srli_epi16, _mm512_sub_epi16,
+        _mm512_cvtepu8_epi16, _mm512_loadu_si512, _mm512_mulhi_epu16, _mm512_mullo_epi16,
+        _mm512_permutexvar_epi16, _mm512_set1_epi16, _mm512_sub_epi16,
     };
 
     /// Mask of the low `min(bits, 32)` lanes.
@@ -376,11 +378,9 @@ unsafe fn composite_avx512(
     let a_in = _mm512_set1_epi16(i16::from(a_input));
     let v255 = _mm512_set1_epi16(255);
     let v128 = _mm512_set1_epi16(0x80);
-    // v / 255 rounded to nearest on u16 lanes: (t + (t >> 8)) >> 8, t = v + 0x80.
-    let div255 = |v: __m512i| {
-        let t = _mm512_add_epi16(v, v128);
-        _mm512_srli_epi16::<8>(_mm512_add_epi16(t, _mm512_srli_epi16::<8>(t)))
-    };
+    let v257 = _mm512_set1_epi16(257);
+    // v / 255 rounded to nearest on u16 lanes (see the module notes).
+    let div255 = |v: __m512i| _mm512_mulhi_epu16(_mm512_add_epi16(v, v128), v257);
     // SAFETY: the tables are exactly 64 bytes each.
     let pixel_of = LANE_PIXEL
         .each_ref()
@@ -520,9 +520,7 @@ const OVERLAP_MIN_PX: usize = 3;
 /// Bytes are widened to u16 with in-lane unpacks against zero and narrowed
 /// back with an in-lane unsigned pack, which restores their order, so no
 /// lane crossing is needed except to arrange the alpha halves per third.
-/// `div255` here is `mulhi_u16(v + 0x80, 257)`: for `t = v + 0x80 < 2¹⁶`,
-/// `⌊257t / 2¹⁶⌋ = ⌊(t + t/256) / 256⌋ = ⌊(t + ⌊t/256⌋) / 256⌋`, the
-/// scalar formula.
+/// `div255` here is `mulhi_u16(v + 0x80, 257)` (see the module notes).
 ///
 /// `src_of` is [`avx2_colour`] of `paint.0`, the source colour, and
 /// `paint.1` the opacity.
