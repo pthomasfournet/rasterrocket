@@ -24,10 +24,11 @@ use crate::path::{Path, PathBuilder, collinear};
 use crate::pipe::{self, PipeSrc, PipeState};
 use crate::scanner::XPathScanner;
 use crate::scanner::iter::ScanIterator;
+use crate::simd::{self, SolidRgb8Over};
 use crate::stroke::{StrokeParams, stroke_outline};
 use crate::types::{LineCap, LineJoin, floor_i32};
 use crate::xpath::{PixelModel, XPath, XPathFlags};
-use color::Pixel;
+use color::{Pixel, Sample};
 
 /// Non-zero winding fill.
 #[expect(
@@ -274,6 +275,7 @@ fn area_fill<P: Pixel>(
     weight: u8,
 ) {
     let clipped = !clip.is_rect();
+    let paint = pipe::opaque_rgb8_paint(bitmap, pipe, src);
     area_rows(
         xpath,
         clip,
@@ -285,7 +287,7 @@ fn area_fill<P: Pixel>(
             if clipped {
                 clip.mul_row(y, x, coverage);
             }
-            draw_coverage_row::<P>(bitmap, pipe, src, coverage, x, y);
+            draw_coverage_row::<P>(bitmap, pipe, src, paint.as_ref(), coverage, x, y);
         },
     );
 }
@@ -454,10 +456,15 @@ fn add_line(lines: &mut PathBuilder, from: (f64, f64), to: (f64, f64), centre: b
 /// shape, a block of no coverage starts a run that is skipped, each run
 /// extending as far as its value does; the pixels between runs are
 /// composited with their coverage as the shape.
+///
+/// `paint`, when given, is the pipe's paint of `src` as
+/// [`pipe::opaque_rgb8_paint`] finds it: each run is then composited
+/// directly into the row, as the pipe would composite it.
 fn draw_coverage_row<P: Pixel>(
     bitmap: &mut Bitmap<P>,
     pipe: &PipeState<'_, P::Sample>,
     src: &PipeSrc<'_, P::Sample>,
+    paint: Option<&SolidRgb8Over>,
     coverage: &[u8],
     x0: i32,
     row: i32,
@@ -466,6 +473,11 @@ fn draw_coverage_row<P: Pixel>(
     let draw = |bitmap: &mut Bitmap<P>, from: usize, to: usize, solid: bool| {
         if from < to {
             let shape = (!solid).then(|| &coverage[from..to]);
+            if let Some(paint) = paint
+                && draw_opaque_rgb8(bitmap, paint, shape, column(from), to - from, row)
+            {
+                return;
+            }
             pipe::render_bitmap_span_coverage::<P>(
                 bitmap,
                 pipe,
@@ -498,6 +510,45 @@ fn draw_coverage_row<P: Pixel>(
         shaped_from = end;
     }
     draw(bitmap, shaped_from, coverage.len(), false);
+}
+
+/// A shape of full coverage, in pieces of up to this many pixels.
+const FULL_COVERAGE: [u8; 256] = [u8::MAX; 256];
+
+/// Composite `paint` over the `n` pixels from `(x, row)` of `bitmap`
+/// with the coverage `shape`, `None` for full coverage, as the pipe
+/// composites a paint [`pipe::opaque_rgb8_paint`] accepts: with a shape
+/// and below full opacity through the paint, otherwise as a solid fill.
+/// `false`, with nothing drawn, for a span outside the bitmap or pixels
+/// without an 8-bit view.
+fn draw_opaque_rgb8<P: Pixel>(
+    bitmap: &mut Bitmap<P>,
+    paint: &SolidRgb8Over,
+    shape: Option<&[u8]>,
+    x: i32,
+    n: usize,
+    row: i32,
+) -> bool {
+    let (Ok(x), Ok(row)) = (usize::try_from(x), u32::try_from(row)) else {
+        return false;
+    };
+    if row >= bitmap.height || x + n > bitmap.width as usize {
+        return false;
+    }
+    let (pixels, _, _) = bitmap.row_planes_mut(row);
+    let Some(dst) = P::Sample::as_u8_mut(pixels).and_then(|p| p.get_mut(x * 3..(x + n) * 3)) else {
+        return false;
+    };
+    match shape {
+        Some(shape) => paint.composite(dst, shape),
+        None if paint.opacity() == u8::MAX => simd::blend_solid_rgb8(dst, paint.colour(), n),
+        None => {
+            for piece in dst.chunks_mut(3 * FULL_COVERAGE.len()) {
+                paint.composite(piece, &FULL_COVERAGE[..piece.len() / 3]);
+            }
+        }
+    }
+    true
 }
 
 /// Antialiased coverage of the device-space `xpath` over the pixels
@@ -559,8 +610,9 @@ mod tests {
             .collect()
     }
 
-    /// Compositing a coverage row by runs gives the pixels compositing it
-    /// as one shaped span gives, at any constant alpha.
+    /// Compositing a coverage row by runs, through the pipe or directly
+    /// with the fill's paint, gives the pixels compositing it as one shaped
+    /// span gives, at any constant alpha.
     #[test]
     fn coverage_rows_composite_as_one_shaped_span() {
         let mut coverage = vec![0u8; 7];
@@ -568,19 +620,38 @@ mod tests {
         coverage.extend([255; 37]);
         coverage.extend([0; 20]);
         coverage.extend([128, 0, 255, 3]);
+        coverage.extend([255; 600]);
+        coverage.extend([77; 5]);
         coverage.extend([0; 16]);
         let n = u32::try_from(coverage.len()).unwrap();
         let x0 = 3;
-        for alpha in [255, 128] {
+        let backdrop = |bitmap: &mut Bitmap<Rgb8>| {
+            let (pixels, _, _) = bitmap.row_planes_mut(0);
+            for (i, p) in pixels.iter_mut().enumerate() {
+                *p = u8::try_from(i * 37 % 251).unwrap();
+            }
+        };
+        for alpha in [255, 128, 1] {
             let pipe = crate::testutil::make_pipe(alpha, crate::types::BlendMode::Normal);
             let colour = [200u8, 30, 90];
             let src = PipeSrc::Solid(&colour);
-            let mut runs: Bitmap<Rgb8> = Bitmap::new(n + 8, 1, 1, false);
             let mut whole: Bitmap<Rgb8> = Bitmap::new(n + 8, 1, 1, false);
-            draw_coverage_row::<Rgb8>(&mut runs, &pipe, &src, &coverage, x0, 0);
+            backdrop(&mut whole);
+            let paint = pipe::opaque_rgb8_paint(&whole, &pipe, &src);
+            assert!(paint.is_some(), "alpha {alpha}: the paint is direct");
             let x1 = x0 + i32::try_from(n).unwrap() - 1;
             pipe::render_bitmap_span::<Rgb8>(&mut whole, &pipe, &src, Some(&coverage), x0, x1, 0);
-            assert_eq!(runs.row(0), whole.row(0), "alpha {alpha}");
+            for direct in [None, paint.as_ref()] {
+                let mut runs: Bitmap<Rgb8> = Bitmap::new(n + 8, 1, 1, false);
+                backdrop(&mut runs);
+                draw_coverage_row::<Rgb8>(&mut runs, &pipe, &src, direct, &coverage, x0, 0);
+                assert_eq!(
+                    runs.row(0),
+                    whole.row(0),
+                    "alpha {alpha}, direct {}",
+                    direct.is_some()
+                );
+            }
         }
     }
 

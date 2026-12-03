@@ -174,6 +174,16 @@ impl SolidRgb8Over {
         }
     }
 
+    /// The source colour.
+    pub(crate) const fn colour(&self) -> [u8; 3] {
+        self.src
+    }
+
+    /// The source opacity, 255 opaque.
+    pub(crate) const fn opacity(&self) -> u8 {
+        self.a_input
+    }
+
     /// Composite the paint over the packed RGB pixels `dst` with the
     /// per-pixel coverage `shape`.
     ///

@@ -23,6 +23,7 @@ use crate::bitmap::Bitmap;
 use crate::types::BlendMode;
 use color::{Pixel, Sample};
 
+pub(crate) use aa::opaque_rgb8_paint;
 pub(crate) use scratch::Scratch;
 
 /// Source colour for a single paint operation, of samples of type `S`.

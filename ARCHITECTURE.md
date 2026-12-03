@@ -266,6 +266,13 @@ Three compositing pipeline variants, selected at paint time by `PipeState::no_tr
 | `aa` | Shape byte present, or `a_input<255` without one (at a shape of 255, which composites as `general` does), Normal blend, no soft mask, no group correction |
 | `general` | Everything else — soft mask, blend modes, transparency groups |
 
+A solid paint on an 8-bit RGB canvas without an alpha or painted-channels
+plane, under `Normal` without a group backdrop and painting every channel
+(`pipe::opaque_rgb8_paint`), is recognised once per glyph and once per
+antialiased fill: its rows go straight to the `aa` kernel through a
+`SolidRgb8Over`, and a fill's fully covered runs at full opacity to the
+solid fill the `simple` pipe uses, without the per-span dispatch.
+
 The pipe composites the source as given and applies no transfer function. The
 interpreter maps every source through the transfer function in effect before
 it reaches the pipe: a solid colour once, a pattern's spans as the pattern

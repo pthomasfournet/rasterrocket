@@ -9,7 +9,7 @@
 use crate::bitmap::Bitmap;
 use crate::clip::{Clip, ClipResult, ClipRows, RowClip};
 use crate::pipe::{self, PipeSrc, PipeState};
-use crate::simd::{self, SolidRgb8Over};
+use crate::simd;
 use color::convert::div255;
 use color::{Pixel, Sample};
 
@@ -193,8 +193,7 @@ fn blit_aa<P: Pixel>(
     );
     // Hoisted above the row loop to avoid per-row heap allocation.
     let mut run_shape: Vec<u8> = Vec::new();
-    let row_paint = opaque_rgb8_paint(bitmap, pipe, src)
-        .map(|(colour, a_input)| SolidRgb8Over::new(colour, a_input));
+    let row_paint = pipe::opaque_rgb8_paint(bitmap, pipe, src);
 
     for yy in 0..yy_limit {
         #[expect(
@@ -254,38 +253,6 @@ fn blit_aa<P: Pixel>(
             emit_aa_run::<P>(bitmap, pipe, src, rs, y, &run_shape);
         }
     }
-}
-
-/// The colour and constant alpha of a paint the pipe composites onto
-/// `bitmap` through [`SolidRgb8Over`] for every span with a
-/// shape: 8-bit pixels of three samples (a solid colour holds one sample
-/// per channel) without an alpha plane or a painted-channels plane, a solid
-/// source, the AA path's `Normal` blend without a group backdrop, and every
-/// channel painted.  `None` for any other paint.
-fn opaque_rgb8_paint<P: Pixel>(
-    bitmap: &Bitmap<P>,
-    pipe: &PipeState<'_, P::Sample>,
-    src: &PipeSrc<'_, P::Sample>,
-) -> Option<([u8; 3], u8)> {
-    let PipeSrc::Solid(colour) = src else {
-        return None;
-    };
-    if bitmap.alpha_plane().is_some()
-        || bitmap.painted_plane().is_some()
-        || !pipe.use_aa_path()
-        || pipe
-            .overprint
-            .is_some_and(|mask| mask.bits() & 0b111 != 0b111)
-    {
-        return None;
-    }
-    let &[r, g, b] = P::Sample::as_u8(colour)? else {
-        return None;
-    };
-    let &[a] = P::Sample::as_u8(std::slice::from_ref(&pipe.a_input))? else {
-        return None;
-    };
-    Some(([r, g, b], a))
 }
 
 /// Blit a mono (1-bit packed) glyph.

@@ -8,8 +8,9 @@
 //! 4. Otherwise: `a_result = a_src + a_dst - div_max(a_src * a_dst)`.
 //!    `c_result = ((a_result - a_src) * c_dst + a_src * c_src) / a_result`.
 
+use crate::bitmap::Bitmap;
 use crate::pipe::{PipeSrc, PipeState, Scratch};
-use crate::simd::composite_aa_rgb8_opaque;
+use crate::simd::{SolidRgb8Over, composite_aa_rgb8_opaque};
 use crate::types::BlendMode;
 use color::{Pixel, Sample, Wide};
 
@@ -103,6 +104,40 @@ pub(crate) fn render_span_aa<P: Pixel>(
             });
         }
     }
+}
+
+/// The paint the pipe composites onto `bitmap` through [`SolidRgb8Over`]
+/// for every span with a
+/// shape: 8-bit pixels of three samples (a solid colour holds one sample
+/// per channel) without an alpha plane or a painted-channels plane, a solid
+/// source, the AA path's `Normal` blend without a group backdrop, and every
+/// channel painted.  The same paint without a shape takes the `simple` pipe
+/// at full opacity and `SolidRgb8Over` at a shape of 255 below it.  `None`
+/// for any other paint.
+pub(crate) fn opaque_rgb8_paint<P: Pixel>(
+    bitmap: &Bitmap<P>,
+    pipe: &PipeState<'_, P::Sample>,
+    src: &PipeSrc<'_, P::Sample>,
+) -> Option<SolidRgb8Over> {
+    let PipeSrc::Solid(colour) = src else {
+        return None;
+    };
+    if bitmap.alpha_plane().is_some()
+        || bitmap.painted_plane().is_some()
+        || !pipe.use_aa_path()
+        || pipe
+            .overprint
+            .is_some_and(|mask| mask.bits() & 0b111 != 0b111)
+    {
+        return None;
+    }
+    let &[r, g, b] = P::Sample::as_u8(colour)? else {
+        return None;
+    };
+    let &[a] = P::Sample::as_u8(std::slice::from_ref(&pipe.a_input))? else {
+        return None;
+    };
+    Some(SolidRgb8Over::new([r, g, b], a))
 }
 
 /// Inner AA compositing loop.
