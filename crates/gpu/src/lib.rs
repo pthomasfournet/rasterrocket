@@ -151,6 +151,9 @@ pub struct GpuCtx {
     pub(crate) kernels: GpuKernels,
     /// Scratch buffers of the backend operations run on this context.
     pub(crate) scratch: backend::DeviceScratch<backend::cuda::CudaBackend>,
+    /// Allocations of dropped page buffers ([`GpuCtx::page_buffer`]).
+    #[cfg(feature = "cache")]
+    pub(crate) page_buffers: Arc<cache::PageBufferPool>,
 }
 
 thread_local! {
@@ -250,6 +253,8 @@ impl GpuCtx {
         Ok(Self {
             cuda: ctx,
             scratch: backend::DeviceScratch::new(),
+            #[cfg(feature = "cache")]
+            page_buffers: Arc::default(),
             kernels,
         })
     }

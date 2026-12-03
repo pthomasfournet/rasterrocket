@@ -11,7 +11,7 @@ use gpu::GpuCtx;
 use gpu::blit::BlitBbox;
 #[cfg(device_pages)]
 use gpu::cache::{CacheBackend, DeviceImageCache, ImageCache};
-use gpu::cache::{CachedDeviceImage, CachedImage, DevicePageBuffer};
+use gpu::cache::{CachedDeviceImage, CachedImage};
 use raster::pipe::ChannelMask;
 
 use super::super::color::PROCESS_CHANNELS;
@@ -260,10 +260,10 @@ fn blit_on_cuda(
         log::debug!("blit_image: GPU image blit skipped — no GpuCtx attached");
         return BlitOutcome::NotStarted;
     };
-    // Lazy-allocate the per-page device buffer on first GPU
-    // image; subsequent images on the same page reuse it.
+    // Lend the page's device buffer from the context's pool on the first
+    // GPU image; later images on the same page reuse it.
     if state.page_buffer.is_none() {
-        match DevicePageBuffer::new(gpu_ctx.stream(), width, height) {
+        match gpu_ctx.page_buffer(width, height) {
             Ok(buf) => state.page_buffer = Some(buf),
             Err(e) => {
                 log::warn!("blit_image: DevicePageBuffer alloc failed: {e}");

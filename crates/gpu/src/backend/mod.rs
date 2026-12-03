@@ -231,9 +231,8 @@ pub trait GpuBackend: Send + Sync + sealed::Sealed {
     /// that thread's later work; Vulkan waits for a one-shot fill
     /// submission before returning.
     ///
-    /// `DevicePageBuffer` relies on this: every page allocates a fresh
-    /// zeroed RGBA8 buffer that the blit kernel only writes touched
-    /// pixels into; reading `(0,0,0,0)` from un-touched pixels is the
+    /// A blit target relies on this: the blit kernel writes only the
+    /// pixels it touches, and `(0,0,0,0)` read from the others is the
     /// "transparent" signal for the host-side composite.
     ///
     /// # Errors
