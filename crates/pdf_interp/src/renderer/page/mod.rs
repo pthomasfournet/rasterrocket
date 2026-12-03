@@ -566,11 +566,7 @@ impl<'doc> PageRenderer<'doc> {
     ) -> Result<Self, raster::BitmapAllocError> {
         let alpha = group.is_some();
         let mut spare = buffers;
-        let kind = if canvas.is_ink() {
-            CanvasKind::ink(depth)
-        } else {
-            CanvasKind::rgb(depth)
-        };
+        let kind = CanvasKind::of(canvas.samples(), depth);
         let finish_space = canvas.space();
         debug_assert!(
             finish_space == crate::WorkingSpace::Srgb || depth == SampleDepth::Sixteen,

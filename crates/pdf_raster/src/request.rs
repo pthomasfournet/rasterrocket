@@ -263,15 +263,19 @@ impl RenderParams {
     }
 
     /// The layout of the canvas the render allocates in the sRGB working
-    /// space: of ink for a CMYK page; a page simulating overprint is
-    /// painted on ink too (see
-    /// [`CanvasLayout::with_ink`](crate::CanvasLayout::with_ink)), and a
-    /// page of the wide working space at 16 bits (see
-    /// [`depth`](Self::depth)).
+    /// space for a page without transparency group or overprint preview:
+    /// of ink for a CMYK page.  A page simulating overprint or with a CMYK
+    /// page group is painted on ink too, and a page of the wide working
+    /// space at 16 bits (see [`depth`](Self::depth));
+    /// [`RasterSession::canvas_layout`](crate::RasterSession::canvas_layout)
+    /// gives a page's own.
     #[must_use]
     pub const fn canvas_layout(&self) -> crate::CanvasLayout {
-        crate::CanvasLayout::new(self.depth, self.transparent_background)
-            .with_ink(matches!(self.color, ColorModel::Cmyk))
+        let samples = match self.color {
+            ColorModel::Cmyk => crate::CanvasSamples::Ink,
+            ColorModel::Rgb => crate::CanvasSamples::Rgb,
+        };
+        crate::CanvasLayout::new(samples, self.depth, self.transparent_background)
     }
 
     /// Render bands of `rows` rows (see [`band_rows`](Self::band_rows)).

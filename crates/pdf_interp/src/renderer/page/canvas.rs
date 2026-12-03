@@ -32,7 +32,7 @@ use super::paint::PaintParams;
 use super::pixel_rect::PixelRect;
 use super::{CanvasBuffers, PageRenderer};
 use crate::resources::transfer::Transfer;
-use crate::separation::Separator;
+use crate::separation::{CanvasSamples, Separator};
 
 /// Run `$body` with `$b` bound to the bitmap of `$canvas`, of any pixel
 /// type: `with_canvas!(&mut self.target.canvas, |b| fill(b, ..))` binds `b` as
@@ -75,25 +75,27 @@ impl CanvasKind {
         }
     }
 
-    /// The sRGB canvas of samples of `depth`.
-    pub(super) const fn rgb(depth: SampleDepth) -> Self {
-        match depth {
-            SampleDepth::Eight => Self::Rgb,
-            SampleDepth::Sixteen => Self::Rgb16,
+    /// The canvas of `samples` of `depth`.
+    pub(super) const fn of(samples: CanvasSamples, depth: SampleDepth) -> Self {
+        match (samples, depth) {
+            (CanvasSamples::Rgb, SampleDepth::Eight) => Self::Rgb,
+            (CanvasSamples::Rgb, SampleDepth::Sixteen) => Self::Rgb16,
+            (CanvasSamples::Ink, SampleDepth::Eight) => Self::Ink,
+            (CanvasSamples::Ink, SampleDepth::Sixteen) => Self::Ink16,
         }
     }
 
-    /// The ink canvas of samples of `depth`.
-    pub(super) const fn ink(depth: SampleDepth) -> Self {
-        match depth {
-            SampleDepth::Eight => Self::Ink,
-            SampleDepth::Sixteen => Self::Ink16,
+    /// The samples of the canvas's pixels.
+    pub(super) const fn samples(self) -> CanvasSamples {
+        match self {
+            Self::Rgb | Self::Rgb16 => CanvasSamples::Rgb,
+            Self::Ink | Self::Ink16 => CanvasSamples::Ink,
         }
     }
 
     /// Whether the canvas holds ink.
     pub(super) const fn is_ink(self) -> bool {
-        matches!(self, Self::Ink | Self::Ink16)
+        matches!(self.samples(), CanvasSamples::Ink)
     }
 
     /// The depth of the canvas's samples.

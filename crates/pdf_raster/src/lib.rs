@@ -216,8 +216,8 @@ pub use pdf_interp::renderer::{
 };
 pub use pdf_interp::resources::ImageFilter;
 pub use pdf_interp::{
-    FormType, InvalidRotation, MediaKind, PageBox, PageGeometry, RenderPurpose, Rotation,
-    ScriptLocation, UnsupportedFeature,
+    CanvasSamples, FormType, InvalidRotation, MediaKind, PageBox, PageGeometry, RenderPurpose,
+    Rotation, ScriptLocation, UnsupportedFeature,
 };
 pub use pdf_interp::{
     IntentSet, OutputIntentError, OutputProfile, OutputProfileError, OutputSpace, PreserveBlack,

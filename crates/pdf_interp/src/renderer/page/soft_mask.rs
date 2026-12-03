@@ -34,6 +34,7 @@ use crate::resources::black_generation::DeviceBlack;
 use crate::resources::shading::function::Function;
 use crate::resources::transfer::tabulate;
 use crate::resources::{SoftMaskParams, colorspace, resolve_dict};
+use crate::separation::CanvasSamples;
 use crate::separation::{InkSetup, Separator};
 
 impl PageRenderer<'_> {
@@ -89,11 +90,12 @@ impl PageRenderer<'_> {
                 .transparency
                 .and_then(|tg| tg.space)
                 .is_some_and(|space| matches!(space, crate::resources::GroupSpace::Cmyk { .. }));
-        let kind = if cmyk {
-            CanvasKind::ink(depth)
+        let samples = if cmyk {
+            CanvasSamples::Ink
         } else {
-            CanvasKind::rgb(depth)
+            CanvasSamples::Rgb
         };
+        let kind = CanvasKind::of(samples, depth);
         let mask = self.try_canvas(kind, self.width, self.height)?;
 
         // The mask group is painted with the graphics state in effect at

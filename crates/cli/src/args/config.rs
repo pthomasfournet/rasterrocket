@@ -6,7 +6,7 @@
 //! presets settle (the output format, the page resolution, inversion) is
 //! read from its methods, never from the flags as given.
 
-use pdf_raster::SessionConfig;
+use pdf_raster::{RenderParams, SessionConfig};
 
 use super::{Args, DitherArg, FaxResolution, InvertWhen, OutputFormat, TiffMethod};
 use crate::print::Sheet;
@@ -175,12 +175,15 @@ impl Config {
     }
 
     /// Device pixels per point `(x, y)` for a page of `width_pts × height_pts`
-    /// (after `/Rotate`) printed on `sheet`: from `--scale-to` when given,
-    /// else from `--scale-to-x` / `--scale-to-y`, an axis given neither
-    /// taking the other's scale when only one is set, and otherwise from the
-    /// page's resolution ([`Self::page_dpi`]).  A fax page takes its scales
-    /// from [`crate::fax::layout`].
-    pub(crate) fn scales(&self, (width_pts, height_pts): (f64, f64), sheet: Sheet) -> (f64, f64) {
+    /// (after `/Rotate`) whose resolution is `dpi`: from `--scale-to` when
+    /// given, else from `--scale-to-x` / `--scale-to-y`, an axis given
+    /// neither taking the other's scale when only one is set, and otherwise
+    /// from `dpi`.  A fax page takes its scales from [`crate::fax::layout`].
+    pub(crate) fn scales(
+        &self,
+        (width_pts, height_pts): (f64, f64),
+        (x_dpi, y_dpi): (f64, f64),
+    ) -> (f64, f64) {
         let flags = &self.flags;
         if let Some(n) = flags.scale_to {
             let s = f64::from(n) / width_pts.max(height_pts);
@@ -192,10 +195,7 @@ impl Config {
             (Some(x), Some(y)) => (x, y),
             (Some(x), None) => (x, x),
             (None, Some(y)) => (y, y),
-            (None, None) => {
-                let (x, y) = self.page_dpi((width_pts, height_pts), sheet);
-                (x / 72.0, y / 72.0)
-            }
+            (None, None) => (x_dpi / 72.0, y_dpi / 72.0),
         }
     }
 
@@ -213,19 +213,50 @@ impl Config {
         (!per_page).then(|| (self.x_dpi() / 72.0, self.y_dpi() / 72.0))
     }
 
-    /// The resolution `(x, y)` of a page of `width_pts × height_pts`
-    /// printed on `sheet`: under `--print` without a resolution flag, the
-    /// print default for its size ([`crate::print::default_dpi`]) fitted to
-    /// the sheet ([`Sheet::fit_dpi`]); otherwise the run's ([`Self::dpi`]).
-    pub(crate) fn page_dpi(&self, page_pts: (f64, f64), sheet: Sheet) -> (f64, f64) {
-        if self.print_dpi_per_page {
-            let layout = pdf_raster::CanvasLayout::new(self.flags.canvas_depth(), false);
-            let dpi = crate::print::default_dpi(page_pts, layout.bytes_per_px());
-            let dpi = sheet.fit_dpi(page_pts, dpi, self.flags.reshapes_pages());
-            (dpi, dpi)
-        } else {
-            self.dpi
+    /// The parameters of a page render under `policy`, at a scale of 1
+    /// until the page's resolution sets it.
+    pub(crate) fn render_params(&self, policy: pdf_raster::BackendPolicy) -> RenderParams {
+        let flags = &self.flags;
+        let mut params = RenderParams::new(1.0)
+            .with_policy(policy)
+            .with_depth(flags.depth());
+        if let Some(intent) = flags.intent {
+            params = params.with_intent(intent.into());
         }
+        if flags.bpc {
+            params = params.with_black_point_compensation();
+        }
+        if let Some(mode) = flags.preserve_black {
+            params = params.with_preserve_black(mode.into());
+        }
+        if flags.transparent {
+            params = params.with_transparent_background();
+        }
+        if flags.cmyk() {
+            params = params.with_cmyk();
+        }
+        params
+    }
+
+    /// Whether a printed page's resolution depends on the page
+    /// ([`Self::print_page_dpi`]): `--print` without a resolution flag.
+    pub(crate) const fn print_dpi_per_page(&self) -> bool {
+        self.print_dpi_per_page
+    }
+
+    /// The print resolution `(x, y)` of a page of `page_pts` painted on a
+    /// canvas of `layout` and printed on `sheet`: the print default for its
+    /// size and pixel bytes ([`crate::print::default_dpi`]) fitted to the
+    /// sheet ([`Sheet::fit_dpi`]).
+    pub(crate) fn print_page_dpi(
+        &self,
+        page_pts: (f64, f64),
+        sheet: Sheet,
+        layout: pdf_raster::CanvasLayout,
+    ) -> (f64, f64) {
+        let dpi = crate::print::default_dpi(page_pts, layout.bytes_per_px());
+        let dpi = sheet.fit_dpi(page_pts, dpi, self.flags.reshapes_pages());
+        (dpi, dpi)
     }
 
     /// The resolution, in dots per inch, that sizes the OCR-preparation

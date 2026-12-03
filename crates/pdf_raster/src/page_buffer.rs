@@ -299,7 +299,12 @@ impl PageBuffer {
             &geom,
             (scale, scale),
             None,
-            CanvasLayout::new(color::SampleDepth::Eight, transparent).bytes_per_px(),
+            CanvasLayout::new(
+                crate::CanvasSamples::Rgb,
+                color::SampleDepth::Eight,
+                transparent,
+            )
+            .bytes_per_px(),
             session.max_page_bytes,
         )?;
         check_output(view.width, view.height, format, out_len, stride)?;

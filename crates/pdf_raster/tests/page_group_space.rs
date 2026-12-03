@@ -150,3 +150,38 @@ fn a_cmyk_page_group_keeps_its_alpha_over_a_transparent_background() {
     let alpha = b.alpha_row(5).expect("an alpha plane");
     assert_eq!((alpha[2], alpha[8]), (255, 0));
 }
+
+/// A page's canvas layout follows its group and the session: ink under a
+/// CMYK page group, 16-bit samples in the wide working space at 8-bit
+/// output, the request's own layout otherwise.
+#[test]
+fn a_pages_canvas_layout_follows_its_group_and_working_space() {
+    use rasterrocket::{CanvasLayout, CanvasSamples};
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/icc/printer-rgb-v4.icc"
+    );
+    let profile =
+        std::sync::Arc::new(OutputProfile::from_bytes(std::fs::read(path).unwrap()).unwrap());
+    let layout = |pdf: Vec<u8>, profiled: bool| {
+        let mut config = SessionConfig::with_policy(BackendPolicy::CpuOnly);
+        if profiled {
+            config.output_profile = Some(std::sync::Arc::clone(&profile));
+        }
+        let s = open_session_from_bytes(pdf, &config).unwrap();
+        s.canvas_layout(1, &RenderParams::new(1.0)).unwrap()
+    };
+    let none = page("", HALF, "", "");
+    assert_eq!(
+        layout(none.clone(), false),
+        RenderParams::new(1.0).canvas_layout()
+    );
+    assert_eq!(
+        layout(page("/CS /DeviceCMYK", HALF, "", ""), false),
+        CanvasLayout::new(CanvasSamples::Ink, SampleDepth::Eight, false)
+    );
+    assert_eq!(
+        layout(none, true),
+        CanvasLayout::new(CanvasSamples::Rgb, SampleDepth::Sixteen, false)
+    );
+}

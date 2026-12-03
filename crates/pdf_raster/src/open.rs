@@ -185,10 +185,30 @@ impl RasterSession {
             &geom,
             (scale, scale),
             None,
-            crate::CanvasLayout::new(color::SampleDepth::Eight, false).bytes_per_px(),
+            crate::CanvasLayout::new(crate::CanvasSamples::Rgb, color::SampleDepth::Eight, false)
+                .bytes_per_px(),
             self.max_page_bytes,
         )?;
         Ok((view.width, view.height))
+    }
+
+    /// The layout of the canvas page `page_num` (1-based) is painted on
+    /// under `params`, whose pixels the byte budget counts: ink for a CMYK
+    /// page, a page simulating overprint or one whose page group composites
+    /// in CMYK; 16-bit samples in the wide working space at either output
+    /// depth.  The page's resources are read, its content only to find
+    /// overprint when the session simulates it.
+    ///
+    /// # Errors
+    /// The errors of [`Self::page_geometry`] in resolving the page, and an
+    /// output profile that cannot separate a CMYK page.
+    pub fn canvas_layout(
+        &self,
+        page_num: u32,
+        params: &crate::RenderParams,
+    ) -> Result<crate::CanvasLayout, RasterError> {
+        let page_id = self.resolve_page(page_num)?;
+        crate::render::page_layout(self, page_id, params)
     }
 
     /// Borrow the underlying [`pdf::Document`] for read-only operations.

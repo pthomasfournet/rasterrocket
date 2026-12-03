@@ -1068,7 +1068,11 @@ pub(crate) fn page_layout(
 ) -> Result<crate::CanvasLayout, RasterError> {
     let canvas = canvas_request(session, page_id, params)?;
     let depth = crate::output::canvas_depth(&canvas, params);
-    Ok(crate::CanvasLayout::new(depth, params.transparent_background).with_ink(canvas.is_ink()))
+    Ok(crate::CanvasLayout::new(
+        canvas.samples(),
+        depth,
+        params.transparent_background,
+    ))
 }
 
 /// Warn about the first page found to carry JavaScript and the first

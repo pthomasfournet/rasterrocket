@@ -81,7 +81,7 @@ pub(crate) fn render_span_general<P: Pixel>(
         pipe.blend_mode,
         BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity
     );
-    let is_cmyk_like = ncomps == 4 || ncomps == 8;
+    let is_cmyk_like = P::MODE.is_subtractive();
 
     // Convenience: get optional slice at index i.
     let shape_at = |i: usize| shape.map_or(P::Sample::MAX, |s| s[i]);

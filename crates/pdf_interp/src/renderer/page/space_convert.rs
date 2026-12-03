@@ -37,7 +37,7 @@ use super::ink_map::SpotTables;
 use super::pixel_rect::PixelRect;
 use crate::renderer::color::no_spots;
 use crate::resources::colorspace::icc::IccConversion;
-use crate::separation::{AdditiveRgb, Separator};
+use crate::separation::{AdditiveRgb, CanvasSamples, Separator};
 use crate::{ColourTarget, WorkingSpace, working_space};
 
 /// The space a canvas holds its colours in.
@@ -55,7 +55,15 @@ pub(super) enum CanvasSpace {
 impl CanvasSpace {
     /// Whether the canvas has spot channels.
     pub(super) const fn has_spots(&self) -> bool {
-        matches!(self, Self::Ink | Self::AdditiveInk(_))
+        matches!(self.samples(), CanvasSamples::Ink)
+    }
+
+    /// The samples of a canvas of this space.
+    pub(super) const fn samples(&self) -> CanvasSamples {
+        match self {
+            Self::Rgb(_) => CanvasSamples::Rgb,
+            Self::Ink | Self::AdditiveInk(_) => CanvasSamples::Ink,
+        }
     }
 }
 

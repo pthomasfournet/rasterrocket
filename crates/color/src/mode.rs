@@ -168,6 +168,17 @@ impl PixelMode {
         matches!(self, Self::Mono1)
     }
 
+    /// Whether the samples are amounts of ink, 0 none, rather than light:
+    /// the CMYK and process-and-spot modes.
+    #[inline]
+    #[must_use]
+    pub const fn is_subtractive(self) -> bool {
+        matches!(
+            self,
+            Self::Cmyk8 | Self::Cmyk16 | Self::DeviceN8 | Self::DeviceN16
+        )
+    }
+
     /// Converts a raw discriminant byte into a [`PixelMode`], or `None` if
     /// the value does not correspond to any variant.
     ///

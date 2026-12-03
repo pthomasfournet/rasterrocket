@@ -198,7 +198,7 @@ impl RenderParams {
     pub const fn with_preserve_black(self, mode: PreserveBlack) -> Self
     pub const fn with_cmyk(self) -> Self
     pub const fn with_band_rows(self, rows: NonZeroU32) -> Self
-    pub const fn canvas_layout(&self) -> CanvasLayout  // bytes a canvas pixel holds
+    pub const fn canvas_layout(&self) -> CanvasLayout  // a page without group or overprint preview
 }
 
 pub struct RenderRegion { pub x: u32, pub y: u32, pub width: u32, pub height: u32 }
@@ -401,6 +401,7 @@ impl RasterSession {
     pub const fn output_profile(&self) -> Option<&Arc<OutputProfile>>
     pub fn page_geometry(&self, page_num: u32) -> Result<PageGeometry, RasterError>
     pub fn page_size_px(&self, page_num: u32, dpi: f32) -> Result<(u32, u32), RasterError>
+    pub fn canvas_layout(&self, page_num: u32, params: &RenderParams) -> Result<CanvasLayout, RasterError>
     #[cfg(feature = "cache")]
     pub const fn image_cache(&self) -> Option<&gpu::cache::ImageCache>  // diagnostics; CUDA, Vulkan or Direct3D 12
     #[cfg(any(feature = "vulkan", all(windows, feature = "d3d12")))]
@@ -413,7 +414,7 @@ An opened, read-only document. `Sync + Send` — safe to share across Rayon thre
 
 `unsupported_features` lists the document-level features the renderer ignores, found when the session opens: JavaScript attached to the catalog (`OpenAction`, `DocumentActions`), the `/Names /JavaScript` tree (`NameTree`), `/AcroForm /AA` (`FormActions`) or the `/AA` of a field in the `/AcroForm /Fields` tree (`FormFields`), an XFA form, and a portable collection, in that order; see [`UnsupportedFeature`](#unsupportedfeature). A page's own are in `PageDiagnostics::unsupported_features`.
 
-`page_geometry` reads a page's size, rotation, `UserUnit` and boxes without parsing its content; see [`PageGeometry`](#pagegeometry). `geometry.size_px(scale_x, scale_y)` is the bitmap size a render at those scales produces, so an embedder can size buffers or plan tiles before rendering. `page_size_px(page_num, dpi)` is that size for a whole-page render at `dpi` (scale `dpi / 72` on both axes, rounded to nearest as the renderer rounds it; deskew keeps it), and it fails with the `InvalidOptions`, `PageDegenerate`, `PageTooLarge` or `PageExceedsCeiling` that render would.
+`canvas_layout` is the layout of the canvas a render of the page under `params` paints on, which the byte budget counts: ink (`CanvasSamples::Ink`) for a CMYK page, a page simulating overprint or one whose page group composites in CMYK, 16-bit samples in the wide working space; `RenderParams::canvas_layout` is the layout of a page with neither. `page_geometry` reads a page's size, rotation, `UserUnit` and boxes without parsing its content; see [`PageGeometry`](#pagegeometry). `geometry.size_px(scale_x, scale_y)` is the bitmap size a render at those scales produces, so an embedder can size buffers or plan tiles before rendering. `page_size_px(page_num, dpi)` is that size for a whole-page render at `dpi` (scale `dpi / 72` on both axes, rounded to nearest as the renderer rounds it; deskew keeps it), and it fails with the `InvalidOptions`, `PageDegenerate`, `PageTooLarge` or `PageExceedsCeiling` that render would.
 
 ---
 
@@ -584,11 +585,12 @@ impl PixelFormat {
 }
 
 pub enum SampleDepth { Eight, Sixteen }            // re-exported from rasterrocket-color
-pub struct CanvasLayout { pub depth: SampleDepth, pub alpha: bool, pub ink: bool }
+pub enum CanvasSamples { Rgb, Ink }               // re-exported from rasterrocket-interp
+impl CanvasSamples { pub const fn count(self) -> u32 }   // 3 or 8
+pub struct CanvasLayout { pub samples: CanvasSamples, pub depth: SampleDepth, pub alpha: bool }
 impl CanvasLayout {
-    pub const fn new(depth: SampleDepth, alpha: bool) -> Self  // an RGB canvas
-    pub const fn with_ink(self, ink: bool) -> Self
-    pub const fn bytes_per_px(self) -> u32         // 3 or 8 samples, + alpha, × depth bytes
+    pub const fn new(samples: CanvasSamples, depth: SampleDepth, alpha: bool) -> Self
+    pub const fn bytes_per_px(self) -> u32         // samples + alpha, × depth bytes
 }
 ```
 

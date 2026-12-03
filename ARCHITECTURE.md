@@ -1364,9 +1364,11 @@ packed, in `format`: gray, RGBA under `transparent_background`, CMYK under
 
 **Page budget and bands.** A render's canvas holds at most
 `SessionConfig::max_page_bytes` (default `DEFAULT_MAX_PAGE_BYTES`, 1.8 GB),
-counted by `CanvasLayout::bytes_per_px`: 3 bytes a pixel for 8-bit RGB, 4
-with alpha, 8 on an ink canvas (a CMYK page, or a page on the overprint
-preview), 9 with alpha, twice as many at 16 bits; no side exceeds
+counted by `CanvasLayout::bytes_per_px` (`RasterSession::canvas_layout`
+gives a page's layout; its `CanvasSamples` are the renderer's canvas kind
+without the depth): 3 bytes a pixel for 8-bit RGB, 4 with alpha, 8 on an
+ink canvas (a CMYK page, a page on the overprint preview, or one whose page
+group composites in CMYK), 9 with alpha, twice as many at 16 bits; no side exceeds
 `MAX_PX_SIDE` (2²⁴). `render_page_bands` renders a page as horizontal bands
 of `RenderParams::band_rows` rows, else as many as `SessionConfig::band_bytes`
 hold (default 64 MiB), each band a window of the page drawn by its own

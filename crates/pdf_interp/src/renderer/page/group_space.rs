@@ -349,11 +349,7 @@ impl<'doc> PageRenderer<'doc> {
 
     /// The canvas kind of `space` at the current canvas's depth.
     const fn kind_of(&self, space: &CanvasSpace) -> CanvasKind {
-        let depth = self.target.canvas.kind().depth();
-        match space {
-            CanvasSpace::Ink | CanvasSpace::AdditiveInk(_) => CanvasKind::ink(depth),
-            CanvasSpace::Rgb(_) => CanvasKind::rgb(depth),
-        }
+        CanvasKind::of(space.samples(), self.target.canvas.kind().depth())
     }
 
     /// The ink setup and working space of a canvas opened for `target`

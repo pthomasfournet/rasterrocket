@@ -294,7 +294,7 @@ impl Sheet {
 
 /// Begin the print job `config` asks for.  On Windows this opens the
 /// printer and starts the job; the printer's sheet ([`Sheet::of`]) fits
-/// the resolution of each page (see [`Config::page_dpi`]).
+/// the resolution of each page (see [`Config::print_page_dpi`]).
 ///
 /// # Errors
 ///

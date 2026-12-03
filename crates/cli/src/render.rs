@@ -94,16 +94,6 @@ pub(crate) enum Document<'a> {
     Print(&'a PageSink, Sheet),
 }
 
-impl Document<'_> {
-    /// The sheet the page is printed on; none but a print job's.
-    fn sheet(self) -> Sheet {
-        match self {
-            Self::Print(_, sheet) => sheet,
-            Self::None | Self::Fax(_) => Sheet::default(),
-        }
-    }
-}
-
 /// Render one page and write it to the appropriate output file.
 ///
 /// `page_num` is 1-based.  Each call prescans the page to determine whether
@@ -138,28 +128,18 @@ pub(crate) fn render_page(
         Document::Fax(_) => Some(fax::layout(dims, config.y_dpi())),
         Document::None | Document::Print(..) => None,
     };
-    let (scale_x, scale_y) = fax_layout.map_or_else(
-        || config.scales(dims, document.sheet()),
-        |l| (l.scale_x, l.scale_y),
-    );
-    let mut params = RenderParams::new_xy(scale_x, scale_y)
-        .with_policy(effective_policy)
-        .with_depth(config.flags.depth());
-    if let Some(intent) = config.flags.intent {
-        params = params.with_intent(intent.into());
-    }
-    if config.flags.bpc {
-        params = params.with_black_point_compensation();
-    }
-    if let Some(mode) = config.flags.preserve_black {
-        params = params.with_preserve_black(mode.into());
-    }
-    if config.flags.transparent {
-        params = params.with_transparent_background();
-    }
-    if config.flags.cmyk() {
-        params = params.with_cmyk();
-    }
+    // The scales are set once the page's resolution is known, which under
+    // `--print` depends on the canvas the other parameters choose.
+    let mut params = config.render_params(effective_policy);
+    let dpi = match document {
+        Document::Print(_, sheet) if config.print_dpi_per_page() => {
+            config.print_page_dpi(dims, sheet, session.canvas_layout(page_num, &params)?)
+        }
+        _ => config.dpi(),
+    };
+    let (scale_x, scale_y) =
+        fax_layout.map_or_else(|| config.scales(dims, dpi), |l| (l.scale_x, l.scale_y));
+    (params.scale_x, params.scale_y) = (scale_x, scale_y);
     if let Some(region) = config
         .flags
         .crop_region(geom.size_px(scale_x, scale_y))
@@ -181,8 +161,7 @@ pub(crate) fn render_page(
                 size,
             );
         }
-        (Some(BandOutput::Print), Document::Print(sink, sheet)) => {
-            let dpi = config.page_dpi(dims, sheet);
+        (Some(BandOutput::Print), Document::Print(sink, _)) => {
             return bands::print_page_banded(session, page_num, config, sink, &params, (size, dpi));
         }
         _ => {}
@@ -208,10 +187,7 @@ pub(crate) fn render_page(
             document,
             turn: layout.turn,
         },
-        (Document::Print(pages, sheet), _) => Sink::Print {
-            pages,
-            dpi: config.page_dpi(dims, sheet),
-        },
+        (Document::Print(pages, _), _) => Sink::Print { pages, dpi },
         _ => Sink::Files {
             spill,
             format: config.output_format(),

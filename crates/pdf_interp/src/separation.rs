@@ -40,6 +40,26 @@ use crate::resources::ColorSpace;
 use crate::resources::black_generation::DeviceBlack;
 use crate::resources::colorspace::icc::IccConversion;
 
+/// The samples a canvas pixel holds, alpha aside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CanvasSamples {
+    /// Red, green and blue.
+    Rgb,
+    /// Four process and four spot ink amounts.
+    Ink,
+}
+
+impl CanvasSamples {
+    /// The number of samples: 3 or 8.
+    #[must_use]
+    pub const fn count(self) -> u32 {
+        match self {
+            Self::Rgb => 3,
+            Self::Ink => 8,
+        }
+    }
+}
+
 /// The canvas a page is painted on and the pixels it finishes as.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -85,10 +105,19 @@ pub enum CanvasRequest {
 }
 
 impl CanvasRequest {
+    /// The samples of the canvas the page is painted on.
+    #[must_use]
+    pub const fn samples(&self) -> CanvasSamples {
+        match self {
+            Self::Rgb | Self::WideRgb => CanvasSamples::Rgb,
+            _ => CanvasSamples::Ink,
+        }
+    }
+
     /// Whether the page is painted on an ink canvas.
     #[must_use]
     pub const fn is_ink(&self) -> bool {
-        !matches!(self, Self::Rgb | Self::WideRgb)
+        matches!(self.samples(), CanvasSamples::Ink)
     }
 
     /// The working space the page's colours convert into: that of the

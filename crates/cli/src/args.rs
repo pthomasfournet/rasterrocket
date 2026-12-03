@@ -1361,16 +1361,6 @@ impl Args {
         }
     }
 
-    /// The depth of the canvas the pages are painted on, as
-    /// [`Self::resolved_working_space`] resolves their space: 16 bits in
-    /// the wide space, [`Self::depth`] in sRGB.
-    pub(crate) fn canvas_depth(&self) -> pdf_raster::SampleDepth {
-        match self.resolved_working_space() {
-            pdf_raster::WorkingSpace::Wide => pdf_raster::SampleDepth::Sixteen,
-            pdf_raster::WorkingSpace::Srgb => self.depth(),
-        }
-    }
-
     /// The input path, `-` for standard input; empty only under
     /// `--list-printers`, which clap admits without an input and which
     /// renders nothing.
@@ -2323,7 +2313,10 @@ mod page_list_tests {
     #[test]
     fn scale_to_flags_set_the_page_scales() {
         let page = (200.0, 100.0);
-        let scales = |argv: &[&str]| config_with(argv).scales(page, Sheet::default());
+        let scales = |argv: &[&str]| {
+            let config = config_with(argv);
+            config.scales(page, config.dpi())
+        };
         assert_eq!(scales(&["-r", "144"]), (2.0, 2.0));
         assert_eq!(scales(&["--rx", "144", "--ry", "36"]), (2.0, 0.5));
         assert_eq!(scales(&["--scale-to", "400", "-r", "300"]), (2.0, 2.0));
@@ -2494,37 +2487,21 @@ mod page_list_tests {
         assert!(comic.validate_format_flags().is_ok());
     }
 
-    /// The Windows print route refuses `--depth 16` and `--output-profile`.
-    #[cfg(not(windows))]
     #[test]
     fn print_resolution_keeps_its_byte_budget_at_16_bits() {
         // 36 × 44 in at 600 dpi: 570 Mpx, under the 8-bit threshold, over
         // the 16-bit one.
         let page = (36.0 * 72.0, 44.0 * 72.0);
-        let eight = presets(&["rrocket", "--print", "in.pdf"]);
-        let sixteen = presets(&["rrocket", "--print", "--depth", "16", "in.pdf"]);
-        let sheet = Sheet::default();
-        assert_eq!(eight.page_dpi(page, sheet).0, crate::print::PRINT_DPI);
-        assert_eq!(
-            sixteen.page_dpi(page, sheet).0,
-            crate::print::LARGE_FORMAT_DPI
-        );
-        // The wide working space is painted at 16 bits at --depth 8.
-        let profiled = |extra: &[&str]| {
-            let argv = [
-                &["rrocket", "--print", "--output-profile", "p.icc"],
-                extra,
-                &["in.pdf"],
-            ]
-            .concat();
-            Config::new(Args::parse_from(argv))
-                .page_dpi(page, Sheet::default())
-                .0
+        let config = presets(&["rrocket", "--print", "in.pdf"]);
+        let dpi = |depth| {
+            let layout =
+                pdf_raster::CanvasLayout::new(pdf_raster::CanvasSamples::Rgb, depth, false);
+            config.print_page_dpi(page, Sheet::default(), layout).0
         };
-        assert_eq!(profiled(&[]), crate::print::LARGE_FORMAT_DPI);
+        assert_eq!(dpi(pdf_raster::SampleDepth::Eight), crate::print::PRINT_DPI);
         assert_eq!(
-            profiled(&["--working-space", "srgb"]),
-            crate::print::PRINT_DPI
+            dpi(pdf_raster::SampleDepth::Sixteen),
+            crate::print::LARGE_FORMAT_DPI
         );
     }
 
@@ -2816,17 +2793,23 @@ mod page_list_tests {
         );
         // The resolution follows the page: 360 dpi for a 44 × 120 in roll.
         let (letter, roll) = ((612.0, 792.0), (3168.0, 8640.0));
-        assert_eq!(args.page_dpi(letter, Sheet::default()), (600.0, 600.0));
-        assert_eq!(args.page_dpi(roll, Sheet::default()), (360.0, 360.0));
-        assert_eq!(args.scales(roll, Sheet::default()), (5.0, 5.0));
+        let rgb8 = pdf_raster::CanvasLayout::new(
+            pdf_raster::CanvasSamples::Rgb,
+            pdf_raster::SampleDepth::Eight,
+            false,
+        );
+        assert!(args.print_dpi_per_page());
+        let roll_dpi = args.print_page_dpi(roll, Sheet::default(), rgb8);
+        assert_eq!(
+            args.print_page_dpi(letter, Sheet::default(), rgb8),
+            (600.0, 600.0)
+        );
+        assert_eq!(roll_dpi, (360.0, 360.0));
+        assert_eq!(args.scales(roll, roll_dpi), (5.0, 5.0));
         let args = print_args(&["--printer", "Office", "--rx", "300", "--ry", "600"]).unwrap();
         assert!(args.flags.printing());
         assert_eq!(args.dpi(), (300.0, 600.0));
-        assert_eq!(
-            args.page_dpi(roll, Sheet::default()),
-            (300.0, 600.0),
-            "a resolution flag wins"
-        );
+        assert!(!args.print_dpi_per_page(), "a resolution flag wins");
         let args = print_args(&["--print", "--purpose", "view", "-r", "1200"]).unwrap();
         assert_eq!(args.dpi(), (1200.0, 1200.0));
         assert_eq!(
