@@ -99,7 +99,7 @@ impl PageRenderer<'_> {
         if bytes.is_empty() {
             return;
         }
-        self.diag.has_vector_text = true;
+        self.page.diag.has_vector_text = true;
         // The end of the string shown before, replaced by this string's when
         // it is shaped and dropped otherwise.
         let tail = self.text_tail.take();

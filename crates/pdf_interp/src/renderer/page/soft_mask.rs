@@ -54,7 +54,7 @@ impl PageRenderer<'_> {
                 transfer,
             } => {
                 let plane = self.render_soft_mask(*luminosity, *group, backdrop, transfer.as_ref());
-                if plane.is_none() && self.budget_exceeded.is_none() {
+                if plane.is_none() && self.page.watchdog.budget_exceeded.is_none() {
                     log::warn!(
                         "rasterrocket-interp: soft mask group {group:?} unreadable — painting unmasked"
                     );

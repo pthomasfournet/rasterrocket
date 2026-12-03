@@ -124,7 +124,8 @@ impl PageRenderer<'_> {
         }
         match self.try_gpu_blit_image(cached, grid, grid_clip, (overprint, separator)) {
             BlitOutcome::Drawn => {
-                self.diag.device_image_blits = self.diag.device_image_blits.saturating_add(1);
+                self.page.diag.device_image_blits =
+                    self.page.diag.device_image_blits.saturating_add(1);
                 Ok(None)
             }
             // Nothing is on the bitmap yet: the host copy, when the
@@ -400,7 +401,10 @@ mod tests {
             intent: crate::RenderingIntent::RelativeColorimetric,
         };
         r.blit_image(&decoded, Some(b"Im0"));
-        (r.rgb_canvas().data().to_vec(), r.diag.image_failures.len())
+        (
+            r.rgb_canvas().data().to_vec(),
+            r.page.diag.image_failures.len(),
+        )
     }
 
     /// A CUDA image the blit cannot draw (the page has no CUDA context)

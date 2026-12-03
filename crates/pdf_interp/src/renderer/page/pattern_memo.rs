@@ -386,7 +386,9 @@ impl PageRenderer<'_> {
         );
         let (resources, ink_map) = (&self.stream.resources, &self.target.ink_map);
         let mut cause = Unresolved::Skipped;
-        self.pattern_memo
+        self.page
+            .memos
+            .pattern
             .borrow_mut()
             .shading_pattern(key, &canvas, |whole| {
                 let canvas = Canvas {
@@ -431,7 +433,9 @@ impl PageRenderer<'_> {
         );
         let (resources, ink_map) = (&self.stream.resources, &self.target.ink_map);
         let mut cause = Unresolved::Skipped;
-        self.pattern_memo
+        self.page
+            .memos
+            .pattern
             .borrow_mut()
             .shading(key, &canvas, |whole| {
                 let canvas = Canvas {
@@ -499,7 +503,7 @@ impl PageRenderer<'_> {
             return None;
         };
         let context = self.stream.resources.identity();
-        self.pattern_memo.borrow_mut().cell(id, context, || {
+        self.page.memos.pattern.borrow_mut().cell(id, context, || {
             self.stream.resources.tiling_pattern(name).map(|desc| {
                 // The cell's inline images name colour spaces from the
                 // pattern's own resources, or the parent context's when it
@@ -531,12 +535,14 @@ impl PageRenderer<'_> {
         key: RasterKey,
         render: impl FnOnce(&mut Self) -> Option<CellRaster>,
     ) -> Option<CellRaster> {
-        if let Some(kept) = self.pattern_memo.borrow().raster(&key) {
+        if let Some(kept) = self.page.memos.pattern.borrow().raster(&key) {
             return Some(kept);
         }
         let raster = render(self)?;
-        if self.budget_exceeded.is_none() {
-            self.pattern_memo
+        if self.page.watchdog.budget_exceeded.is_none() {
+            self.page
+                .memos
+                .pattern
                 .borrow_mut()
                 .insert_raster(key, raster.clone());
         }

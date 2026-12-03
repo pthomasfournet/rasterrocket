@@ -72,7 +72,7 @@ impl PageRenderer<'_> {
                     .then(|| self.stream.resources.color_space_source())
                     .flatten(),
             );
-            let kept = self.form_memo.borrow().get(&key);
+            let kept = self.page.memos.form.borrow().get(&key);
             if let Some(kept) = kept {
                 self.run_form_xobject(&kept.form, FormContent::Kept(&kept.ops));
                 return;
@@ -99,7 +99,9 @@ impl PageRenderer<'_> {
         // Decode the image only when neither this page nor, for an image
         // other pages draw too, the document holds a decode.
         let memoized = self
-            .image_memo
+            .page
+            .memos
+            .image
             .borrow()
             .get(key, draw_size, self.keeps_tints());
         if let Some(decoded) = memoized {
@@ -110,7 +112,9 @@ impl PageRenderer<'_> {
             return;
         }
         let failed = self
-            .image_memo
+            .page
+            .memos
+            .image
             .borrow()
             .failure(key, draw_size)
             .map(str::to_owned);
@@ -138,7 +142,7 @@ impl PageRenderer<'_> {
         draw_size: Option<(u32, u32)>,
     ) -> bool {
         let (document, page) = {
-            let memo = self.image_memo.borrow();
+            let memo = self.page.memos.image.borrow();
             (Arc::clone(memo.document()), memo.page())
         };
         let Lookup::Shared(cell) = document.lookup(key, page) else {
@@ -173,7 +177,9 @@ impl PageRenderer<'_> {
                 if let Some(reason) = &image.partial {
                     self.record_partial_image(Some(name), reason.clone());
                 }
-                self.image_memo
+                self.page
+                    .memos
+                    .image
                     .borrow_mut()
                     .insert_shared(key, draw_size, &image, kept);
                 self.draw_image_xobject(name, &image);
@@ -224,7 +230,7 @@ impl PageRenderer<'_> {
     ) -> (ImageResolution, bool) {
         #[cfg(test)]
         IMAGE_DECODES.with(|n| n.set(n.get() + 1));
-        let curtailed = self.tint_budget.curtailments();
+        let curtailed = self.page.memos.tint.curtailments();
         #[cfg(feature = "nvjpeg2k")]
         let nvjpeg2k = self.nvjpeg2k_offered(name, draw_size);
         let request = crate::resources::ImageRequest { name, draw_size };
@@ -235,7 +241,7 @@ impl PageRenderer<'_> {
         let mut ctx = crate::resources::image::ImageDecodeCtx {
             doc: self.stream.resources.doc(),
             color_spaces: self.stream.resources.color_space_dict(),
-            tint_budget: Some(&self.tint_budget),
+            tint_budget: Some(&self.page.memos.tint),
             #[cfg(feature = "nvjpeg")]
             nvjpeg: self.nvjpeg.as_mut(),
             #[cfg(feature = "vaapi")]
@@ -270,8 +276,8 @@ impl PageRenderer<'_> {
         };
         let resolution = self.stream.resources.image(request, &mut ctx);
         #[cfg(feature = "gpu-icc")]
-        self.diag.add_device_icc(&icc_counts);
-        (resolution, self.tint_budget.curtailments() == curtailed)
+        self.page.diag.add_device_icc(&icc_counts);
+        (resolution, self.page.memos.tint.curtailments() == curtailed)
     }
 
     /// Dispatch on an [`ImageResolution`] returned from
@@ -299,7 +305,9 @@ impl PageRenderer<'_> {
                 match memo_key {
                     Some((key, draw_size)) => {
                         let decoded = self
-                            .image_memo
+                            .page
+                            .memos
+                            .image
                             .borrow_mut()
                             .insert(key, draw_size, decoded, share);
                         self.draw_image_xobject(name, &decoded);
@@ -309,7 +317,9 @@ impl PageRenderer<'_> {
             }
             ImageResolution::DecodeFailed(msg) => {
                 if let Some((key, draw_size)) = memo_key {
-                    self.image_memo
+                    self.page
+                        .memos
+                        .image
                         .borrow_mut()
                         .insert_failure(key, draw_size, msg.clone());
                 }
@@ -366,7 +376,7 @@ impl PageRenderer<'_> {
         }
         // Propagate an already-tripped budget: a recursive form call after
         // the outer execute() set budget_exceeded must not execute further.
-        if self.budget_exceeded.is_some() {
+        if self.page.watchdog.budget_exceeded.is_some() {
             return;
         }
         if self.stream.active_forms.contains(&form.resources_id) {
@@ -505,15 +515,15 @@ impl PageRenderer<'_> {
         let components = |name: &[u8]| resources.inline_image_components(name);
         let operators = || Operators::new(&form.content).with_inline_components(Some(&components));
         if let FormContent::Stream(key) = source
-            && self.form_memo.borrow_mut().repeated(key)
+            && self.page.memos.form.borrow_mut().repeated(key)
         {
-            let ops = self.form_memo.borrow_mut().collect(key, operators());
+            let ops = self.page.memos.form.borrow_mut().collect(key, operators());
             if let Some(ops) = ops {
                 let form = KeptForm {
                     form: form.without_content(),
                     ops,
                 };
-                let kept = self.form_memo.borrow_mut().insert(key, form);
+                let kept = self.page.memos.form.borrow_mut().insert(key, form);
                 self.execute_content_stream(&kept.ops);
                 return;
             }

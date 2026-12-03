@@ -262,7 +262,7 @@ impl<'doc> PageRenderer<'doc> {
                 if let Some(group) = self.group_rgb(rgb) {
                     CanvasSpace::AdditiveInk(AdditiveRgb::Group(group))
                 } else {
-                    self.diag.approximated_group_spaces.record(s);
+                    self.page.diag.approximated_group_spaces.record(s);
                     match parent {
                         CanvasSpace::Ink => CanvasSpace::Rgb(self.target.space),
                         _ => parent.clone(),
@@ -283,12 +283,12 @@ impl<'doc> PageRenderer<'doc> {
                     GroupInk::load(self.stream.resources.doc(), id, self.group_press(*working))
                         .is_some();
                 if !separates {
-                    self.diag.approximated_group_spaces.record(s);
+                    self.page.diag.approximated_group_spaces.record(s);
                 }
                 separates.then_some(id)
             }
             (Some(s @ GroupSpace::Cmyk { profile: Some(_) }), CanvasSpace::AdditiveInk(_)) => {
-                self.diag.approximated_group_spaces.record(s);
+                self.page.diag.approximated_group_spaces.record(s);
                 None
             }
             _ => None,

@@ -12,12 +12,11 @@
 
 use std::rc::Rc;
 
+use super::shared::PageMemos;
 use super::{
     CanvasBuffers, FinishedCanvas, PageDiagnostics, PageRenderer, PaintTrace, SharedInkMap,
-    form_memo, image_memo, pattern_memo,
 };
 use crate::resources::IMAGE_FILTER_COUNT;
-use crate::resources::image::colorspace::TintBudget;
 
 /// The state the renderers of one page's windows share.
 ///
@@ -26,10 +25,9 @@ use crate::resources::image::colorspace::TintBudget;
 /// Its memos are reference-counted for one thread: the windows of a page
 /// are rendered one after another.
 pub struct PageState {
-    image_memo: image_memo::SharedImageMemo,
-    tint_budget: Rc<TintBudget>,
-    pattern_memo: pattern_memo::SharedPatternMemo,
-    form_memo: form_memo::SharedFormMemo,
+    /// The page's memos and tint-transform budget.
+    memos: PageMemos,
+    /// The spot colorants' slots of an ink canvas.
     ink_map: SharedInkMap,
     /// The diagnostics of the windows drawn so far.
     diag: PageDiagnostics,
@@ -80,24 +78,18 @@ impl PageRenderer<'_> {
     pub fn adopt_page_state(&mut self, state: PageState) {
         self.require_unstarted("adopt_page_state");
         let PageState {
-            image_memo,
-            tint_budget,
-            pattern_memo,
-            form_memo,
+            memos,
             ink_map,
             diag,
             filter_counts,
             trace,
         } = state;
-        self.image_memo = image_memo;
-        self.tint_budget = tint_budget;
-        self.pattern_memo = pattern_memo;
-        self.form_memo = form_memo;
+        self.page.memos = memos;
         self.target.ink_map = ink_map;
-        self.diag = diag;
-        self.filter_counts = filter_counts;
-        self.census = super::text_census::Census::Uncounted;
-        self.trace = trace.map(|mut trace| {
+        self.page.diag = diag;
+        self.page.filter_counts = filter_counts;
+        self.page.census = super::text_census::Census::Uncounted;
+        self.page.trace = trace.map(|mut trace| {
             trace.seal();
             trace
         });
@@ -117,14 +109,11 @@ impl PageRenderer<'_> {
         transparent: bool,
     ) -> Result<(FinishedCanvas, PageState, CanvasBuffers), raster::BitmapAllocError> {
         let state = PageState {
-            image_memo: Rc::clone(&self.image_memo),
-            tint_budget: Rc::clone(&self.tint_budget),
-            pattern_memo: Rc::clone(&self.pattern_memo),
-            form_memo: Rc::clone(&self.form_memo),
+            memos: self.page.memos.clone(),
             ink_map: Rc::clone(&self.target.ink_map),
-            diag: std::mem::take(&mut self.diag),
-            filter_counts: self.filter_counts,
-            trace: self.trace.take(),
+            diag: std::mem::take(&mut self.page.diag),
+            filter_counts: self.page.filter_counts,
+            trace: self.page.trace.take(),
         };
         let finish = self.ink_finish();
         let (canvas, mut buffers, ink_map, _) = self.into_parts(!transparent);

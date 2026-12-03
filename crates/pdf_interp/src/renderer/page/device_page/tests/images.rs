@@ -293,9 +293,9 @@ fn recorded_image_pages_match_the_cpu_render(backend: Option<&VulkanBackend>, pa
             let mut r = super::renderer(&doc, width, height, SampleDepth::Eight);
             r.execute(&crate::content::parse(&content));
             assert!(
-                r.diag.has_images && r.diag.image_failures.is_empty(),
+                r.page.diag.has_images && r.page.diag.image_failures.is_empty(),
                 "images fail: {:?}",
-                r.diag.image_failures
+                r.page.diag.image_failures
             );
             for depth in DEPTHS {
                 let want = cpu(&doc, width, height, depth, &content);

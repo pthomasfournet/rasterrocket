@@ -485,10 +485,10 @@ impl PageRenderer<'_> {
             }
             child.execute_content_stream(&tiling.ops);
             child.fold_budget_into(self);
-            tiling.intents.set(Some(child.diag.content_intents));
+            tiling.intents.set(Some(child.page.diag.content_intents));
         }
         if let Some(intents) = tiling.intents.get() {
-            self.diag.content_intents = self.diag.content_intents.union(intents);
+            self.page.diag.content_intents = self.page.diag.content_intents.union(intents);
         }
     }
 
@@ -849,14 +849,14 @@ impl PageRenderer<'_> {
             child.clip_to_user_rect(&desc.bbox, false);
             child.execute_content_stream(cell.ops);
             child.gstate.restore();
-            if child.budget_exceeded.is_some() {
+            if child.page.watchdog.budget_exceeded.is_some() {
                 break;
             }
         }
         // The cells' operations and any budget breach pass to the parent,
         // whose execution stops on a breach; the intents their marks were
         // made under are the page's.
-        cell.intents.set(Some(child.diag.content_intents));
+        cell.intents.set(Some(child.page.diag.content_intents));
         child.fold_child_into(self);
         let channels = child.painted_channels();
         P::bitmap(child.finish_canvas()).map(|bitmap| {

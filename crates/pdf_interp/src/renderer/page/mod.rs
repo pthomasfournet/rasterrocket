@@ -25,6 +25,8 @@
 //!   map and group context paints land on.
 //! - `stream` — the stream context: the resources, nesting and marked
 //!   content of the content stream being executed.
+//! - `shared` — the page-wide state: memos, work watchdog and diagnostics,
+//!   shared with, adopted by or folded back from the page's other renderers.
 //!
 //! # What is implemented
 //!
@@ -86,6 +88,7 @@ mod pattern_memo;
 mod patterns;
 mod pixel_rect;
 mod shading_paint;
+mod shared;
 mod soft_mask;
 mod space_convert;
 mod stream;
@@ -118,6 +121,7 @@ pub use finished::FinishedCanvas;
 #[cfg(feature = "cache")]
 pub(crate) use image_reduce::draw_reduces;
 use paint::components_to_color;
+use shared::PageShared;
 use stream::StreamContext;
 use target::{GroupContext, PaintTarget};
 pub use trace::PaintTrace;
@@ -142,7 +146,6 @@ use super::font_cache::{DocumentFonts, FontCache};
 use super::gstate::{Ctm, GStateStack};
 use crate::PageGeometry;
 use crate::content::{Operator, Operators};
-use crate::resources::IMAGE_FILTER_COUNT;
 use crate::separation::{CanvasRequest, InkSetup};
 #[cfg(any(feature = "gpu-icc", feature = "cache"))]
 use gpu::GpuCtx;
@@ -394,42 +397,10 @@ pub struct PageRenderer<'doc> {
     /// paint of the channels its overprint leaves it, every channel for a
     /// paint without overprint — and those their colours carry.
     painted: Cell<InkChannels>,
-    /// Accumulated page diagnostics, populated during rendering.
-    diag: PageDiagnostics,
-    /// Whether shown glyphs are added to [`PageDiagnostics::glyphs`]:
-    /// not in the renderer of a pattern cell or Type 3 glyph, nor in a
-    /// window after a page's first (each window executes the whole
-    /// content, which the first has counted), nor while a soft mask's
-    /// group or a Type 3 glyph's description executes.
-    census: text_census::Census,
-    /// The page's paint trace while it is recorded (see the `trace`
-    /// module): only in the renderer of a page's first window, never in
-    /// the renderer of a pattern cell or Type 3 glyph.
-    trace: Option<Box<trace::PaintTrace>>,
-    /// Image `XObjects` already decoded on this page, shared with the
-    /// renderers of its pattern cells, and the document's shared decodes.
-    image_memo: image_memo::SharedImageMemo,
-    /// The tint-transform work left to the images of the page, shared with
-    /// the renderers of its pattern cells and Type 3 glyphs.
-    tint_budget: std::rc::Rc<crate::resources::image::colorspace::TintBudget>,
-    /// Shadings and tiling cells already resolved on this page, shared with
-    /// the renderers of its pattern cells.
-    pattern_memo: pattern_memo::SharedPatternMemo,
-    /// Form `XObjects` already parsed on this page, shared with the
-    /// renderers of its pattern cells.
-    form_memo: form_memo::SharedFormMemo,
-    /// Maximum operators this page may execute before the render is aborted.
-    op_budget: u64,
-    /// Absolute wall-clock deadline for this page render.
-    deadline: Option<std::time::Instant>,
-    /// Number of operators executed so far this page.
-    ops_executed: u64,
-    /// Set to `Some(reason)` when the render stops early; `None` means ok.
-    /// Checked after `execute`; surfaces as `Err` in the per-page result.
-    budget_exceeded: Option<RenderAbort>,
-    /// Caller-owned cancellation flag, polled before every operator; `true`
-    /// stops the render with [`RenderAbort::Cancelled`].
-    cancel: Option<Arc<AtomicBool>>,
+    /// The state of the page as a whole: memos, work watchdog,
+    /// diagnostics, glyph census, paint trace, warned operators and
+    /// optional content.
+    page: PageShared,
     /// The most pixels a canvas [`Self::try_canvas`] allocates may hold;
     /// a larger one is refused.
     #[cfg(test)]
@@ -438,20 +409,6 @@ pub struct PageRenderer<'doc> {
     /// one is refused.
     #[cfg(test)]
     max_snapshot_px: u64,
-    /// Distinct unknown operator keywords already warned about this page,
-    /// so a content stream that repeats an unsupported op doesn't flood the
-    /// log.  Bounded at [`MAX_WARNED_UNKNOWN_OPS`] entries.
-    warned_unknown_ops: std::collections::HashSet<Vec<u8>>,
-    /// Set once the distinct-keyword cap is reached, so the "no longer
-    /// individually reporting" summary warning is emitted exactly once.
-    warned_unknown_ops_capped: bool,
-    /// Per-filter blit counts used to compute `diag.dominant_filter`.
-    filter_counts: [u32; IMAGE_FILTER_COUNT],
-    /// The document's optional-content configuration, resolved for the
-    /// [`RenderPurpose::View`](crate::RenderPurpose::View) purpose on first
-    /// use unless [`set_optional_content`](Self::set_optional_content)
-    /// supplied one.
-    optional_content: std::cell::OnceCell<Arc<crate::OptionalContent>>,
     /// GPU-accelerated JPEG decoder, present when the `nvjpeg` feature is enabled
     /// and a CUDA device is available.  `None` means CPU-only JPEG decode.
     #[cfg(feature = "nvjpeg")]
@@ -512,19 +469,6 @@ fn rgb8(finished: FinishedCanvas) -> Bitmap<Rgb8> {
             panic!("an 8-bit RGB finish, not {other:?}: a renderer's canvas is RGB of its depth")
         }
     }
-}
-
-/// The work watchdog of a page render, as one renderer hands it to the
-/// next ([`PageRenderer::remaining_budget`]).
-pub(super) struct WorkBudget {
-    /// Operators the render may still execute.
-    ops: u64,
-    /// Absolute wall-clock deadline.
-    deadline: Option<std::time::Instant>,
-    /// Caller-owned cancellation flag.
-    cancel: Option<Arc<AtomicBool>>,
-    /// Why the render stopped, if it did.
-    exceeded: Option<RenderAbort>,
 }
 
 impl<'doc> PageRenderer<'doc> {
@@ -724,7 +668,7 @@ impl<'doc> PageRenderer<'doc> {
         renderer.buffers = spare;
         renderer.finish_space = finish_space;
         if approximated {
-            renderer.diag.approximated_group_spaces.cmyk_profile = true;
+            renderer.page.diag.approximated_group_spaces.cmyk_profile = true;
         }
         Ok(renderer)
     }
@@ -792,29 +736,11 @@ impl<'doc> PageRenderer<'doc> {
             group_pool: Vec::new(),
             group_rgb: Vec::new(),
             painted: Cell::new(InkChannels::NONE),
-            diag: PageDiagnostics::default(),
-            census: text_census::Census::Counted,
-            trace: None,
-            image_memo: image_memo::ImageMemo::shared(page_id, Arc::default()),
-            tint_budget: std::rc::Rc::new(crate::resources::image::colorspace::TintBudget::page()),
-            pattern_memo: pattern_memo::PatternMemo::shared(),
-            form_memo: form_memo::FormMemo::shared(),
-            op_budget: MAX_PAGE_OPS,
-            deadline: Some(
-                std::time::Instant::now()
-                    + std::time::Duration::from_secs(PAGE_RENDER_DEADLINE_SECS),
-            ),
-            ops_executed: 0,
-            budget_exceeded: None,
-            cancel: None,
+            page: PageShared::page(page_id),
             #[cfg(test)]
             max_canvas_px: u64::MAX,
             #[cfg(test)]
             max_snapshot_px: u64::MAX,
-            warned_unknown_ops: std::collections::HashSet::new(),
-            warned_unknown_ops_capped: false,
-            filter_counts: [0u32; IMAGE_FILTER_COUNT],
-            optional_content: std::cell::OnceCell::new(),
             #[cfg(feature = "nvjpeg")]
             nvjpeg: None,
             #[cfg(feature = "vaapi")]
@@ -860,7 +786,7 @@ impl<'doc> PageRenderer<'doc> {
     /// [`Self::execute`].
     pub(crate) fn require_unstarted(&self, setter: &str) {
         assert!(
-            self.ops_executed == 0,
+            self.page.watchdog.ops_executed == 0,
             "PageRenderer::{setter} must precede execute"
         );
     }
@@ -900,8 +826,8 @@ impl<'doc> PageRenderer<'doc> {
             );
             return;
         }
-        let page = self.image_memo.borrow().page();
-        self.image_memo = image_memo::ImageMemo::shared(page, images);
+        let page = self.page.memos.image.borrow().page();
+        self.page.memos.image = image_memo::ImageMemo::shared(page, images);
     }
 
     /// Select antialiasing: `text` for glyph bitmaps, `vector` for path
@@ -920,7 +846,7 @@ impl<'doc> PageRenderer<'doc> {
     /// annotations for its purpose.  Call before execute.
     pub fn set_optional_content(&mut self, optional_content: Arc<crate::OptionalContent>) {
         self.require_unstarted("set_optional_content");
-        self.optional_content = std::cell::OnceCell::from(optional_content);
+        self.page.optional_content = std::cell::OnceCell::from(optional_content);
     }
 
     /// Paint the page as the transparency group `group` (ISO 32000-2
@@ -990,8 +916,8 @@ impl<'doc> PageRenderer<'doc> {
     /// bitmap `e` describes, unless it has already stopped.
     fn abort_allocation(&mut self, e: raster::BitmapAllocError) {
         log::warn!("rasterrocket-interp: {e} — aborting page render");
-        if self.budget_exceeded.is_none() {
-            self.budget_exceeded = Some(RenderAbort::AllocationFailed {
+        if self.page.watchdog.budget_exceeded.is_none() {
+            self.page.watchdog.budget_exceeded = Some(RenderAbort::AllocationFailed {
                 width: e.width,
                 height: e.height,
             });
@@ -1000,7 +926,7 @@ impl<'doc> PageRenderer<'doc> {
 
     /// The document's optional-content configuration in effect.
     pub(super) fn optional_content(&self) -> &Arc<crate::OptionalContent> {
-        self.optional_content.get_or_init(|| {
+        self.page.optional_content.get_or_init(|| {
             Arc::new(crate::OptionalContent::new(
                 self.stream.resources.doc(),
                 crate::RenderPurpose::View,
@@ -1027,7 +953,7 @@ impl<'doc> PageRenderer<'doc> {
     /// [`finish`](Self::finish).
     #[must_use]
     pub const fn budget_status(&self) -> Option<&RenderAbort> {
-        self.budget_exceeded.as_ref()
+        self.page.watchdog.budget_exceeded.as_ref()
     }
 
     /// Stop the render with [`RenderAbort::Cancelled`] once `cancel` reads
@@ -1035,7 +961,7 @@ impl<'doc> PageRenderer<'doc> {
     /// forms, Type 3 glyphs and pattern cells.  Call before execute.
     pub fn set_cancel(&mut self, cancel: Arc<AtomicBool>) {
         self.require_unstarted("set_cancel");
-        self.cancel = Some(cancel);
+        self.page.watchdog.cancel = Some(cancel);
     }
 
     /// Seed this (child) renderer's work watchdog from a parent renderer.
@@ -1055,43 +981,9 @@ impl<'doc> PageRenderer<'doc> {
     /// parent budget is inherited so the child does no work at all.  Call
     /// [`fold_child_into`](Self::fold_child_into) on the parent afterwards to
     /// account for the work the child actually performed.
+    #[cfg(test)]
     pub(super) fn adopt_parent_budget(&mut self, parent: &Self) {
-        self.adopt_budget(parent.remaining_budget());
-    }
-
-    /// The work this renderer may still do: its operator budget less the
-    /// operators it executed (zero once spent, so a renderer adopting it
-    /// trips on its first operator), its deadline, its cancellation flag
-    /// and why it stopped, if it did.
-    pub(super) fn remaining_budget(&self) -> WorkBudget {
-        WorkBudget {
-            ops: self.op_budget.saturating_sub(self.ops_executed),
-            deadline: self.deadline,
-            cancel: self.cancel.clone(),
-            exceeded: self.budget_exceeded.clone(),
-        }
-    }
-
-    /// Continue the page's work watchdog from `budget`, a
-    /// [`Self::remaining_budget`] of an earlier renderer of the page.
-    pub(super) fn adopt_budget(&mut self, budget: WorkBudget) {
-        self.op_budget = budget.ops;
-        self.ops_executed = 0;
-        self.deadline = budget.deadline;
-        self.cancel = budget.cancel;
-        self.budget_exceeded = budget.exceeded;
-    }
-
-    /// Draw image and form `XObjects`, shadings and tiling cells from
-    /// `parent`'s memos, and keep this renderer's in them, so a pattern cell
-    /// does not decode, parse or rasterise what the page already has.  The
-    /// cell's images also spend the page's tint-transform budget.
-    pub(super) fn share_memos(&mut self, parent: &Self) {
-        self.image_memo = std::rc::Rc::clone(&parent.image_memo);
-        self.tint_budget = std::rc::Rc::clone(&parent.tint_budget);
-        self.pattern_memo = std::rc::Rc::clone(&parent.pattern_memo);
-        self.form_memo = std::rc::Rc::clone(&parent.form_memo);
-        self.target.ink_map = Rc::clone(&parent.target.ink_map);
+        self.page.watchdog = shared::Watchdog::continuing(parent.page.watchdog.remaining());
     }
 
     /// The channels the renderer's paints wrote (see the `painted` field).
@@ -1141,10 +1033,11 @@ impl<'doc> PageRenderer<'doc> {
         );
         child.set_document_fonts(Arc::clone(self.font_cache.document_fonts()));
         child.set_antialias(self.text_antialias, self.vector_antialias);
-        child.adopt_parent_budget(self);
-        child.share_memos(self);
-        child.set_optional_content(Arc::clone(self.optional_content()));
-        child.census = text_census::Census::Uncounted;
+        // The child continues the page: its memos, remaining work and
+        // optional content are the page's, and its spot colorants take the
+        // page's slots.
+        child.page = self.page.for_child(Arc::clone(self.optional_content()));
+        child.target.ink_map = Rc::clone(&self.target.ink_map);
         // Nesting is counted per page, across child renderers: a form, glyph
         // or pattern entered inside a cell or glyph is one level deeper than
         // its parent's, and a form active in the parent is not re-entered.
@@ -1153,11 +1046,11 @@ impl<'doc> PageRenderer<'doc> {
     }
 
     /// Fold a finished child renderer (a tiling-pattern tile or a Type 3
-    /// glyph) into its parent: its watchdog consumption, so the shared
-    /// per-page budget keeps accounting for work done inside sub-renders,
-    /// its skipped images, forms and shadings, so they are reported on the
-    /// page, the rendering intents its marks were made under, and its device
-    /// fill counts (zero while children are built without a device).
+    /// glyph) into its parent (see [`PageShared::fold_child`]): its watchdog
+    /// consumption, so the shared per-page budget keeps accounting for work
+    /// done inside sub-renders, and its diagnostics, so what it skipped and
+    /// the rendering intents its marks were made under are reported on the
+    /// page.
     ///
     /// Without this the parent's `ops_executed` would not reflect the child's
     /// work and a sequence of expensive pattern fills would never trip the
@@ -1166,70 +1059,29 @@ impl<'doc> PageRenderer<'doc> {
     ///
     /// A cell is rasterised once per phase and tint, so an image failure or
     /// a missing font it reports is folded once, however many rasters the
-    /// page renders.  Whether images or text were drawn carries over; the
-    /// cell's filter counts and PPI hint do not, being measured in the
-    /// cell's pixels rather than the page's.
+    /// page renders.
     pub(super) fn fold_child_into(&self, parent: &mut Self) {
-        self.fold_budget_into(parent);
-        let diag = &mut parent.diag;
-        diag.content_intents = diag.content_intents.union(self.diag.content_intents);
-        diag.approximated_group_spaces = diag
-            .approximated_group_spaces
-            .union(self.diag.approximated_group_spaces);
-        for failure in &self.diag.image_failures {
-            if !diag.image_failures.contains(failure) {
-                diag.image_failures.push(failure.clone());
-            }
-        }
-        for &id in &self.diag.forms_too_deep {
-            if !diag.forms_too_deep.contains(&id) {
-                diag.forms_too_deep.push(id);
-            }
-        }
-        for failure in &self.diag.shading_failures {
-            if !diag.shading_failures.contains(failure) {
-                diag.shading_failures.push(failure.clone());
-            }
-        }
-        for font in &self.diag.missing_fonts {
-            if !diag.missing_fonts.contains(font) {
-                diag.missing_fonts.push(font.clone());
-            }
-        }
-        diag.has_images |= self.diag.has_images;
-        diag.has_vector_text |= self.diag.has_vector_text;
-        diag.device_image_blits = diag
-            .device_image_blits
-            .saturating_add(self.diag.device_image_blits);
-        diag.device_icc_conversions = diag
-            .device_icc_conversions
-            .saturating_add(self.diag.device_icc_conversions);
-        diag.device_icc_failures = diag
-            .device_icc_failures
-            .saturating_add(self.diag.device_icc_failures);
+        parent.page.fold_child(&self.page);
     }
 
     /// Fold the operations a finished child renderer executed, and a budget
     /// breach it met, into its parent (see [`Self::fold_child_into`]).
     pub(super) fn fold_budget_into(&self, parent: &mut Self) {
-        parent.ops_executed = parent.ops_executed.saturating_add(self.ops_executed);
-        if parent.budget_exceeded.is_none() && self.budget_exceeded.is_some() {
-            parent.budget_exceeded.clone_from(&self.budget_exceeded);
-        }
+        parent.page.watchdog.fold(&self.page.watchdog);
     }
 
     /// Override the operator-count budget.  Test-only — used to trigger the
     /// watchdog with a small synthetic vector without running 50 M operators.
     #[cfg(test)]
     pub(crate) const fn set_op_budget_for_test(&mut self, budget: u64) {
-        self.op_budget = budget;
+        self.page.watchdog.op_budget = budget;
     }
 
     /// Override the wall-clock deadline.  Pass `None` to disable the
     /// deadline entirely (test-only — lets tests isolate the op-count path).
     #[cfg(test)]
     pub(crate) const fn set_deadline_for_test(&mut self, dl: Option<std::time::Instant>) {
-        self.deadline = dl;
+        self.page.watchdog.deadline = dl;
     }
 
     /// Return the number of operators executed so far.  Test-only accessor
@@ -1237,7 +1089,7 @@ impl<'doc> PageRenderer<'doc> {
     /// private field from a child module.
     #[cfg(test)]
     pub(crate) const fn ops_executed_for_test(&self) -> u64 {
-        self.ops_executed
+        self.page.watchdog.ops_executed
     }
 
     /// `(tracked distinct unknown-op keywords, cap-reached flag)`.  Test-only
@@ -1245,10 +1097,7 @@ impl<'doc> PageRenderer<'doc> {
     /// adversarial input without touching private fields cross-module.
     #[cfg(test)]
     pub(crate) fn warned_unknown_ops_state_for_test(&self) -> (usize, bool) {
-        (
-            self.warned_unknown_ops.len(),
-            self.warned_unknown_ops_capped,
-        )
+        (self.page.warned.keywords.len(), self.page.warned.capped)
     }
 
     /// Consume the renderer of 8-bit samples and return the finished
@@ -1354,7 +1203,8 @@ impl<'doc> PageRenderer<'doc> {
         mut self,
         onto_paper: bool,
     ) -> (PageCanvas, CanvasBuffers, SharedInkMap, PageDiagnostics) {
-        self.diag.dominant_filter = crate::resources::image::dominant_filter(&self.filter_counts);
+        self.page.diag.dominant_filter =
+            crate::resources::image::dominant_filter(&self.page.filter_counts);
         if onto_paper && self.page_group.is_some() {
             self.target.canvas.composite_onto_white(&mut self.buffers);
         }
@@ -1363,11 +1213,12 @@ impl<'doc> PageRenderer<'doc> {
                 canvas, ink_map, ..
             },
             buffers,
-            mut diag,
-            budget_exceeded,
+            page: PageShared {
+                mut diag, watchdog, ..
+            },
             ..
         } = self;
-        diag.aborted = budget_exceeded;
+        diag.aborted = watchdog.budget_exceeded;
         (canvas, buffers, ink_map, diag)
     }
 
@@ -1428,7 +1279,7 @@ impl<'doc> PageRenderer<'doc> {
     fn step(&mut self, op: &Operator, rest: &[Operator]) -> ControlFlow<()> {
         // Bail early if a previous call (e.g. a recursive form XObject)
         // already tripped the budget.
-        if self.budget_exceeded.is_some() {
+        if self.page.watchdog.budget_exceeded.is_some() {
             return ControlFlow::Break(());
         }
         #[cfg(device_pages)]
@@ -1436,12 +1287,14 @@ impl<'doc> PageRenderer<'doc> {
             return ControlFlow::Break(());
         }
         if self
+            .page
+            .watchdog
             .cancel
             .as_ref()
             .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
         {
-            self.budget_exceeded = Some(RenderAbort::Cancelled {
-                ops: self.ops_executed,
+            self.page.watchdog.budget_exceeded = Some(RenderAbort::Cancelled {
+                ops: self.page.watchdog.ops_executed,
             });
             return ControlFlow::Break(());
         }
@@ -1450,21 +1303,27 @@ impl<'doc> PageRenderer<'doc> {
         // could wrap, but a test or future caller may set a huge budget
         // with the deadline disabled — never silently wrap to a low count
         // (which would mask, not catch, an unbounded stream).
-        self.ops_executed = self.ops_executed.saturating_add(1);
-        if self.ops_executed > self.op_budget {
-            self.budget_exceeded = Some(RenderAbort::OperatorBudget {
-                ops: self.ops_executed,
+        self.page.watchdog.ops_executed = self.page.watchdog.ops_executed.saturating_add(1);
+        if self.page.watchdog.ops_executed > self.page.watchdog.op_budget {
+            self.page.watchdog.budget_exceeded = Some(RenderAbort::OperatorBudget {
+                ops: self.page.watchdog.ops_executed,
             });
             return ControlFlow::Break(());
         }
         // Check the wall-clock deadline periodically to keep the syscall cost low.
-        if self.ops_executed.is_multiple_of(DEADLINE_CHECK_INTERVAL)
+        if self
+            .page
+            .watchdog
+            .ops_executed
+            .is_multiple_of(DEADLINE_CHECK_INTERVAL)
             && self
+                .page
+                .watchdog
                 .deadline
                 .is_some_and(|dl| std::time::Instant::now() >= dl)
         {
-            self.budget_exceeded = Some(RenderAbort::Deadline {
-                ops: self.ops_executed,
+            self.page.watchdog.budget_exceeded = Some(RenderAbort::Deadline {
+                ops: self.page.watchdog.ops_executed,
             });
             return ControlFlow::Break(());
         }

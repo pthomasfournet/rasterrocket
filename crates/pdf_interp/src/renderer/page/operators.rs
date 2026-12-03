@@ -105,7 +105,7 @@ impl PageRenderer<'_> {
     /// the same set.
     pub(super) fn record_intent(&mut self, own: Option<crate::RenderingIntent>) {
         let intent = self.painting_target(own).intent.intent;
-        self.diag.content_intents.insert(intent);
+        self.page.diag.content_intents.insert(intent);
     }
 
     /// The target an object's colours convert to: the working space, under
@@ -378,7 +378,9 @@ impl PageRenderer<'_> {
                     data,
                 );
                 let memoized = self
-                    .image_memo
+                    .page
+                    .memos
+                    .image
                     .borrow()
                     .get_inline(&key, self.keeps_tints());
                 if let Some(decoded) = memoized {
@@ -395,7 +397,7 @@ impl PageRenderer<'_> {
                 let mut ctx = crate::resources::image::ImageDecodeCtx {
                     doc: self.stream.resources.doc(),
                     color_spaces,
-                    tint_budget: Some(&self.tint_budget),
+                    tint_budget: Some(&self.page.memos.tint),
                     #[cfg(feature = "nvjpeg")]
                     nvjpeg: self.nvjpeg.as_mut(),
                     #[cfg(feature = "vaapi")]
@@ -425,13 +427,18 @@ impl PageRenderer<'_> {
                 };
                 let decoded = crate::resources::image::decode_inline_image(&mut ctx, params, data);
                 #[cfg(feature = "gpu-icc")]
-                self.diag.add_device_icc(&icc_counts);
+                self.page.diag.add_device_icc(&icc_counts);
                 match decoded {
                     crate::resources::ImageResolution::Ok(decoded) => {
                         if let Some(reason) = &decoded.partial {
                             self.record_partial_image(None, reason.clone());
                         }
-                        let decoded = self.image_memo.borrow_mut().insert_inline(key, decoded);
+                        let decoded = self
+                            .page
+                            .memos
+                            .image
+                            .borrow_mut()
+                            .insert_inline(key, decoded);
                         self.blit_image(&decoded, None);
                     }
                     crate::resources::ImageResolution::DecodeFailed(msg) => {
@@ -578,11 +585,11 @@ impl PageRenderer<'_> {
     /// tracking new keywords: the "page has unsupported content" signal is
     /// preserved while memory stays bounded.
     fn warn_unknown_operator(&mut self, kw: &[u8]) {
-        if self.warned_unknown_ops.len() >= MAX_WARNED_UNKNOWN_OPS {
+        if self.page.warned.keywords.len() >= MAX_WARNED_UNKNOWN_OPS {
             // `contains` (no allocation) for already-tracked keywords; only the
             // first keyword that overflows the cap takes the summary branch.
-            if !self.warned_unknown_ops.contains(kw) && !self.warned_unknown_ops_capped {
-                self.warned_unknown_ops_capped = true;
+            if !self.page.warned.keywords.contains(kw) && !self.page.warned.capped {
+                self.page.warned.capped = true;
                 log::warn!(
                     "rasterrocket-interp: more than {MAX_WARNED_UNKNOWN_OPS} distinct \
                      unsupported content operators on this page; further distinct \
@@ -592,7 +599,7 @@ impl PageRenderer<'_> {
             }
             return;
         }
-        if self.warned_unknown_ops.insert(kw.to_vec()) {
+        if self.page.warned.keywords.insert(kw.to_vec()) {
             log::warn!(
                 "rasterrocket-interp: unsupported content operator {:?} \
                  (further occurrences suppressed for this page)",

@@ -448,7 +448,10 @@ fn the_cpu_pass_after_a_refusal_shares_the_tint_budget() {
     let fallback = first.take_device_fallback();
     let mut second = PageRenderer::new(50, 50, &doc, (4, 0));
     second.resume_after_device(fallback);
-    assert!(std::rc::Rc::ptr_eq(&first.tint_budget, &second.tint_budget));
+    assert!(std::rc::Rc::ptr_eq(
+        &first.page.memos.tint,
+        &second.page.memos.tint
+    ));
 }
 
 /// A page refused late in its recording, after more than half of its
@@ -465,7 +468,7 @@ fn the_cpu_pass_after_a_late_refusal_has_its_own_operator_budget() {
     let budget = 15;
     assert!(n_ops * 2 > budget && n_ops < budget);
     let mut first = PageRenderer::new(50, 50, &doc, (4, 0));
-    first.op_budget = budget;
+    first.page.watchdog.op_budget = budget;
     first.record_for_device(true).expect("an RGB page records");
     first.execute(&ops);
     assert!(first.budget_status().is_none());
@@ -473,13 +476,16 @@ fn the_cpu_pass_after_a_late_refusal_has_its_own_operator_budget() {
         first.take_device_recording(),
         Some(DeviceRecording::Refused("blend mode"))
     ));
-    assert_eq!(first.ops_executed, n_ops, "refused at the last operator");
+    assert_eq!(
+        first.page.watchdog.ops_executed, n_ops,
+        "refused at the last operator"
+    );
     let fallback = first.take_device_fallback();
     let mut second = PageRenderer::new(50, 50, &doc, (4, 0));
-    second.op_budget = budget;
+    second.page.watchdog.op_budget = budget;
     second.resume_after_device(fallback);
-    assert_eq!(second.deadline, first.deadline);
-    assert!(second.warned_unknown_ops.contains(&b"zz"[..]));
+    assert_eq!(second.page.watchdog.deadline, first.page.watchdog.deadline);
+    assert!(second.page.warned.keywords.contains(&b"zz"[..]));
     second.execute(&ops);
     assert!(
         second.budget_status().is_none(),

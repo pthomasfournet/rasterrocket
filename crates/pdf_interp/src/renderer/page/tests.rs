@@ -799,7 +799,7 @@ fn child_diagnostics_fold_into_parent_once() {
     let mut child = PageRenderer::new(1, 1, &doc, (1, 0));
     child.record_image_failure(None, "child".to_owned());
     child.record_missing_font(b"F9");
-    child.diag.has_images = true;
+    child.page.diag.has_images = true;
 
     child.fold_child_into(&mut parent);
     child.fold_child_into(&mut parent);
@@ -841,12 +841,12 @@ fn watchdog_budget_shared_with_child_renderer() {
     let mut child = PageRenderer::new(1, 1, &doc, (1, 0));
     child.adopt_parent_budget(&parent);
     assert_eq!(
-        child.op_budget, 10,
+        child.page.watchdog.op_budget, 10,
         "child must inherit remaining allowance"
     );
     assert_eq!(child.ops_executed_for_test(), 0);
     assert!(
-        child.deadline.is_none(),
+        child.page.watchdog.deadline.is_none(),
         "child must inherit exact deadline"
     );
 
@@ -1466,7 +1466,7 @@ fn a_decode_the_page_budget_curtailed_is_not_shared() {
         let mut renderer = PageRenderer::new(8, 8, &doc, id);
         renderer.set_document_images(Arc::clone(images));
         if let Some(work) = work {
-            renderer.tint_budget = std::rc::Rc::new(
+            renderer.page.memos.tint = std::rc::Rc::new(
                 crate::resources::image::colorspace::TintBudget::with_work(work),
             );
         }
@@ -1478,7 +1478,7 @@ fn a_decode_the_page_budget_curtailed_is_not_shared() {
     let alone = pixels(render((5, 0), &Arc::default(), None));
     let images: Arc<super::super::DocumentImages> = Arc::default();
     let curtailed = render((4, 0), &images, Some(18 * cost));
-    assert_eq!(curtailed.tint_budget.curtailments(), 1);
+    assert_eq!(curtailed.page.memos.tint.curtailments(), 1);
     let second = render((5, 0), &images, None);
     let curtailed = pixels(curtailed);
     assert_ne!(curtailed, alone, "the lattice interpolates across the step");
@@ -2007,7 +2007,9 @@ fn repeated_forms_are_parsed_once_per_resource_context() {
     let doc = form_memo_doc();
     assert!(
         render_forms(&doc, b"/F Do")
-            .form_memo
+            .page
+            .memos
+            .form
             .borrow()
             .kept
             .is_empty()
@@ -2018,11 +2020,11 @@ fn repeated_forms_are_parsed_once_per_resource_context() {
 
     let repeated = render_forms(&doc, b"/F Do /F Do /G Do /G Do");
     // /F under the page's resources, /G, and /F under /G's resources.
-    assert_eq!(repeated.form_memo.borrow().kept.len(), 3);
+    assert_eq!(repeated.page.memos.form.borrow().kept.len(), 3);
     assert_eq!(rgb_bytes(&repeated), rgb_bytes(&fresh));
 
     let page_gray = render_forms(&doc, b"/G Do /G Do /F Do /F Do");
-    assert_eq!(page_gray.form_memo.borrow().kept.len(), 3);
+    assert_eq!(page_gray.page.memos.form.borrow().kept.len(), 3);
     assert!(
         rgb_bytes(&page_gray).iter().all(|&v| v == 0),
         "the last draw is the gray image of the page's /C"
@@ -2067,7 +2069,7 @@ fn a_form_is_kept_per_colour_space_dictionary() {
         "the gray image of the second set"
     );
     assert_eq!(
-        renderer.form_memo.borrow().kept.len(),
+        renderer.page.memos.form.borrow().kept.len(),
         2,
         "one per dictionary"
     );
@@ -2079,7 +2081,7 @@ fn a_form_is_kept_per_colour_space_dictionary() {
         .with_resources((1, 0), gray.as_dict().unwrap());
     renderer.execute(&crate::content::parse(b"/F Do"));
     assert_eq!(
-        renderer.form_memo.borrow().kept.len(),
+        renderer.page.memos.form.borrow().kept.len(),
         2,
         "the parse is shared"
     );

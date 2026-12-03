@@ -88,7 +88,10 @@ impl<'doc> StreamContext<'doc> {
 
 impl<'doc> PageRenderer<'doc> {
     /// Execute in `stream` from now on, returning the context it replaces.
-    pub(super) const fn replace_stream(&mut self, stream: StreamContext<'doc>) -> StreamContext<'doc> {
+    pub(super) const fn replace_stream(
+        &mut self,
+        stream: StreamContext<'doc>,
+    ) -> StreamContext<'doc> {
         std::mem::replace(&mut self.stream, stream)
     }
 }

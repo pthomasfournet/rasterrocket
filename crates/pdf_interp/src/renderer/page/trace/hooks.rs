@@ -31,7 +31,7 @@ impl PageRenderer<'_> {
         self.require_unstarted("set_paint_trace");
         let m = &self.initial_ctm;
         let scale = m[0].mul_add(m[3], -(m[1] * m[2])).abs().sqrt();
-        self.trace = Some(Box::new(PaintTrace::new(
+        self.page.trace = Some(Box::new(PaintTrace::new(
             self.page_width,
             self.page_height,
             scale,
@@ -40,13 +40,13 @@ impl PageRenderer<'_> {
 
     /// The paint trace recorded since [`Self::set_paint_trace`], if any.
     pub fn take_paint_trace(&mut self) -> Option<PaintTrace> {
-        self.trace.take().map(|t| *t)
+        self.page.trace.take().map(|t| *t)
     }
 
     /// Whether the page's paint trace is being recorded.
     #[inline]
     pub(in crate::renderer::page) fn tracing(&self) -> bool {
-        self.trace.as_deref().is_some_and(PaintTrace::records)
+        self.page.trace.as_deref().is_some_and(PaintTrace::records)
     }
 
     /// Run `f` with no operation recorded: content whose effect on the
@@ -55,11 +55,11 @@ impl PageRenderer<'_> {
         &mut self,
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        if let Some(trace) = self.trace.as_deref_mut() {
+        if let Some(trace) = self.page.trace.as_deref_mut() {
             trace.quiet += 1;
         }
         let out = f(self);
-        if let Some(trace) = self.trace.as_deref_mut() {
+        if let Some(trace) = self.page.trace.as_deref_mut() {
             trace.quiet -= 1;
         }
         out
@@ -68,7 +68,7 @@ impl PageRenderer<'_> {
     /// Append the line `body` to the trace.
     #[inline]
     pub(in crate::renderer::page) fn trace_line(&mut self, body: &str) {
-        if let Some(trace) = self.trace.as_deref_mut() {
+        if let Some(trace) = self.page.trace.as_deref_mut() {
             trace.line(body);
         }
     }
@@ -76,7 +76,7 @@ impl PageRenderer<'_> {
     /// Append `body` to the trace and indent what follows, up to
     /// [`Self::trace_close`].
     pub(in crate::renderer::page) fn trace_open(&mut self, body: &str) {
-        if let Some(trace) = self.trace.as_deref_mut() {
+        if let Some(trace) = self.page.trace.as_deref_mut() {
             trace.open(body);
         }
     }
@@ -84,7 +84,7 @@ impl PageRenderer<'_> {
     /// End the indentation of the latest [`Self::trace_open`], then append
     /// `body`, if any.
     pub(in crate::renderer::page) fn trace_close(&mut self, body: Option<&str>) {
-        if let Some(trace) = self.trace.as_deref_mut() {
+        if let Some(trace) = self.page.trace.as_deref_mut() {
             trace.close(body);
         }
     }
@@ -307,7 +307,7 @@ impl PageRenderer<'_> {
     /// Record the string of line `text` and the lines of its glyphs
     /// `glyphs`, one per line, nested under it.
     pub(in crate::renderer::page) fn trace_text(&mut self, text: &str, glyphs: &str) {
-        let Some(trace) = self.trace.as_deref_mut() else {
+        let Some(trace) = self.page.trace.as_deref_mut() else {
             return;
         };
         trace.open(text);

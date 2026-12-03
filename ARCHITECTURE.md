@@ -601,6 +601,10 @@ renderer/
     stream.rs        — StreamContext: the resources, pattern matrix, form and
                        pattern depths, active forms and marked content of the
                        content stream being executed, replaced whole by a form
+    shared.rs        — PageShared: the page-wide state every renderer of a
+                       page carries (PageMemos, Watchdog, diagnostics, glyph
+                       census, trace, warned operators, optional content);
+                       for_child / fold_child for cells and glyphs
     canvas.rs        — PageCanvas: an RGB or an ink (DeviceN8 / DeviceN16)
                        bitmap at 8 or 16 bits; with_canvas! dispatch;
                        InkPattern converts sRGB sources (shadings, tiling

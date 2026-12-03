@@ -473,7 +473,7 @@ impl PageRenderer<'_> {
     /// [`PageDiagnostics::image_failures`] by [`finish`](Self::finish).
     #[must_use]
     pub fn image_failures(&self) -> &[ImageFailure] {
-        &self.diag.image_failures
+        &self.page.diag.image_failures
     }
 
     /// Form `XObjects` skipped on this page for their nesting depth; also
@@ -481,13 +481,13 @@ impl PageRenderer<'_> {
     /// [`finish`](Self::finish).
     #[must_use]
     pub fn forms_too_deep(&self) -> &[pdf::ObjectId] {
-        &self.diag.forms_too_deep
+        &self.page.diag.forms_too_deep
     }
 
     /// Record the form `id`, entered at [`MAX_FORM_DEPTH`] forms deep, as
     /// skipped, once per page.
     pub(super) fn record_form_too_deep(&mut self, id: pdf::ObjectId) {
-        if self.diag.forms_too_deep.contains(&id) {
+        if self.page.diag.forms_too_deep.contains(&id) {
             return;
         }
         log::warn!(
@@ -496,7 +496,7 @@ impl PageRenderer<'_> {
             id.0,
             id.1
         );
-        self.diag.forms_too_deep.push(id);
+        self.page.diag.forms_too_deep.push(id);
     }
 
     /// Shadings skipped on this page for a `Function` that yields no
@@ -504,7 +504,7 @@ impl PageRenderer<'_> {
     /// [`finish`](Self::finish).
     #[must_use]
     pub fn shading_failures(&self) -> &[ShadingFailure] {
-        &self.diag.shading_failures
+        &self.page.diag.shading_failures
     }
 
     /// Record the shading `name` (of a shading pattern with `pattern`) as
@@ -522,23 +522,23 @@ impl PageRenderer<'_> {
             name: String::from_utf8_lossy(name).into_owned(),
             pattern,
         };
-        if self.diag.shading_failures.contains(&failure) {
+        if self.page.diag.shading_failures.contains(&failure) {
             return;
         }
         log::debug!("rasterrocket-interp: skipped {failure}");
-        self.diag.shading_failures.push(failure);
+        self.page.diag.shading_failures.push(failure);
     }
 
     /// Content streams skipped on this page; also returned in
     /// [`PageDiagnostics::content_failures`] by [`finish`](Self::finish).
     #[must_use]
     pub fn content_failures(&self) -> &[ContentFailure] {
-        &self.diag.content_failures
+        &self.page.diag.content_failures
     }
 
     /// Record the page content streams that were skipped before execution.
     pub fn record_content_failures(&mut self, failures: Vec<ContentFailure>) {
-        self.diag.content_failures.extend(failures);
+        self.page.diag.content_failures.extend(failures);
     }
 
     /// Record an image that could not be drawn, once per page.  The image
@@ -562,23 +562,23 @@ impl PageRenderer<'_> {
             reason,
             partial,
         };
-        if self.diag.image_failures.contains(&failure) {
+        if self.page.diag.image_failures.contains(&failure) {
             return;
         }
         let skipped = if partial { "" } else { "skipped " };
         log::debug!("rasterrocket-interp: {skipped}{failure}");
-        self.diag.image_failures.push(failure);
+        self.page.diag.image_failures.push(failure);
     }
 
     /// Record a font resource `name` that `Tf` selected but the resources in
     /// effect do not define, once per page.
     pub(super) fn record_missing_font(&mut self, name: &[u8]) {
         let name = String::from_utf8_lossy(name);
-        if self.diag.missing_fonts.iter().any(|n| *n == name) {
+        if self.page.diag.missing_fonts.iter().any(|n| *n == name) {
             return;
         }
         log::warn!("rasterrocket-interp: font resource /{name} is not defined — drawing Helvetica");
-        self.diag.missing_fonts.push(name.into_owned());
+        self.page.diag.missing_fonts.push(name.into_owned());
     }
 }
 

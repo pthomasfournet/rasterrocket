@@ -48,12 +48,16 @@ impl PageRenderer<'_> {
     /// raise the source-resolution hint to that of its `source_width`
     /// samples across the page (see [`super::diagnostics::source_ppi`]).
     fn record_image_diagnostics(&mut self, img: &ImageDescriptor, source_width: u32) {
-        self.diag.has_images = true;
+        self.page.diag.has_images = true;
         let filter_idx = img.filter as usize;
-        self.filter_counts[filter_idx] = self.filter_counts[filter_idx].saturating_add(1);
+        self.page.filter_counts[filter_idx] = self.page.filter_counts[filter_idx].saturating_add(1);
         if let Some(ppi) = super::diagnostics::source_ppi(source_width, self.unrotated_width_pts) {
-            self.diag.source_ppi_hint =
-                Some(self.diag.source_ppi_hint.map_or(ppi, |prev| prev.max(ppi)));
+            self.page.diag.source_ppi_hint = Some(
+                self.page
+                    .diag
+                    .source_ppi_hint
+                    .map_or(ppi, |prev| prev.max(ppi)),
+            );
         }
     }
 
