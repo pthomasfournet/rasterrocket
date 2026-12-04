@@ -21,6 +21,7 @@
 //! [`Laps`] the host clock of a timed page.
 
 use std::cell::Cell;
+use std::mem::DropGuard;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -47,16 +48,15 @@ thread_local! {
 /// most `tile_rows` tile rows, and return its result with the bands they
 /// dispatched.  A `tile_rows` of 0 sets no bound.
 pub(crate) fn with_page_bands<R>(tile_rows: u32, f: impl FnOnce() -> R) -> (R, u64) {
-    struct Restore(u32, u64);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            BAND_TILE_ROWS.set(self.0);
-            BANDS_DISPATCHED.set(self.1);
-        }
-    }
-    let restore = Restore(
-        BAND_TILE_ROWS.replace(tile_rows),
-        BANDS_DISPATCHED.replace(0),
+    let restore = DropGuard::new(
+        (
+            BAND_TILE_ROWS.replace(tile_rows),
+            BANDS_DISPATCHED.replace(0),
+        ),
+        |(rows, dispatched)| {
+            BAND_TILE_ROWS.set(rows);
+            BANDS_DISPATCHED.set(dispatched);
+        },
     );
     let result = f();
     let bands = BANDS_DISPATCHED.get();
