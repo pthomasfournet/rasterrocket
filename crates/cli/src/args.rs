@@ -506,7 +506,7 @@ pub(crate) struct Args {
     pub decrypt_owned: bool,
 
     // ── Parallelism ──────────────────────────────────────────────────────────
-    /// Number of threads (0 = auto-detect).
+    /// Number of render threads (0 = one per physical core).
     #[arg(long = "threads", value_name = "N", default_value_t = 0)]
     pub num_threads: usize,
 

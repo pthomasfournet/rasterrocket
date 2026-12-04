@@ -17,13 +17,20 @@ use std::ops::Deref;
 pub(crate) struct RenderPool(rayon::ThreadPool);
 
 impl RenderPool {
-    /// A pool of `num_threads` workers (0: one per CPU), each with
-    /// [`pdf_raster::RENDER_STACK_BYTES`] of stack.
+    /// A pool of `num_threads` workers, each with
+    /// [`pdf_raster::RENDER_STACK_BYTES`] of stack.  `0` is
+    /// `RAYON_NUM_THREADS` when that is set, else one worker per physical
+    /// core ([`crate::cores::default_threads`]).
     ///
     /// # Errors
     ///
     /// The pool's threads could not be started.
     pub(crate) fn new(num_threads: usize) -> Result<Self, rayon::ThreadPoolBuildError> {
+        let num_threads = if num_threads == 0 && std::env::var_os("RAYON_NUM_THREADS").is_none() {
+            crate::cores::default_threads()
+        } else {
+            num_threads
+        };
         rayon::ThreadPoolBuilder::new()
             .num_threads(num_threads)
             .thread_name(|i| format!("raster-worker-{i}"))

@@ -587,7 +587,7 @@ that says so.
 
 | Flag | Default | Description |
 |---|---|---|
-| `--threads N` | `0` (auto) | Number of render threads. `0` = one thread per logical CPU. |
+| `--threads N` | `0` (auto) | Number of render threads. `0` = `RAYON_NUM_THREADS` when set, else one thread per physical core of the CPUs rrocket may run on (Linux: its affinity mask and the CPU topology; macOS: `hw.physicalcpu`; elsewhere, or when the topology cannot be read, one per logical CPU), never more than the logical CPUs a CPU quota allows. A second thread on a core shares its caches and memory bandwidth, which bound a page's area-proportional passes: on a 12-core, 24-thread Ryzen 9 9900X3D, 12 threads render text documents 8–9 % faster than 24 at 150 dpi RGB and 12–37 % faster at 300 dpi gray, and a scanned document 5 % slower at 150 dpi. Windows counts logical CPUs (untested there). |
 | `--max-page-mib MIB` | `1716` (1.8 GB) | The most a page's bitmap may hold, in MiB of canvas (3 bytes a pixel for 8-bit RGB, 4 under `--transparent`, 8 on the ink canvas of `--cmyk` and `--overprint` pages, twice as many under `--depth 16`), 1 to 2³¹. A larger page is refused before anything is allocated; see [Size limits](#size-limits). Comic pages are held to it as decoded. |
 | `--band-mib MIB` | `64` | The memory of a band of a page while it renders, 1 to 65 536. A page larger than one band renders in bands written as each completes; see [Size limits](#size-limits). |
 | `--max-archive-mib MIB` | `4096` | Comic input: the most an archive's entries may decompress to in total, at least 1. An archive over it is refused whole as a possible decompression bomb (exit status 1). |

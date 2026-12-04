@@ -12,6 +12,7 @@ mod bands;
 mod cleanup;
 #[cfg(feature = "comic")]
 mod comic;
+mod cores;
 mod decrypt_gate;
 mod deliver;
 mod diagnostics;
