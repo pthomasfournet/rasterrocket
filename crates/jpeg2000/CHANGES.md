@@ -182,6 +182,19 @@ bitplane passes are about half the instructions).
   2 356 → 2 132 ms; on the 24 largest: 44.95 G → 40.21 G (−10.5 %),
   4 350 → 4 096 ms.
 
+## Vector operations kept inline
+
+- `j2c/mct.rs` (`into_rgb8_impl`), `j2c/mod.rs` (`shifted_u8_impl`): the
+  two eight-sample halves of each sixteen-pixel block are built by direct
+  calls rather than through `array::map` / `array::from_fn`. Those
+  closures run inside `core` functions compiled without the dispatched
+  level's target features, so `fearless_simd`'s vector operations were
+  emitted out of line, one call per addition or multiply. The operations
+  and their order are unchanged, so every byte is the same. On an
+  i7-8700K (AVX2), one core, `decode_u8` of 1 152 codestreams:
+  1.729 T → 1.645 T user cycles (−4.9 %), 2.579 T → 2.518 T
+  instructions (−2.4 %), fewest of three runs; output checksum unchanged.
+
 ## Truncation report
 
 - `j2c/tile.rs`, `j2c/decode.rs`: `DecoderContext::completeness` reports,

@@ -94,9 +94,12 @@ fn shifted_u8_impl<S: Simd>(simd: S, samples: &[f32], offset: f32, out: &mut [u8
         .iter()
         .zip(out.as_chunks_mut::<16>().0)
     {
-        let shifted = crate::math::join16(
-            [0, 8].map(|half| f32x8::from_slice(simd, &block[half..half + 8]) + offset),
-        );
+        // Not `array::map`: its closure runs inside a `core` function
+        // compiled without this level's target features.
+        let shifted = crate::math::join16([
+            f32x8::from_slice(simd, &block[..8]) + offset,
+            f32x8::from_slice(simd, &block[8..]) + offset,
+        ]);
         crate::math::round_and_interleave(simd, [&shifted], 1.0, out);
     }
     for (&v, out) in samples[blocks..].iter().zip(&mut out[blocks..]) {

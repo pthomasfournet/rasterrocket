@@ -136,17 +136,24 @@ fn into_rgb8_impl<S: Simd>(
         .zip(s2.as_chunks::<16>().0)
         .zip(head.as_chunks_mut::<{ 16 * 3 }>().0)
     {
-        let [low, high] = [0, 8].map(|half| {
+        // Written out rather than through `array::map` / `array::from_fn`:
+        // their closures run inside `core` functions compiled without this
+        // level's target features, where the vector operations do not inline.
+        let half = |at: usize| {
             inverse_chunk(
                 simd,
                 pending,
-                f32x8::from_slice(simd, &y0[half..half + 8]),
-                f32x8::from_slice(simd, &y1[half..half + 8]),
-                f32x8::from_slice(simd, &y2[half..half + 8]),
+                f32x8::from_slice(simd, &y0[at..at + 8]),
+                f32x8::from_slice(simd, &y1[at..at + 8]),
+                f32x8::from_slice(simd, &y2[at..at + 8]),
             )
-        });
-        let planes: [[f32; 16]; 3] = core::array::from_fn(|c| math::join16([low[c], high[c]]));
-        let [r, g, b] = &planes;
+        };
+        let [r0, g0, b0] = half(0);
+        let [r1, g1, b1] = half(8);
+        let r = math::join16([r0, r1]);
+        let g = math::join16([g0, g1]);
+        let b = math::join16([b0, b1]);
+        let [r, g, b] = [&r, &g, &b];
         math::round_and_interleave(simd, [r, g, b], 1.0, rgb);
     }
 
