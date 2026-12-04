@@ -419,16 +419,18 @@ mod tests {
     }
 
     #[test]
-    fn the_page_range_check_sizes_the_word_page() {
+    fn the_page_range_check_sizes_the_packed_page() {
         let Some(backend) = test_backend() else {
             return;
         };
         let max = usize::try_from(backend.device.max_storage_buffer_range)
             .expect("u32 fits usize on supported targets");
-        // A row of `n` pixels whose packed samples fit the range and whose
-        // device words do not.
-        for (packed, n) in [(3, max / 4 + 1), (6, max / 8 + 1)] {
-            assert!(n * packed <= max, "{n} pixels of {packed} bytes fit");
+        // A row of `n` pixels whose packed samples exceed the range.
+        for (packed, n) in [(3, max / 3 + 1), (6, max / 6 + 1)] {
+            assert!(
+                n * packed > max,
+                "{n} pixels of {packed} bytes exceed the range"
+            );
             let (_, len) = if packed == 3 {
                 device_page_bytes::<u8>(n, 1)
             } else {
@@ -438,14 +440,15 @@ mod tests {
             let err = backend
                 .device
                 .check_storage_range("render_page pixels", super::device_size(len))
-                .expect_err("the word page exceeds the range");
+                .expect_err("the page exceeds the range");
             assert!(
                 matches!(err, BackendError::DeviceLimit { need, .. } if need == super::device_size(len)),
                 "{err}"
             );
         }
-        assert_eq!(device_page_bytes::<u8>(5, 7), Some((20, 140)));
-        assert_eq!(device_page_bytes::<u16>(5, 7), Some((40, 280)));
+        assert_eq!(device_page_bytes::<u8>(5, 7), Some((16, 112)));
+        assert_eq!(device_page_bytes::<u16>(5, 7), Some((32, 224)));
+        assert_eq!(device_page_bytes::<u8>(4, 1), Some((12, 12)));
         assert_eq!(device_page_bytes::<u8>(usize::MAX / 2, 1), None);
     }
 

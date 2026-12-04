@@ -460,22 +460,25 @@ mod tests {
         assert_eq!(view_len(9, 4), 12);
     }
 
-    /// A row of `n` pixels whose packed samples fit a view of words and
-    /// whose device words do not is refused, at both depths.
+    /// A row of `n` pixels whose packed samples exceed a view of words is
+    /// refused, at both depths.
     #[test]
-    fn the_page_view_check_sizes_the_word_page() {
+    fn the_page_view_check_sizes_the_packed_page() {
         let page = PageCommands::new(1, 1, SampleDepth::Eight, [0; 3]);
         let job = PageJob::prepare::<u8>(&page, 3, 3, true, "page_raster_paths").expect("prepare");
         let inputs = job.inputs();
-        for (packed, n) in [(3, MAX + 1), (6, MAX / 2 + 1)] {
-            assert!(n * packed <= MAX * 4, "{n} pixels of {packed} bytes fit");
+        for (packed, n) in [(3, MAX * 4 / 3 + 1), (6, MAX * 4 / 6 + 1)] {
+            assert!(
+                n * packed > MAX * 4,
+                "{n} pixels of {packed} bytes exceed a view"
+            );
             let (_, len) = if packed == 3 {
                 device_page_bytes::<u8>(n, 1)
             } else {
                 device_page_bytes::<u16>(n, 1)
             }
             .expect("no overflow");
-            let err = check_views(&inputs, len).expect_err("the word page exceeds the view");
+            let err = check_views(&inputs, len).expect_err("the page exceeds the view");
             assert!(
                 matches!(err, BackendError::DeviceLimit { what: "render_page pixels", need, .. }
                     if need == len as u64),

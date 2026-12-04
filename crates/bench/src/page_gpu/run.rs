@@ -52,7 +52,7 @@ use std::time::{Duration, Instant};
 
 use gpu::backend::page_device::{PageDevice, PageTimes};
 use gpu::backend::select::DeviceSelector;
-use gpu::page::{PageCommands, PageSample};
+use gpu::page::PageCommands;
 use pdf_raster::{BackendPolicy, RasterSession, RenderParams, SessionConfig};
 
 use crate::stars::{generate, write_pdf};
@@ -478,8 +478,8 @@ fn report<B: Api>(cfg: &Config, pdf: &[u8], scale: f64) {
         pick(|s| s.device_download)
     );
     let host_bytes = out.len();
-    let device_bytes =
-        last.width() as usize * last.height() as usize * <u8 as PageSample>::DEVICE_PIXEL_BYTES;
+    // A device row is its packed samples, rounded up to whole words.
+    let device_bytes = (last.width() as usize * 3).next_multiple_of(4) * last.height() as usize;
     println!("\nread-back of the {}x{} page", last.width(), last.height());
     for (name, bytes, times) in [
         (

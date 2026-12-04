@@ -1,11 +1,12 @@
 //! The device-independent stages of one page raster: the checks of the
 //! page against the caller's buffer, the choice of kernel, the push
 //! constants, the input arrays, and, once the device has run, the check
-//! of its status words and the repacking of its pixels.
+//! of its status words and the copy of its rows.
 //!
-//! The device page holds one device pixel per pixel, in whole 32-bit words
-//! ([`crate::backend::layout`]); [`PageJob::finish`] drops each pixel's pad
-//! bytes and writes each row's packed samples at its stride in the
+//! A device page row holds the row's samples packed, little-endian,
+//! rounded up to whole 32-bit words ([`device_page_bytes`]), so the
+//! read-back carries no pad bytes but a row's last few;
+//! [`PageJob::finish`] writes each row's samples at its stride in the
 //! caller's buffer, leaving the samples between rows unchanged.
 //!
 //! A page renders in horizontal [`Band`]s, each a dispatch over the tile
@@ -376,7 +377,7 @@ impl<'a> PageJob<'a> {
             .chunks_mut(stride)
             .zip(pixels.chunks_exact(self.device_row))
         {
-            S::copy_from_words(&mut dst[..self.row], src);
+            S::copy_from_row(&mut dst[..self.row], src);
         }
         Ok(())
     }
@@ -502,13 +503,15 @@ impl Laps {
 }
 
 /// The bytes of a device row and of the device page of a `width` × `height`
-/// page of `S` samples, [`PageSample::DEVICE_PIXEL_BYTES`] a pixel; `None`
-/// when either overflows `usize`.
+/// page of `S` samples: a row is its pixels' samples packed, rounded up to
+/// whole 32-bit words; `None` when either overflows `usize`.
 pub(crate) fn device_page_bytes<S: PageSample>(
     width: usize,
     height: usize,
 ) -> Option<(usize, usize)> {
-    let row = width.checked_mul(S::DEVICE_PIXEL_BYTES)?;
+    let row = width
+        .checked_mul(3 * S::DEPTH.bytes() as usize)?
+        .checked_next_multiple_of(4)?;
     Some((row, row.checked_mul(height)?))
 }
 
@@ -584,19 +587,19 @@ mod tests {
     fn bands_are_the_most_whole_tile_rows_that_fit() {
         let page = PageCommands::new(10, 70, SampleDepth::Eight, [0; 3]);
         let job = prepared(&page);
-        // 40 bytes a device row.
-        assert_eq!(job.band_rows(limit(40 * 70)).expect("fits"), 70);
-        assert_eq!(job.band_rows(limit(40 * 69)).expect("in bands"), 64);
-        assert_eq!(job.band_rows(limit(40 * 47)).expect("in bands"), 32);
-        assert_eq!(job.band_rows(limit(40 * 16)).expect("in bands"), 16);
-        let err = job.band_rows(limit(40 * 16 - 1)).expect_err("a tile row");
+        // 32 bytes a device row: 30 bytes of samples, rounded up to words.
+        assert_eq!(job.band_rows(limit(32 * 70)).expect("fits"), 70);
+        assert_eq!(job.band_rows(limit(32 * 69)).expect("in bands"), 64);
+        assert_eq!(job.band_rows(limit(32 * 47)).expect("in bands"), 32);
+        assert_eq!(job.band_rows(limit(32 * 16)).expect("in bands"), 16);
+        let err = job.band_rows(limit(32 * 16 - 1)).expect_err("a tile row");
         assert!(
             matches!(
                 err,
                 BackendError::DeviceLimit {
                     what: "render_page pixels",
-                    need: 640,
-                    max: 639,
+                    need: 512,
+                    max: 511,
                     ..
                 }
             ),
@@ -617,14 +620,14 @@ mod tests {
         );
         assert_eq!(job.groups(bands[2]), (1, 1, 1));
         assert_eq!(job.groups(bands[0]), (1, 2, 1));
-        assert_eq!(job.band_len(6), 240);
+        assert_eq!(job.band_len(6), 192);
         // A page shorter than a tile row fits whole or not at all.
         let short = PageCommands::new(10, 5, SampleDepth::Eight, [0; 3]);
         let short = prepared(&short);
-        assert_eq!(short.band_rows(limit(200)).expect("fits"), 5);
-        let err = short.band_rows(limit(199)).expect_err("past the limit");
+        assert_eq!(short.band_rows(limit(160)).expect("fits"), 5);
+        let err = short.band_rows(limit(159)).expect_err("past the limit");
         assert!(
-            matches!(err, BackendError::DeviceLimit { need: 200, .. }),
+            matches!(err, BackendError::DeviceLimit { need: 160, .. }),
             "{err:?}"
         );
     }
@@ -640,12 +643,12 @@ mod tests {
             super::count_band();
             (
                 job.band_rows(limit(u64::MAX)).expect("bounded"),
-                job.band_rows(limit(40 * 16)).expect("bounded"),
+                job.band_rows(limit(32 * 16)).expect("bounded"),
             )
         });
         assert_eq!(rows, (16, 16));
         assert_eq!(bands, 2);
-        let (rows, _) = with_page_bands(5, || job.band_rows(limit(40 * 47)).expect("bounded"));
+        let (rows, _) = with_page_bands(5, || job.band_rows(limit(32 * 47)).expect("bounded"));
         assert_eq!(rows, 32, "the limit is below the bound");
         let (rows, _) = with_page_bands(5, || job.band_rows(limit(u64::MAX)).expect("bounded"));
         assert_eq!(rows, 70, "the bound is past the page");

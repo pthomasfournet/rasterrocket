@@ -36,11 +36,14 @@
 //                 otherwise it indexes the backdrops, NO_BACKDROP standing
 //                 for zero.
 // Output:
-//   page          the band of page rows band_y0 .. band_y1, one device
-//                 pixel per pixel, row-major, width pixels per row, page
-//                 row y at band row y - band_y0: at 8 bits one word
-//                 r | g << 8 | b << 16, at 16 bits two words r | g << 16
-//                 and b; the bits past the third sample are zero.
+//   page          the band of page rows band_y0 .. band_y1, row-major,
+//                 page row y at band row y - band_y0: each row the
+//                 width pixels' samples r, g, b packed, one byte each at
+//                 8 bits and two little-endian bytes at 16, from the low
+//                 byte of the row's first word, then zero bytes to the
+//                 row's last whole word.  A tile row of TILE pixels is a
+//                 whole number of words, so the tiles of a row write
+//                 disjoint words.
 //   status        with PAGE_PATHS only, binding 6: floor_div's status
 //                 words (floor_div.slang), zero before the dispatch; a
 //                 set fault code means some pixel of the page is not
@@ -158,17 +161,6 @@ uint div_max(uint x, uint bits)
     return min((t + (t >> bits)) >> bits, (1u << bits) - 1);
 }
 
-// Pixel p of the band, p = (y - band_y0) * width + x, of samples r, g, b.
-void store_pixel(uint p, uint r, uint g, uint b)
-{
-    if (pc.bits == 16) {
-        page[p * 2] = r | g << 16;
-        page[p * 2 + 1] = b;
-    } else {
-        page[p] = r | g << 8 | b << 16;
-    }
-}
-
 // Coverage byte i of the table's coverage words.
 uint coverage_byte(uint i)
 {
@@ -260,6 +252,37 @@ groupshared int g_area[BATCH * TILE * TILE];
 // and its segment list's start.
 groupshared uint g_pairs[BATCH];
 groupshared uint g_list[BATCH];
+
+// Word i of the tile's finished pixels, two per pixel (tile_sample),
+// held in g_cover once every batch is done.
+void px_put(uint i, uint v)
+{
+    g_cover[i] = asint(v);
+}
+
+uint px_get(uint i)
+{
+    return asuint(g_cover[i]);
+}
+
+#else
+
+// The tile's finished pixels, two words each (tile_sample).
+groupshared uint g_px[TILE * TILE * 2];
+
+void px_put(uint i, uint v)
+{
+    g_px[i] = v;
+}
+
+uint px_get(uint i)
+{
+    return g_px[i];
+}
+
+#endif
+
+#ifdef PAGE_PATHS
 
 // The x of segment (xa, ya) -> (xb, yb), ya < yb, at height y in [ya, yb].
 int64_t x_at(int64_t xa, int64_t ya, int64_t xb, int64_t yb, int64_t y)
@@ -503,6 +526,56 @@ uint path_coverage(Cmd c, uint4 item, uint slot, uint lx, uint ly)
 
 #endif
 
+// The bytes of a pixel's three samples.
+uint pixel_bytes()
+{
+    return 3 * (pc.bits / 8);
+}
+
+// The words of a page row: its pixels' bytes, rounded up to a word.
+uint row_words()
+{
+    return (pc.width * pixel_bytes() + 3) / 4;
+}
+
+// Sample s of the tile's pixel i, from the words px_get returns: i's
+// samples r | g << 16 and b.
+uint tile_sample(uint i, uint s)
+{
+    uint rg = px_get(i * 2);
+    return s == 0 ? rg & 0xFFFF : s == 1 ? rg >> 16 : px_get(i * 2 + 1);
+}
+
+// Write the tile (tx, ty)'s pixels, which px_put has stored for every
+// thread li = ly * TILE + lx, to the page as packed rows: thread li
+// writes the tile's words li, li + TILE * TILE, ...  Every thread of the
+// workgroup calls it.
+void store_tile(uint tx, uint ty, uint li)
+{
+    uint bytes = pixel_bytes();
+    uint sample_bytes = pc.bits / 8;
+    uint tile_words = TILE * bytes / 4;
+    uint n = min(TILE, pc.width - tx * TILE);
+    uint used_bytes = n * bytes;
+    uint used_words = (used_bytes + 3) / 4;
+    uint stride = row_words();
+    for (uint k = li; k < TILE * tile_words; k += TILE * TILE) {
+        uint ly = k / tile_words;
+        uint w = k % tile_words;
+        uint py = ty * TILE + ly;
+        if (w >= used_words || py >= pc.height || py >= pc.band_y1) continue;
+        uint word = 0;
+        for (uint j = 0; j < 4; j++) {
+            uint at = w * 4 + j;
+            if (at >= used_bytes) break;
+            uint pixel = at / bytes;
+            uint sample = tile_sample(ly * TILE + pixel, (at % bytes) / sample_bytes);
+            word |= ((sample >> (8 * (at % sample_bytes))) & 0xFF) << (8 * j);
+        }
+        page[(py - pc.band_y0) * stride + tx * tile_words + w] = word;
+    }
+}
+
 void raster(uint3 lid, uint3 wid)
 {
     uint ty = wid.y + pc.band_y0 / TILE;
@@ -573,8 +646,13 @@ void raster(uint3 lid, uint3 wid)
 #endif
     switch_object(0, x, y, open, pr, pg, pb, r, g, b);
 
-    if (!on_page) return;
-    store_pixel((py - pc.band_y0) * pc.width + px, r, g, b);
+    uint here = lid.y * TILE + lid.x;
+    // Every thread has read the last batch's cells.
+    GroupMemoryBarrierWithGroupSync();
+    px_put(here * 2, r | g << 16);
+    px_put(here * 2 + 1, b);
+    GroupMemoryBarrierWithGroupSync();
+    store_tile(wid.x, ty, here);
 }
 
 [shader("compute")]
