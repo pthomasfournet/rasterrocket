@@ -22,6 +22,8 @@
 //! - `validation` — the debug layer's validation errors, read after each
 //!   page and transfer.
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(windows)]
 mod commands;
 #[cfg(windows)]
