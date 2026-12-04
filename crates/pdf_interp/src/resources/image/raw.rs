@@ -723,6 +723,39 @@ mod tests {
         assert_eq!(px, vec![0xFF, 0x00, 0x00, 0xFF]);
     }
 
+    /// A 1-bit gray image and a 1-bit stencil large enough to unpack a
+    /// byte at a time, of a width that ends mid-byte, keep each sample's
+    /// level, and the stencil its `/Decode` polarity.
+    #[test]
+    fn large_one_bit_images_unpack_every_sample() {
+        let (w, h) = (203u32, 41u32);
+        let row_bytes = w.div_ceil(8) as usize;
+        let data: Vec<u8> = (0..row_bytes * h as usize)
+            .map(|i| u8::try_from(i * 37 % 251).unwrap())
+            .collect();
+        let bit = |x: u32, y: u32| {
+            data[y as usize * row_bytes + (x / 8) as usize] >> (7 - x % 8) & 1 == 1
+        };
+        let gray = raw("/DeviceGray", 1, &data, w, h);
+        let gray = gray.data.as_cpu().unwrap();
+        let stencil = decode_stencil(&stencil_dict(None), &data, w, h);
+        let inverted = decode_stencil(
+            &stencil_dict(Some(vec![Object::Integer(1), Object::Integer(0)])),
+            &data,
+            w,
+            h,
+        );
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                let level = if bit(x, y) { 0xFF } else { 0x00 };
+                assert_eq!(gray[i], level, "gray ({x}, {y})");
+                assert_eq!(stencil[i], level, "stencil ({x}, {y})");
+                assert_eq!(inverted[i], !level, "inverted stencil ({x}, {y})");
+            }
+        }
+    }
+
     #[test]
     fn stencil_malformed_decode_falls_back_to_default_polarity() {
         // A single-element /Decode on a stencil is malformed; must fall back to
