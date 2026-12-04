@@ -142,6 +142,42 @@ pub(crate) fn y_to_lab_l(y: f64) -> f64 {
     116.0f64.mul_add(f, -16.0)
 }
 
+/// Whether `profile` defines a black point as the source of a conversion
+/// under `intent`, the black [`source_black`] detects:
+///
+/// - perceptual or saturation of a version 4 profile: always, the black of
+///   the perceptual reference medium or of its matrix/TRC model;
+/// - relative colorimetry from a CMYK output profile: when it has the
+///   perceptual table, through which that black is found;
+/// - otherwise when the profile has a device-to-PCS model of the intent:
+///   its own `AToB` table (`AToB1` for both colorimetric intents), or a
+///   matrix/TRC model.
+///
+/// An intent whose model is borrowed, the perceptual table standing in for
+/// an absent one, defines none: its black is the PCS origin, which
+/// compensation maps onto itself.
+pub(crate) fn defines_source_black(profile: &ColorProfile, intent: RenderingIntent) -> bool {
+    let matrix = match profile.color_space {
+        DataColorSpace::Gray => profile.gray_trc.is_some(),
+        DataColorSpace::Rgb => profile.is_matrix_shaper(),
+        _ => false,
+    };
+    match intent {
+        RenderingIntent::Perceptual | RenderingIntent::Saturation if is_v4(profile) => true,
+        RenderingIntent::RelativeColorimetric
+            if profile.color_space == DataColorSpace::Cmyk
+                && profile.profile_class == ProfileClass::OutputDevice =>
+        {
+            profile.lut_a_to_b_perceptual.is_some()
+        }
+        RenderingIntent::Perceptual => matrix || profile.lut_a_to_b_perceptual.is_some(),
+        RenderingIntent::Saturation => matrix || profile.lut_a_to_b_saturation.is_some(),
+        RenderingIntent::RelativeColorimetric | RenderingIntent::AbsoluteColorimetric => {
+            matrix || profile.lut_a_to_b_colorimetric.is_some()
+        }
+    }
+}
+
 /// The PCS luminance `Y` of `dest`'s darkest colorant under `intent`,
 /// relative to the D50 white: device 0 of an
 /// additive space; for CMYK, whose darkest ink the profile's separation
@@ -162,6 +198,8 @@ pub(crate) fn darkest_colorant_y(
 /// under `intent` (ISO 18619 §6, as Little CMS detects it), at most
 /// [`MAX_BLACK_Y`], else 0:
 ///
+/// - an intent for which the profile defines no black
+///   ([`defines_source_black`]): 0;
 /// - perceptual or saturation tables of a version 4 profile: the black of
 ///   the perceptual reference medium, [`PERCEPTUAL_BLACK_Y`];
 /// - relative colorimetry from a CMYK output profile: the round trip
@@ -175,6 +213,9 @@ pub(crate) fn darkest_colorant_y(
 ///
 /// The profile's conversions could not be built or run.
 pub(crate) fn source_black(profile: &ColorProfile, intent: RenderingIntent) -> Result<f64, String> {
+    if !defines_source_black(profile, intent) {
+        return Ok(0.0);
+    }
     let tables = profile.lut_a_to_b_perceptual.is_some()
         || profile.lut_a_to_b_colorimetric.is_some()
         || profile.lut_a_to_b_saturation.is_some();

@@ -561,6 +561,146 @@ fn a_gray_device_to_pcs_table_converts_as_little_cms() {
     }
 }
 
+/// A version 2 printer profile of `N` channels whose device → PCS model is
+/// a pair of `lut16Type` tables to Lab, with no `AToB2`: neutral, through
+/// a CLUT of two nodes a side, its `L*` linear in the mean colorant (RGB)
+/// or falling linearly with the mean ink (CMYK), from 6 to 97 (`AToB0`)
+/// and from 9 to 100 (`AToB1`); media white D50.
+fn table_profile<const N: usize>() -> Vec<u8> {
+    use moxcms::{DataColorSpace, LutDataType, LutStore, LutType, LutWarehouse, Matrix3d, Xyzd};
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "values in [0, 65 535]"
+    )]
+    let level = |v: f64| v.round() as u16;
+    let ink = N == 4;
+    let table = |l0: f64, l1: f64| {
+        let clut: Vec<u16> = (0..1u32 << N)
+            .flat_map(|node| {
+                let mean = f64::from(node.count_ones()) / f64::from(u8::try_from(N).unwrap());
+                let t = if ink { 1.0 - mean } else { mean };
+                let l = (l1 - l0).mul_add(t, l0);
+                // The legacy Lab encoding of `lut16Type`.
+                [l / 100.0 * 65_280.0, 128.0 * 256.0, 128.0 * 256.0].map(level)
+            })
+            .collect();
+        LutWarehouse::Lut(LutDataType {
+            num_input_channels: u8::try_from(N).unwrap(),
+            num_output_channels: 3,
+            num_clut_grid_points: 2,
+            matrix: Matrix3d::IDENTITY,
+            num_input_table_entries: 2,
+            num_output_table_entries: 2,
+            input_table: LutStore::Store16([0, 65_535].repeat(N)),
+            clut_table: LutStore::Store16(clut),
+            output_table: LutStore::Store16([0, 65_535].repeat(3)),
+            lut_type: LutType::Lut16,
+        })
+    };
+    let mut profile = ColorProfile::default();
+    profile.pcs = DataColorSpace::Lab;
+    profile.color_space = if ink {
+        DataColorSpace::Cmyk
+    } else {
+        DataColorSpace::Rgb
+    };
+    profile.profile_class = moxcms::ProfileClass::OutputDevice;
+    let d50 = Xyzd {
+        x: 0.9642,
+        y: 1.0,
+        z: 0.8249,
+    };
+    profile.white_point = d50;
+    profile.media_white_point = Some(d50);
+    profile.lut_a_to_b_perceptual = Some(table(6.0, 97.0));
+    profile.lut_a_to_b_colorimetric = Some(table(9.0, 100.0));
+    let mut bytes = profile.encode().expect("encodes");
+    bytes[8] = 2;
+    bytes[9] = 0x40;
+    bytes
+}
+
+/// Saturation from a profile without a saturation table converts through
+/// the perceptual table and, with compensation on, is not compensated: the
+/// profile defines no black under the intent, so its black is the PCS
+/// origin.  `transicc -n -i <profile> -o '*sRGB' -t2 -b` (Little CMS
+/// 2.17) gives the values below for black, a midtone and white, which the
+/// 16-bit conversion meets within a quarter of an 8-bit level; with `-t0
+/// -b` the perceptual black maps to 0.
+#[test]
+fn saturation_without_its_table_is_perceptual_uncompensated() {
+    /// A colour value and the sRGB value expected of it.
+    type Sample = (Vec<f64>, [f64; 3]);
+    let plain = |intent| ColourIntent::new(intent, false);
+    let compensated = |intent| ColourIntent::new(intent, true);
+    let cases: [(u8, Vec<u8>, [Sample; 3]); 3] = [
+        (
+            1,
+            gray_table_profile(),
+            [
+                (vec![0.0], [19.1721, 18.4763, 27.4723]),
+                (vec![0.5], [140.7258, 139.6145, 142.5283]),
+                (vec![1.0], [247.6668, 246.2419, 242.4584]),
+            ],
+        ),
+        (
+            3,
+            table_profile::<3>(),
+            [
+                (vec![0.0; 3], [19.2743, 19.2743, 19.2744]),
+                (vec![0.5; 3], [122.7076, 122.7076, 122.7076]),
+                (vec![1.0; 3], [246.3331, 246.3332, 246.3332]),
+            ],
+        ),
+        (
+            4,
+            table_profile::<4>(),
+            [
+                (vec![1.0; 4], [19.2743, 19.2743, 19.2744]),
+                (vec![0.5; 4], [122.6959, 122.6960, 122.6960]),
+                (vec![0.0; 4], [246.3331, 246.3332, 246.3332]),
+            ],
+        ),
+    ];
+    for (n, bytes, want) in cases {
+        let doc = make_doc_with_stream(&bytes, &format!(" /N {n}"));
+        let alike = |a, b| IccConversion::converts_alike(&doc, (2, 0), n, a, b);
+        assert!(
+            alike(
+                compensated(RenderingIntent::Saturation),
+                plain(RenderingIntent::Perceptual)
+            ),
+            "{n} components"
+        );
+        // The perceptual intent, whose table it is, is compensated.
+        assert!(
+            !alike(
+                compensated(RenderingIntent::Perceptual),
+                plain(RenderingIntent::Perceptual)
+            ),
+            "{n} components"
+        );
+        let conv = IccConversion::load(
+            &doc,
+            (2, 0),
+            n,
+            srgb(compensated(RenderingIntent::Saturation)),
+        )
+        .expect("compiles");
+        for (comps, want) in want {
+            let wide = conv.convert::<u16>(&doc, &comps).expect("converts");
+            for (got, w) in wide.iter().zip(want) {
+                let got = f64::from(*got) / 257.0;
+                assert!(
+                    (got - w).abs() <= 0.25,
+                    "{n} components at {comps:?}: {wide:?} for {want:?}"
+                );
+            }
+        }
+    }
+}
+
 /// A document whose objects 4 and 5 are profile streams of `bytes`, of the
 /// dictionary entries `entries[0]` and `entries[1]`.
 fn twin_streams(bytes: &[u8], entries: [&str; 2]) -> Document {

@@ -154,6 +154,11 @@ pub(crate) struct IccProfile {
     absolute: Option<[f64; 3]>,
     /// The model each intent selects, by [`RenderingIntent::index`].
     models: [Model; 4],
+    /// Whether the profile defines a source black under each intent (see
+    /// [`crate::pcs::black::defines_source_black`]), by
+    /// [`RenderingIntent::index`]; an intent without one is not
+    /// compensated.
+    blacks_defined: [bool; 4],
     /// The black-point luminance of each model as a conversion source (see
     /// [`crate::pcs::black::source_black`]), detected on first use.
     blacks: [OnceLock<f64>; MODELS],
@@ -236,12 +241,18 @@ impl IccProfile {
                 .as_ref()
                 .map_or(Model::Matrix, |p| Model::of(p, intent))
         });
+        let blacks_defined = RenderingIntent::ALL.map(|intent| {
+            profile
+                .as_ref()
+                .is_some_and(|p| crate::pcs::black::defines_source_black(p, intent.cms()))
+        });
         Self {
             n,
             profile: profile.map(Arc::new),
             fingerprint: bytes.map_or(0, crate::pcs::tag_fingerprint),
             absolute,
             models,
+            blacks_defined,
             blacks: Default::default(),
             conversions: Default::default(),
         }
@@ -250,15 +261,21 @@ impl IccProfile {
     /// The slot of the conversion to `target`: the model the rendering
     /// intent selects, ICC-absolute when the intent is and the media white
     /// is not D50, compensated when compensation is on, the intent is not
-    /// absolute and the model's black is not the PCS origin, else plain,
-    /// into the target's working space.
+    /// absolute, the profile defines a black under the intent and the
+    /// model's black is not the PCS origin, else plain, into the target's
+    /// working space.
     fn slot(&self, target: ColourTarget) -> usize {
         let intent = target.intent;
         let model = self.models[intent.intent.index()];
         let form = match intent.intent {
             RenderingIntent::AbsoluteColorimetric if self.absolute.is_some() => Form::Absolute,
             RenderingIntent::AbsoluteColorimetric => Form::Plain,
-            _ if intent.bpc && self.black(model) > BLACK_EPSILON => Form::Compensated,
+            _ if intent.bpc
+                && self.blacks_defined[intent.intent.index()]
+                && self.black(model) > BLACK_EPSILON =>
+            {
+                Form::Compensated
+            }
             _ => Form::Plain,
         };
         (target.space.index() * FORMS + form as usize) * MODELS + model as usize
