@@ -1607,6 +1607,54 @@ fn source_ppi_hint_is_the_image_width_over_the_page_width() {
     }
 }
 
+/// The hint of an image drawn through a stencil `/Mask` wider than its
+/// samples is the mask's: 100 samples under a 400-sample mask across a
+/// 100 pt page are 288 PPI.
+#[test]
+fn source_ppi_hint_takes_a_wider_mask() {
+    let doc = crate::test_helpers::make_doc_with_objects(&[
+        (
+            4,
+            "<< /Type /Page /Resources << /XObject << /Im 5 0 R >> >> >>".to_owned(),
+        ),
+        (
+            5,
+            stream_object(
+                "/Type /XObject /Subtype /Image /Width 100 /Height 1 /Mask 6 0 R \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode",
+                &("80".repeat(100) + ">"),
+            ),
+        ),
+        (
+            6,
+            stream_object(
+                "/Type /XObject /Subtype /Image /Width 400 /Height 1 /ImageMask true \
+                 /Filter /ASCIIHexDecode",
+                &("00".repeat(50) + ">"),
+            ),
+        ),
+    ]);
+    let geom = PageGeometry {
+        width_pts: 100.0,
+        height_pts: 50.0,
+        rotate_cw: 0,
+        user_unit: 1.0,
+        origin_x: 0.0,
+        origin_y: 0.0,
+        media_box: None,
+        crop_box: None,
+    };
+    let view = PageView::whole(&geom, (1.0, 1.0));
+    let mut renderer = PageRenderer::with_view(&view, &doc, (4, 0));
+    renderer.execute(&crate::content::parse(b"q 100 0 0 50 0 0 cm /Im Do Q"));
+    let ppi = renderer
+        .finish()
+        .1
+        .source_ppi_hint
+        .expect("an image was drawn");
+    assert!((ppi - 288.0).abs() < 1e-3, "got {ppi}");
+}
+
 /// A font store bound to one document is refused by the renderer of
 /// another, whose fonts stay its own.
 #[test]

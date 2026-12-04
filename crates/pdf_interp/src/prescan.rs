@@ -26,6 +26,10 @@
 //! ppi ≈ (image_width_px / unrotated_page_width_pts) × 72
 //! ```
 //!
+//! An image's width is the larger of its own `Width` and that of the mask
+//! stream its `/SMask` or stencil `/Mask` names, as a layered scan's text
+//! mask is wider than the colour layer it masks.
+//!
 //! This assumes the image fills the page width, so it over-estimates PPI on
 //! partial-width images.  For routing purposes an over-estimate is safe — it
 //! can only make the prescan more aggressive about flagging GPU candidates,
@@ -202,11 +206,26 @@ impl<'a> ImageScan<'a> {
             );
         let slot = &mut self.filter_counts[filter as usize];
         *slot = slot.saturating_add(1);
-        if let Some(ppi) =
-            positive_u32(dict, b"Width").and_then(|w_px| source_ppi(w_px, self.page_pts_width))
-        {
+        let width = [b"SMask".as_slice(), b"Mask"]
+            .into_iter()
+            .filter_map(|key| self.mask_width(dict, key))
+            .chain(positive_u32(dict, b"Width"))
+            .max();
+        if let Some(ppi) = width.and_then(|w_px| source_ppi(w_px, self.page_pts_width)) {
             self.max_ppi = self.max_ppi.max(ppi);
         }
+    }
+
+    /// The `/Width` of the mask image stream the entry `key` of the image
+    /// dictionary `dict` refers to (`/SMask`, or a stencil `/Mask`); `None`
+    /// for a colour-key array, an entry that is not a reference to a
+    /// stream, or a stream without a positive `/Width`.
+    fn mask_width(&self, dict: &Dictionary, key: &[u8]) -> Option<u32> {
+        let &Object::Reference(id) = dict.get(key)? else {
+            return None;
+        };
+        let object = self.doc.get_object(id).ok()?;
+        positive_u32(&object.as_stream()?.dict, b"Width")
     }
 }
 
@@ -441,6 +460,33 @@ mod tests {
         assert_eq!(scan.filter_counts[ImageFilter::Dct as usize], 2);
         assert!((scan.max_ppi - 144.0).abs() < 1e-3, "got {}", scan.max_ppi);
         assert_eq!(dominant_filter(&scan.filter_counts), Some(ImageFilter::Dct));
+    }
+
+    /// An image's hint is the larger of its own width and that of the mask
+    /// stream its `/Mask` or `/SMask` names; a colour-key `/Mask` has none.
+    #[test]
+    fn the_ppi_hint_takes_the_wider_of_an_image_and_its_mask() {
+        let mask = |w: u32| {
+            format!(
+                "<< /Type /XObject /Subtype /Image /ImageMask true /Width {w} /Height 8 \
+                 /Length 0 >>\nstream\n\nendstream"
+            )
+        };
+        let doc = crate::test_helpers::make_doc_with_objects(&[(4, mask(2448)), (5, mask(306))]);
+        let ppi = |extra: &str| {
+            let mut scan = ImageScan::new(&doc, 612.0);
+            let image = format!("<< /Subtype /Image /Width 612 {extra} >>");
+            let Some(Object::Dictionary(dict)) = pdf::parse_object(image.as_bytes(), &mut 0) else {
+                panic!("image dictionary parses");
+            };
+            scan.image(&dict);
+            scan.max_ppi
+        };
+        assert!((ppi("") - 72.0).abs() < 1e-3);
+        assert!((ppi("/Mask 4 0 R") - 288.0).abs() < 1e-3);
+        assert!((ppi("/SMask 4 0 R") - 288.0).abs() < 1e-3);
+        assert!((ppi("/Mask 5 0 R") - 72.0).abs() < 1e-3);
+        assert!((ppi("/Mask [0 0]") - 72.0).abs() < 1e-3);
     }
 
     #[test]

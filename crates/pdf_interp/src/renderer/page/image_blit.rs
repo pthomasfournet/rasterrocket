@@ -46,12 +46,17 @@ impl PageRenderer<'_> {
 
     /// Count the drawn image in the page diagnostics (presence, filter) and
     /// raise the source-resolution hint to that of its `source_width`
-    /// samples across the page (see [`super::diagnostics::source_ppi`]).
+    /// samples across the page, or of its mask's where the mask is wider
+    /// (see [`super::diagnostics::source_ppi`]).
     fn record_image_diagnostics(&mut self, img: &ImageDescriptor, source_width: u32) {
         self.page.diag.has_images = true;
         let filter_idx = img.filter as usize;
         self.page.filter_counts[filter_idx] = self.page.filter_counts[filter_idx].saturating_add(1);
-        if let Some(ppi) = super::diagnostics::source_ppi(source_width, self.unrotated_width_pts) {
+        let width = img
+            .smask
+            .as_ref()
+            .map_or(source_width, |m| m.width().max(source_width));
+        if let Some(ppi) = super::diagnostics::source_ppi(width, self.unrotated_width_pts) {
             self.page.diag.source_ppi_hint = Some(
                 self.page
                     .diag
