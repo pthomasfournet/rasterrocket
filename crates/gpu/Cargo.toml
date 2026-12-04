@@ -57,7 +57,9 @@ vulkan = ["dep:ash", "dep:gpu-allocator", "dep:libc"]
 d3d12 = ["dep:windows", "dep:serde_json"]
 
 [dependencies]
-cudarc   = { version = "0.19", features = ["cuda-13030"] }
+# The driver API and the PTX type only: the default features add the
+# cuBLAS, cuBLASLt, cuRAND and runtime bindings, which nothing here calls.
+cudarc   = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "fallback-dynamic-loading", "cuda-13030"] }
 color    = { package = "rasterrocket-color", path = "../color" }
 log      = "0.4"
 bytemuck = { workspace = true }
