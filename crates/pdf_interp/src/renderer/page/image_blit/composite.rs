@@ -247,30 +247,33 @@ impl PageRenderer<'_> {
         let mut colours = vec![T::ZERO; span * 3];
         let mut shape = vec![A::ZERO; span];
         // A separable draw's taps are built once per column and once per
-        // row instead of once per pixel.  Without a soft mask, which reads
-        // each pixel's taps, its samples are also blended a row at a time.
+        // row instead of once per pixel, and its samples are blended a row
+        // at a time.
         let separable = grid.separable();
-        let mut row_blend =
-            separable
-                .as_ref()
-                .filter(|_| mask.is_none())
-                .map(|cols| match img.color_space {
-                    ImageColorSpace::Rgb => RowBlend::Rgb(BlendedRows::new(cols)),
-                    ImageColorSpace::Gray | ImageColorSpace::Mask => {
-                        RowBlend::Gray(BlendedRows::new(cols))
-                    }
-                });
+        let mut row_blend = separable.as_ref().map(|cols| match img.color_space {
+            ImageColorSpace::Rgb => RowBlend::Rgb(BlendedRows::new(cols)),
+            ImageColorSpace::Gray | ImageColorSpace::Mask => RowBlend::Gray(BlendedRows::new(cols)),
+        });
+        // The soft mask of a separable draw is blended a row at a time as
+        // well, through the image's columns or, on a separable grid of its
+        // own, through the mask's.
+        let mask_cols = mask.and_then(|m| m.own_columns(grid.x0..grid.x1));
+        let mut mask_rows = mask
+            .zip(separable.as_ref())
+            .and_then(|(m, cols)| m.rows::<A>(cols, mask_cols.as_ref()));
         // The columns of a draw whose samples reach the canvas unchanged
         // where the clip admits a whole row: blended a row at a time
-        // (separable, no soft mask), an image rather than a stencil,
-        // composited by coverage alone (no pipe) and with no transfer
-        // function.  On such a row each column on the image has the maximum
-        // alpha, and the coverage blend of a sample at the maximum alpha is
-        // a copy; a column off the image paints nothing.
+        // (separable), with no soft mask or one blended a row at a time, an
+        // image rather than a stencil, composited by coverage alone (no
+        // pipe) and with no transfer function.  On such a row each column on
+        // the image has the mask's alpha, the maximum without a mask; the
+        // coverage blend of a sample at the maximum alpha is a copy, and at
+        // alpha 0 leaves the pixel; a column off the image paints nothing.
         let stored_columns = separable
             .as_ref()
             .filter(|_| {
                 !stencil
+                    && (mask.is_none() || mask_rows.is_some())
                     && compositor.paint.is_none()
                     && compositor.wide_transfer.is_none()
                     && rgb_transfer.is_none()
@@ -308,13 +311,18 @@ impl PageRenderer<'_> {
                 }
                 _ => RowSamples::PerPixel,
             };
+            let mask_row = mask_rows
+                .as_mut()
+                .and_then(|rows| rows.row(dy, separable_row.and_then(|(_, row)| row)));
             if let Some(cols) = stored_columns.clone()
                 && row_clip.is_full()
+                && (mask.is_none() || mask_row.is_some())
                 && with_canvas!(&mut self.target.canvas, |b| store_row(
                     b,
                     (grid.x0, dy),
                     cols,
-                    samples
+                    samples,
+                    mask_row
                 ))
             {
                 continue;
@@ -347,9 +355,13 @@ impl PageRenderer<'_> {
                     ImageColorSpace::Mask => {
                         A::div_max((A::max_wide() - A::from_sample(gray_at()).wide()) * coverage)
                     }
-                    ImageColorSpace::Rgb | ImageColorSpace::Gray => A::div_max(
-                        mask.map_or(A::MAX, |m| m.alpha_at(dx, dy, &taps)).wide() * coverage,
-                    ),
+                    ImageColorSpace::Rgb | ImageColorSpace::Gray => {
+                        let mask_alpha = mask_row.map_or_else(
+                            || mask.map_or(A::MAX, |m| m.alpha_at(dx, dy, &taps)),
+                            |row| row[col],
+                        );
+                        A::div_max(mask_alpha.wide() * coverage)
+                    }
                 };
                 if alpha == A::ZERO {
                     continue;
@@ -376,40 +388,71 @@ impl PageRenderer<'_> {
 /// Write the samples `cols` of one device row of a draw into row `y` of
 /// `bitmap`, sample `i` at column `x0 + i`, a gray sample as its neutral:
 /// the pixels the coverage blend writes for samples of the maximum alpha.
-/// Columns past the row's end are not written.  Returns `false`, writing
-/// nothing, unless the samples are blended a row at a time and of the
-/// bitmap's depth.
+/// Under `mask`, the alpha of each bounding-box column, a sample is
+/// written where its alpha is the maximum and not where it is 0.  Columns
+/// past the row's end are not written.  Returns `false`, writing nothing,
+/// unless the samples are blended a row at a time and of the bitmap's
+/// depth and every alpha of `mask` over `cols` is 0 or the maximum.
 ///
 /// The bitmap is RGB without an alpha plane, the bitmap of the coverage
 /// blend.
-fn store_row<P: Pixel, T: Sample>(
+fn store_row<P: Pixel, T: Sample, A: Sample>(
     bitmap: &mut Bitmap<P>,
     (x0, y): (u32, u32),
     cols: Range<usize>,
     samples: RowSamples<'_, T>,
+    mask: Option<&[A]>,
 ) -> bool {
     debug_assert!(
         matches!(P::MODE, PixelMode::Rgb8 | PixelMode::Rgb16) && bitmap.alpha_plane().is_none(),
         "rows are stored only on the bitmap of the coverage blend"
     );
+    let mask = mask.map(|m| &m[cols.clone()]);
+    if mask.is_some_and(|m| m.iter().any(|&a| a != A::ZERO && a != A::MAX)) {
+        return false;
+    }
     let (row, _, _) = bitmap.row_planes_mut(y);
     let Some(dst) = row.get_mut((x0 as usize + cols.start) * 3..) else {
         return true;
     };
+    let dst = dst.as_chunks_mut::<3>().0;
     match samples {
         RowSamples::Rgb(rgb) => {
             let Some(src) = P::Sample::same_depth(rgb[cols].as_flattened()) else {
                 return false;
             };
-            let n = dst.len().min(src.len());
-            dst[..n].copy_from_slice(&src[..n]);
+            let src = src.as_chunks::<3>().0;
+            match mask {
+                None => {
+                    let n = dst.len().min(src.len());
+                    dst[..n].copy_from_slice(&src[..n]);
+                }
+                Some(mask) => {
+                    for ((px, s), &a) in dst.iter_mut().zip(src).zip(mask) {
+                        if a == A::MAX {
+                            *px = *s;
+                        }
+                    }
+                }
+            }
         }
         RowSamples::Gray(gray) => {
             let Some(src) = P::Sample::same_depth(gray[cols].as_flattened()) else {
                 return false;
             };
-            for (px, &g) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src) {
-                *px = [g; 3];
+            match mask {
+                None => {
+                    for (px, &g) in dst.iter_mut().zip(src) {
+                        *px = [g; 3];
+                    }
+                }
+                Some(mask) => {
+                    for ((px, &g), &a) in dst.iter_mut().zip(src).zip(mask) {
+                        if a == A::MAX {
+                            *px = [g; 3];
+                        }
+                    }
+                }
             }
         }
         RowSamples::PerPixel => return false,

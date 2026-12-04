@@ -3,8 +3,10 @@
 //! instead.  Each condition of the stored-row selection (no stencil, the
 //! coverage blend, no transfer function at either depth, the columns on
 //! the image, the whole row inside the clip) has a test here that fails
-//! when the condition is dropped; a soft mask and a sample depth other than
-//! the page's leave no row-blended samples of the page's depth to store.
+//! when the condition is dropped; a sample depth other than the page's
+//! leaves no row-blended samples of the page's depth to store.  A row under
+//! a soft mask is stored where each alpha on it is 0 or the maximum (a
+//! bilevel `/Mask`), and composited otherwise.
 
 use pdf::Document;
 
@@ -40,11 +42,13 @@ fn ramp(x: usize, y: usize) -> u8 {
 
 /// Page `(4, 0)` whose resources hold the images `/Im` (5, [`ramp`]),
 /// `/Black` (6, every sample 0), `/Mid` (7, every sample 128), `/Masked`
-/// (8, [`ramp`] under the all-transparent soft mask 9) and `/Wide` (10, the
-/// [`ramp`] as 16-bit samples); the isolated transparency group `/Grp`
-/// (11) drawing `/Im` over its box; and the graphics states `/Half` (a
-/// constant alpha of one half), `/Mul` (`Multiply`) and `/Inv` (a transfer
-/// function inverting its input, 12).
+/// (8, [`ramp`] under the all-transparent soft mask 9), `/Wide` (10, the
+/// [`ramp`] as 16-bit samples), `/Bits` (13, [`ramp`] under the 1-bit
+/// image mask 14 of rows [`MASK_ROWS`]) and `/Dim` (15, every sample 0
+/// under the soft mask 16 of alpha 128); the isolated transparency group
+/// `/Grp` (11) drawing `/Im` over its box; and the graphics states `/Half`
+/// (a constant alpha of one half), `/Mul` (`Multiply`) and `/Inv` (a
+/// transfer function inverting its input, 12).
 fn doc() -> Document {
     const INVERT: &str = "{ 1 exch sub }";
     let ramp_samples: Vec<u8> = (0..8)
@@ -58,7 +62,7 @@ fn doc() -> Document {
         (
             4,
             b"<< /Type /Page /Resources << /XObject << /Im 5 0 R /Black 6 0 R /Mid 7 0 R \
-              /Masked 8 0 R /Wide 10 0 R /Grp 11 0 R >> /ExtGState << /Half << /ca 0.5 >> \
+              /Masked 8 0 R /Wide 10 0 R /Grp 11 0 R /Bits 13 0 R /Dim 15 0 R >> /ExtGState << /Half << /ca 0.5 >> \
               /Mul << /BM /Multiply >> /Inv << /TR 12 0 R >> >> >> >>"
                 .to_vec(),
         ),
@@ -85,7 +89,26 @@ fn doc() -> Document {
             )
             .into_bytes(),
         ),
+        (13, gray_image(8, &ramp_samples, " /Mask 14 0 R")),
+        (
+            14,
+            stream(
+                "/Type /XObject /Subtype /Image /Width 8 /Height 8 /ImageMask true",
+                &MASK_ROWS,
+            ),
+        ),
+        (15, gray_image(8, &[0; 64], " /SMask 16 0 R")),
+        (16, gray_image(8, &[128; 64], "")),
     ])
+}
+
+/// The rows of the 1-bit image mask of `/Bits`, one byte each: a set bit
+/// masks the sample out.
+const MASK_ROWS: [u8; 8] = [0x00, 0xFF, 0xAA, 0x55, 0x0F, 0xF0, 0x81, 0x7E];
+
+/// Whether pixel `(x, y)` of `/Bits` drawn one sample per pixel is painted.
+fn mask_paints(x: usize, y: usize) -> bool {
+    MASK_ROWS[y] & (0x80 >> x) == 0
 }
 
 /// The red channel of `content` on page `(4, 0)` of [`doc`], 8 pixels
@@ -233,4 +256,45 @@ fn consecutive_weighted_taps_blend() {
 fn a_soft_masked_image_row_takes_the_mask() {
     let page = render("q 8 0 0 8 0 0 cm /Masked Do Q");
     assert_each(&page, |_, _, v| v == 255);
+}
+
+/// An image under a bilevel `/Mask`, drawn one sample per pixel: each row
+/// stores the samples the mask admits and keeps the page elsewhere, at
+/// either depth.
+#[test]
+fn a_bilevel_masked_image_row_stores_the_admitted_samples() {
+    let page = render("q 8 0 0 8 0 0 cm /Bits Do Q");
+    assert_each(&page, |x, y, v| {
+        v == if mask_paints(x, y) { ramp(x, y) } else { 255 }
+    });
+    let page = render16("q 8 0 0 8 0 0 cm /Bits Do Q");
+    assert_each(&page, |x, y, v| {
+        v == if mask_paints(x, y) {
+            u16::from(ramp(x, y)) * 257
+        } else {
+            u16::MAX
+        }
+    });
+}
+
+/// A bilevel-masked row the clip crosses composites, as the stored rows
+/// do inside the clip; the columns outside keep the page.
+#[test]
+fn a_bilevel_masked_row_the_clip_crosses_composites() {
+    let page = render("0 0 4.5 8 re W n q 8 0 0 8 0 0 cm /Bits Do Q");
+    assert_each(&page, |x, y, v| {
+        v == if x <= 4 && mask_paints(x, y) {
+            ramp(x, y)
+        } else {
+            255
+        }
+    });
+}
+
+/// A row whose mask alpha lies between 0 and the maximum composites: black
+/// under an alpha of 128 paints a mid gray, not black.
+#[test]
+fn a_partly_transparent_masked_row_composites() {
+    let page = render("q 8 0 0 8 0 0 cm /Dim Do Q");
+    assert_each(&page, |_, _, v| (120..=136).contains(&v));
 }

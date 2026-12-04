@@ -6,6 +6,8 @@
 //! evaluated per pixel.  Either way [`SampleGrid::sample`] yields the taps of
 //! the samples under each pixel centre, or `None` off the image.
 
+use std::ops::Range;
+
 use super::ENTRY_WORDS;
 use super::filter::Filter;
 use super::inverse::{InverseMap, fits_q32, push_entry, split_bounded};
@@ -223,19 +225,7 @@ impl SampleGrid {
     /// otherwise, and for a draw mapped per pixel (its terms past the
     /// tables' range).
     pub(in crate::renderer::page) fn separable(&self) -> Option<SeparableTaps> {
-        let uniform = |table: &[u32], word: usize| {
-            let first = &table[word..word + 2];
-            table
-                .as_chunks::<ENTRY_WORDS>()
-                .0
-                .iter()
-                .all(|e| &e[word..word + 2] == first)
-        };
-        // A draw mapped per pixel is never taken as separable.
-        let GridMap::Tables { cols, rows } = &self.map else {
-            return None;
-        };
-        if !uniform(rows, 0) || !uniform(cols, 2) {
+        if !self.is_separable() {
             return None;
         }
         let cols = (self.x0..self.x1)
@@ -247,11 +237,55 @@ impl SampleGrid {
         Some(SeparableTaps { cols })
     }
 
+    /// Whether the grid's source x is a function of the device column alone
+    /// and its source y of the device row alone (see [`Self::separable`]).
+    fn is_separable(&self) -> bool {
+        let uniform = |table: &[u32], word: usize| {
+            let first = &table[word..word + 2];
+            table
+                .as_chunks::<ENTRY_WORDS>()
+                .0
+                .iter()
+                .all(|e| &e[word..word + 2] == first)
+        };
+        // A draw mapped per pixel is never taken as separable.
+        let GridMap::Tables { cols, rows } = &self.map else {
+            return false;
+        };
+        uniform(rows, 0) && uniform(cols, 2)
+    }
+
     /// The y taps of bounding-box row `dy` of a separable grid (see
     /// [`Self::separable`]), or `None` when its source y lies off the image.
     pub(in crate::renderer::page) fn row_taps(&self, dy: u32) -> Option<AxisTaps> {
         let (_, y) = self.coord(self.x0, dy);
         on_axis(y.0, self.img_h).then(|| axis_taps(y.0, y.1, self.img_h, self.filter.y))
+    }
+
+    /// The x taps of [`Self::sample_clamped`] at each device column in
+    /// `columns`, which may lie outside the bounding box, for a separable
+    /// grid; `None` for any other.  Every column has taps.
+    pub(in crate::renderer::page) fn clamped_columns(
+        &self,
+        columns: Range<u32>,
+    ) -> Option<SeparableTaps> {
+        if !self.is_separable() {
+            return None;
+        }
+        let cols = columns
+            .map(|dx| {
+                let (x, _) = self.coord(dx.clamp(self.x0, self.x1 - 1), self.y0);
+                Some(axis_taps(x.0, x.1, self.img_w, self.filter.x))
+            })
+            .collect();
+        Some(SeparableTaps { cols })
+    }
+
+    /// The y taps of [`Self::sample_clamped`] at device row `dy` of a
+    /// separable grid (see [`Self::clamped_columns`]).
+    pub(in crate::renderer::page) fn clamped_row_taps(&self, dy: u32) -> AxisTaps {
+        let (_, y) = self.coord(self.x0, dy.clamp(self.y0, self.y1 - 1));
+        axis_taps(y.0, y.1, self.img_h, self.filter.y)
     }
 
     /// Source taps for device pixel `(dx, dy)`, clamped onto the image.

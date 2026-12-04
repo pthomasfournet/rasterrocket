@@ -4,11 +4,13 @@
 //! mask around its own centre, through the image's taps when the mask shares
 //! the image's grid and filter, and through a grid of its own otherwise.
 
+use std::ops::Range;
+
 use color::{Sample, SampleDepth};
 
 use super::filter::Filter;
 use super::grid::{GridView, SampleGrid};
-use super::taps::{Taps, sample_bytes};
+use super::taps::{AxisTaps, BlendedRows, SeparableTaps, Taps, sample_bytes};
 use crate::renderer::gstate::Ctm;
 use crate::resources::SoftMask;
 
@@ -93,6 +95,129 @@ impl<'a> MaskSampler<'a> {
         let [alpha] = taps.blend_px(|x, y| sample_bytes::<u8, 1>(self.alpha, self.width, 1, x, y));
         S::from_u8(alpha)
     }
+
+    /// The x taps of the mask's own grid at device columns `columns`, as
+    /// [`Self::alpha_at`] reads them, when the mask has a separable grid of
+    /// its own; `None` otherwise.
+    pub(in crate::renderer::page) fn own_columns(
+        &self,
+        columns: Range<u32>,
+    ) -> Option<SeparableTaps> {
+        self.grid.as_ref()?.clamped_columns(columns)
+    }
+
+    /// The alpha of a separable image draw a device row at a time (see
+    /// [`MaskRows`]): `image_cols` are the image's columns, `own_cols`
+    /// [`Self::own_columns`] over the same device columns.  `None` when the
+    /// mask has a grid of its own that is not separable.
+    pub(in crate::renderer::page) fn rows<A: Sample>(
+        &'a self,
+        image_cols: &'a SeparableTaps,
+        own_cols: Option<&'a SeparableTaps>,
+    ) -> Option<MaskRows<'a, A>> {
+        let cols = match self.grid {
+            None => image_cols,
+            Some(_) => own_cols?,
+        };
+        let blend = self
+            .alpha16
+            .filter(|_| A::DEPTH == SampleDepth::Sixteen)
+            .map_or_else(
+                || MaskBlend::Narrow(BlendedRows::new(cols)),
+                |alpha16| MaskBlend::Wide(BlendedRows::new(cols), alpha16),
+            );
+        Some(MaskRows {
+            sampler: self,
+            blend,
+            unit: cols.unit_columns(),
+            out: vec![A::ZERO; cols.cols.len()],
+        })
+    }
+}
+
+/// The alpha [`MaskSampler::alpha_at`] gives a separable image draw, a
+/// device row at a time: the mask's samples are blended a row at a time
+/// through the image's column taps, or through those of the mask's own
+/// separable grid, with [`BlendedRows`], whose arithmetic is
+/// [`Taps::blend_px`]'s.  Where each column reads one mask column alone,
+/// consecutive from the first, and the row one mask row alone, the row's
+/// alpha is that run of the mask's samples: the blend of a single sample at
+/// full weight is the sample.
+pub(in crate::renderer::page) struct MaskRows<'a, A: Sample> {
+    sampler: &'a MaskSampler<'a>,
+    blend: MaskBlend<'a>,
+    /// The mask column bounding-box column 0 reads when column `i` reads
+    /// mask column `start + i` alone (see [`SeparableTaps::unit_columns`]).
+    unit: Option<u32>,
+    /// The alpha of the last device row, one per bounding-box column.
+    out: Vec<A>,
+}
+
+/// The row blend of a mask's 8-bit alpha, or of its 16-bit alpha for
+/// 16-bit samples.
+enum MaskBlend<'a> {
+    Narrow(BlendedRows<'a, 1, u8>),
+    Wide(BlendedRows<'a, 1, u16>, &'a [u16]),
+}
+
+impl<A: Sample> MaskRows<'_, A> {
+    /// The alpha at each bounding-box column of device row `dy`, whose
+    /// image y taps are `image_row`, as [`MaskSampler::alpha_at`] gives it
+    /// at each column the image covers; `None` when the row's source y lies
+    /// off the image and the mask shares the image's grid.
+    pub(in crate::renderer::page) fn row(
+        &mut self,
+        dy: u32,
+        image_row: Option<AxisTaps>,
+    ) -> Option<&[A]> {
+        let sampler = self.sampler;
+        let row = match &sampler.grid {
+            None => image_row?,
+            Some(grid) => grid.clamped_row_taps(dy),
+        };
+        let width = sampler.width;
+        if let (Some(x), ([y, _], 0)) = (self.unit, row) {
+            let at = y as usize * width + x as usize;
+            let run = at..at + self.out.len();
+            match &self.blend {
+                MaskBlend::Narrow(_) => {
+                    if let Some(alpha) = sampler.alpha.get(run) {
+                        for (o, &a) in self.out.iter_mut().zip(alpha) {
+                            *o = A::from_u8(a);
+                        }
+                        return Some(&self.out);
+                    }
+                }
+                MaskBlend::Wide(_, alpha16) => {
+                    if let Some(alpha) = alpha16.get(run) {
+                        for (o, &a) in self.out.iter_mut().zip(alpha) {
+                            *o = A::from_sample(a);
+                        }
+                        return Some(&self.out);
+                    }
+                }
+            }
+        }
+        match &mut self.blend {
+            MaskBlend::Narrow(rows) => {
+                let alpha = sampler.alpha;
+                let blended =
+                    rows.blend_row(row, |x, y| sample_bytes::<u8, 1>(alpha, width, 1, x, y));
+                for (o, &[a]) in self.out.iter_mut().zip(blended) {
+                    *o = A::from_u8(a);
+                }
+            }
+            MaskBlend::Wide(rows, alpha16) => {
+                let alpha16 = *alpha16;
+                let blended =
+                    rows.blend_row(row, |x, y| sample_bytes::<u16, 1>(alpha16, width, 1, x, y));
+                for (o, &[a]) in self.out.iter_mut().zip(blended) {
+                    *o = A::from_sample(a);
+                }
+            }
+        }
+        Some(&self.out)
+    }
 }
 
 #[cfg(test)]
@@ -132,6 +257,174 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every device row [`MaskRows`] gives equals [`MaskSampler::alpha_at`]
+    /// at each column the image covers, for `mask` under the image drawn
+    /// through `img_ctm` and the mask through `mask_ctm`; whether the rows
+    /// are runs of the mask.
+    fn rows_match_per_pixel<A: Sample + std::fmt::Debug>(
+        mask: &SoftMask,
+        (img_w, img_h): (u32, u32),
+        img_ctm: &Ctm,
+        mask_ctm: &Ctm,
+        own_grid: bool,
+    ) -> bool {
+        let view = GridView::whole(120, 90);
+        let filter = Filter::for_draw(img_ctm, img_w, img_h, true);
+        let grid = SampleGrid::new(img_ctm, view, img_w, img_h, filter).expect("grid");
+        let sampler =
+            MaskSampler::new(mask, mask_ctm, img_ctm, filter, view, img_w, img_h).expect("sampler");
+        assert_eq!(sampler.grid.is_some(), own_grid);
+        let cols = grid.separable().expect("separable");
+        let own = sampler.own_columns(grid.x0..grid.x1);
+        let mut rows = sampler.rows::<A>(&cols, own.as_ref()).expect("rows");
+        let mut covered = 0;
+        for dy in grid.y0..grid.y1 {
+            let row_taps = grid.row_taps(dy);
+            let Some(alpha) = rows.row(dy, row_taps) else {
+                assert!(row_taps.is_none());
+                continue;
+            };
+            for (col, dx) in (0..).zip(grid.x0..grid.x1) {
+                let Some(taps) = row_taps.and_then(|r| cols.taps(col, r)) else {
+                    continue;
+                };
+                assert_eq!(
+                    alpha[col],
+                    sampler.alpha_at::<A>(dx, dy, &taps),
+                    "pixel ({dx}, {dy})"
+                );
+                covered += 1;
+            }
+        }
+        assert!(covered > 100, "degenerate test geometry");
+        rows.unit.is_some()
+    }
+
+    fn bilevel(w: u32, h: u32) -> Vec<u8> {
+        (0..w * h)
+            .map(|i| if (i * 7 + i / w * 3) % 5 < 2 { 0 } else { 0xFF })
+            .collect()
+    }
+
+    /// The row path equals the per-pixel one for a mask on the image's
+    /// grid, a coarser and a finer mask on grids of their own, a mask drawn
+    /// flipped and offset, at 8 bits and from a 16-bit alpha.
+    #[test]
+    fn mask_rows_match_alpha_at() {
+        let ctm = [100.0, 0.0, 0.0, 70.0, 7.3, 9.6];
+        let shared = SoftMask::new(41, 29, bilevel(41, 29)).expect("mask");
+        assert!(!rows_match_per_pixel::<u8>(
+            &shared,
+            (41, 29),
+            &ctm,
+            &ctm,
+            false
+        ));
+        assert!(!rows_match_per_pixel::<u16>(
+            &shared,
+            (41, 29),
+            &ctm,
+            &ctm,
+            false
+        ));
+        for (w, h) in [(13, 9), (203, 151)] {
+            let own = SoftMask::new(w, h, bilevel(w, h)).expect("mask");
+            assert!(!rows_match_per_pixel::<u8>(
+                &own,
+                (41, 29),
+                &ctm,
+                &ctm,
+                true
+            ));
+            let flipped = [-90.0, 0.0, 0.0, -60.0, 104.1, 75.2];
+            assert!(!rows_match_per_pixel::<u8>(
+                &own,
+                (41, 29),
+                &ctm,
+                &flipped,
+                true
+            ));
+        }
+        let wide: Vec<u16> = (0..41 * 29u32)
+            .map(|i| u16::try_from(i * 977 % 65_536).unwrap())
+            .collect();
+        let deep = SoftMask::new16(41, 29, wide).expect("mask");
+        assert!(!rows_match_per_pixel::<u16>(
+            &deep,
+            (41, 29),
+            &ctm,
+            &ctm,
+            false
+        ));
+        assert!(!rows_match_per_pixel::<u8>(
+            &deep,
+            (41, 29),
+            &ctm,
+            &ctm,
+            false
+        ));
+        assert!(!rows_match_per_pixel::<u16>(
+            &deep,
+            (20, 30),
+            &ctm,
+            &ctm,
+            true
+        ));
+        // One mask sample per device pixel: the rows are runs of the mask.
+        let unit = [41.0, 0.0, 0.0, 29.0, 10.0, 20.0];
+        assert!(rows_match_per_pixel::<u8>(
+            &shared,
+            (41, 29),
+            &unit,
+            &unit,
+            false
+        ));
+        assert!(rows_match_per_pixel::<u16>(
+            &shared,
+            (41, 29),
+            &unit,
+            &unit,
+            false
+        ));
+        assert!(rows_match_per_pixel::<u16>(
+            &deep,
+            (41, 29),
+            &unit,
+            &unit,
+            false
+        ));
+        assert!(rows_match_per_pixel::<u8>(
+            &shared,
+            (20, 15),
+            &unit,
+            &unit,
+            true
+        ));
+        assert!(rows_match_per_pixel::<u16>(
+            &deep,
+            (20, 15),
+            &unit,
+            &unit,
+            true
+        ));
+    }
+
+    /// A mask on a grid of its own that is not separable has no row path.
+    #[test]
+    fn rotated_own_mask_has_no_rows() {
+        let ctm = [100.0, 0.0, 0.0, 70.0, 7.3, 9.6];
+        let rotated = [60.0, 25.0, -25.0, 60.0, 50.0, 10.0];
+        let view = GridView::whole(120, 90);
+        let filter = Filter::for_draw(&ctm, 41, 29, true);
+        let grid = SampleGrid::new(&ctm, view, 41, 29, filter).expect("grid");
+        let mask = SoftMask::new(13, 9, bilevel(13, 9)).expect("mask");
+        let sampler =
+            MaskSampler::new(&mask, &rotated, &ctm, filter, view, 41, 29).expect("sampler");
+        let cols = grid.separable().expect("separable");
+        assert!(sampler.own_columns(grid.x0..grid.x1).is_none());
+        assert!(sampler.rows::<u8>(&cols, None).is_none());
     }
 
     /// A mask on the image's grid is indexed by the image sample itself.
