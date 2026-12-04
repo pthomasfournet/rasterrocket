@@ -136,20 +136,8 @@ fn into_rgb8_impl<S: Simd>(
         .zip(s2.as_chunks::<16>().0)
         .zip(head.as_chunks_mut::<{ 16 * 3 }>().0)
     {
-        // Written out rather than through `array::map` / `array::from_fn`:
-        // their closures run inside `core` functions compiled without this
-        // level's target features, where the vector operations do not inline.
-        let half = |at: usize| {
-            inverse_chunk(
-                simd,
-                pending,
-                f32x8::from_slice(simd, &y0[at..at + 8]),
-                f32x8::from_slice(simd, &y1[at..at + 8]),
-                f32x8::from_slice(simd, &y2[at..at + 8]),
-            )
-        };
-        let [r0, g0, b0] = half(0);
-        let [r1, g1, b1] = half(8);
+        let [r0, g0, b0] = inverse_half(simd, pending, [y0, y1, y2], 0);
+        let [r1, g1, b1] = inverse_half(simd, pending, [y0, y1, y2], 8);
         let r = math::join16([r0, r1]);
         let g = math::join16([g0, g1]);
         let b = math::join16([b0, b1]);
@@ -186,6 +174,28 @@ fn into_rgb8_impl<S: Simd>(
             ];
         }
     }
+}
+
+/// [`inverse_chunk`] of the eight samples from `at` of each of the three
+/// sixteen-sample blocks.
+///
+/// A function rather than a closure: a closure is compiled without the
+/// target features of the function it is inlined into, so the vector
+/// operations it calls would stay out of line.
+#[inline(always)]
+fn inverse_half<S: Simd>(
+    simd: S,
+    pending: PendingMct,
+    [y0, y1, y2]: [&[f32; 16]; 3],
+    at: usize,
+) -> [f32x8<S>; 3] {
+    inverse_chunk(
+        simd,
+        pending,
+        f32x8::from_slice(simd, &y0[at..at + 8]),
+        f32x8::from_slice(simd, &y1[at..at + 8]),
+        f32x8::from_slice(simd, &y2[at..at + 8]),
+    )
 }
 
 /// The inverse MCT of one chunk of eight samples per component, plus the DC

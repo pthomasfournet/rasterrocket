@@ -94,8 +94,8 @@ fn shifted_u8_impl<S: Simd>(simd: S, samples: &[f32], offset: f32, out: &mut [u8
         .iter()
         .zip(out.as_chunks_mut::<16>().0)
     {
-        // Not `array::map`: its closure runs inside a `core` function
-        // compiled without this level's target features.
+        // No closure (`array::map`): a closure is compiled without this
+        // level's target features, so its vector operations stay out of line.
         let shifted = crate::math::join16([
             f32x8::from_slice(simd, &block[..8]) + offset,
             f32x8::from_slice(simd, &block[8..]) + offset,

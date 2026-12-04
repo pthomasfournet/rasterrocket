@@ -195,6 +195,16 @@ bitplane passes are about half the instructions).
   1.729 T → 1.645 T user cycles (−4.9 %), 2.579 T → 2.518 T
   instructions (−2.4 %), fewest of three runs; output checksum unchanged.
 
+- `math.rs` (`to_u8`), `j2c/mct.rs` (`into_rgb8_impl`): the closures that
+  converted eight samples to bytes and inverted eight samples of each
+  component are `#[inline(always)]` functions (`to_u16`, `inverse_half`).
+  A closure is compiled without the target features of the function it is
+  inlined into, so the vector operations it called stayed out of line; the
+  previous entry's direct calls still went through one. Same operations in
+  the same order, output unchanged. Same machine and core, `decode_u8` of
+  the 1 152 codestreams once: 612.2 G → 489.3 G user cycles (−20.1 %),
+  956.9 G → 771.9 G instructions (−19.3 %), fewest of three runs.
+
 ## Truncation report
 
 - `j2c/tile.rs`, `j2c/decode.rs`: `DecoderContext::completeness` reports,
