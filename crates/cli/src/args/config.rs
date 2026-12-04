@@ -235,6 +235,9 @@ impl Config {
         if flags.cmyk() {
             params = params.with_cmyk();
         }
+        if flags.draft_jpeg {
+            params = params.with_jpeg_draft(pdf_raster::JpegDraft::Scaled);
+        }
         params
     }
 

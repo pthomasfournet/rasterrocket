@@ -462,6 +462,14 @@ pub(crate) struct Args {
     #[arg(long = "text-layers-only")]
     pub text_layers_only: bool,
 
+    /// Decode JPEG images approximately where it saves work (default
+    /// off): a JPEG drawn at half, a quarter or an eighth of its size or
+    /// less is decoded at that size, each sample the mean of the samples
+    /// it stands for.  Pixels change, slightly (meant for OCR and
+    /// previews).  PDF input only.
+    #[arg(long = "draft-jpeg")]
+    pub draft_jpeg: bool,
+
     /// Do not draw annotations (form fields, comments, stamps and other
     /// PDF annotations); render the page content alone.
     #[arg(long = "hide-annotations")]
@@ -2415,6 +2423,20 @@ mod page_list_tests {
                 "--rotate {bad}"
             );
         }
+    }
+
+    #[test]
+    fn draft_jpeg_flag_reaches_render_params() {
+        use pdf_raster::JpegDraft;
+        let params = |flags: &[&str]| {
+            config_with(flags)
+                .render_params(pdf_raster::BackendPolicy::CpuOnly)
+                .jpeg_draft
+        };
+        assert_eq!(params(&[]), JpegDraft::Exact);
+        assert_eq!(params(&["--gray"]), JpegDraft::Exact);
+        assert_eq!(params(&["--draft-jpeg"]), JpegDraft::Scaled);
+        assert_eq!(params(&["--draft-jpeg", "--gray"]), JpegDraft::Scaled);
     }
 
     #[test]

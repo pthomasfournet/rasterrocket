@@ -397,6 +397,7 @@ mod tests {
                 filter: ImageFilter::Dct,
             },
             source_width: 8,
+            source_height: 8,
             interpolate: false,
             own_soft_mask: false,
             partial: None,

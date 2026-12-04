@@ -9,6 +9,8 @@ use crate::resources::image::error::{Codec, DecodeError};
 #[cfg(test)]
 mod color_transform_tests;
 #[cfg(test)]
+mod draft_tests;
+#[cfg(test)]
 mod repair_tests;
 mod stream;
 
@@ -22,6 +24,28 @@ use gpu::cache::{
 
 // ── DCTDecode (JPEG) ──────────────────────────────────────────────────────────
 
+/// The fraction of its size a `DCTDecode` image of `width × height`
+/// samples is decoded at, under a draft, for a draw over `draw_size`
+/// device pixels, as its denominator: the largest of 8, 4 and 2 that
+/// divides both dimensions and leaves the image no smaller than the draw
+/// along either axis, else 1.  A dimension the denominator does not divide
+/// would leave a last column or row that averages the frame's padding.
+pub(crate) fn dct_scale_denominator(width: u32, height: u32, draw_size: Option<(u32, u32)>) -> u8 {
+    let Some((draw_w, draw_h)) = draw_size else {
+        return 1;
+    };
+    [8_u8, 4, 2]
+        .into_iter()
+        .find(|&d| {
+            let d = u32::from(d);
+            width.is_multiple_of(d)
+                && height.is_multiple_of(d)
+                && width / d >= draw_w
+                && height / d >= draw_h
+        })
+        .unwrap_or(1)
+}
+
 /// Decode a `DCTDecode` (JPEG) stream.
 ///
 /// `pdf_w` and `pdf_h` from the PDF stream dict are used only for a size sanity
@@ -32,6 +56,13 @@ use gpu::cache::{
 /// them: an Adobe JPEG that stores inverted ink carries `/Decode [1 0 1 0 1
 /// 0 1 0]`, which the colour conversion applies, so no inversion is implied
 /// by the JPEG itself.  A YCCK stream is converted to CMYK here.
+///
+/// `reduce_for`, the device-pixel extent of the draw under a
+/// [`JpegDraft`](crate::resources::image::JpegDraft) that allows it, asks,
+/// on the CPU, for a decode at a fraction of the frame's size when the
+/// frame has the dictionary's dimensions (see [`dct_scale_denominator`]).
+/// Such a decode is neither looked up in nor kept by the device image
+/// cache.
 ///
 /// `color_transform` is the `/ColorTransform` entry of the filter's
 /// parameters ([`color_transform`]).  A stream with an Adobe APP14 segment
@@ -71,6 +102,7 @@ pub(in crate::resources::image) fn decode_dct(
     )]
     ctx: &mut crate::resources::image::ImageDecodeCtx<'_>,
     color_transform: Option<bool>,
+    reduce_for: Option<(u32, u32)>,
     #[cfg(feature = "cache")] cache_ctx: Option<&DctCacheCtx<'_>>,
 ) -> Result<Samples, DecodeError> {
     use zune_core::bytestream::ZCursor;
@@ -95,8 +127,15 @@ pub(in crate::resources::image) fn decode_dct(
         jpeg_sof(data).is_some_and(|sof| forced_input(sof.components, transform).is_some())
     });
 
+    // The denominator of the decode's scale: the frame's dimensions must
+    // be the dictionary's, which every draw of the image shares.
+    let denominator = jpeg_sof(data)
+        .filter(|sof| (u32::from(sof.width), u32::from(sof.height)) == (pdf_w, pdf_h))
+        .map_or(1, |_| dct_scale_denominator(pdf_w, pdf_h, reduce_for));
+
     #[cfg(feature = "cache")]
-    let cache_ctx = cache_ctx.filter(|ctx| !host_only && !ctx.draw_reduces(data));
+    let cache_ctx =
+        cache_ctx.filter(|ctx| !host_only && denominator == 1 && !ctx.draw_reduces(data));
 
     // Device-image-cache fast path: if a cache is wired in and the encoded
     // bytes are already cached (cross-document content-hash dedup),
@@ -222,6 +261,7 @@ pub(in crate::resources::image) fn decode_dct(
         .set_strict_mode(false);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
     decoder.set_max_coefficient_bytes(usize::try_from(coefficient_budget).unwrap_or(usize::MAX));
+    decoder.set_scale_denominator(denominator);
 
     // The decoder resolves the input colour space from the headers; with no
     // Adobe APP14 segment, `/ColorTransform` may replace it.
@@ -262,11 +302,11 @@ pub(in crate::resources::image) fn decode_dct(
         ycck_to_adobe_cmyk(&mut pixels);
     }
 
-    let jpeg_info = decoder
-        .info()
+    // The decoded size: the frame's, or a fraction of it.
+    let (jw, jh) = decoder
+        .scaled_dimensions()
+        .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
         .ok_or_else(|| DecodeError::codec(Codec::Dct, "JPEG info unavailable after decode"))?;
-    let jw = u32::from(jpeg_info.width);
-    let jh = u32::from(jpeg_info.height);
 
     if jw == 0 || jh == 0 {
         return Err(DecodeError::codec(
@@ -291,9 +331,11 @@ pub(in crate::resources::image) fn decode_dct(
         ));
     }
 
-    if jw != pdf_w || jh != pdf_h {
+    if (u32::from(sof.width), u32::from(sof.height)) != (pdf_w, pdf_h) {
         log::debug!(
-            "image: DCTDecode: PDF dict says {pdf_w}×{pdf_h}, JPEG reports {jw}×{jh} — using JPEG dims"
+            "image: DCTDecode: PDF dict says {pdf_w}×{pdf_h}, JPEG reports {}×{} — using JPEG dims",
+            sof.width,
+            sof.height
         );
     }
 

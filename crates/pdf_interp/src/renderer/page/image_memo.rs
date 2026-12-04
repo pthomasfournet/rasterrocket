@@ -157,7 +157,7 @@ impl ImageMemo {
         tints: KeptTints,
     ) -> Option<Arc<DecodedImage>> {
         let entry = self.entries.get(&key)?;
-        document_images::serves(&entry.image, entry.draw_size, draw_size, tints)
+        document_images::serves(&entry.image, key.draft, entry.draw_size, draw_size, tints)
             .then(|| Arc::clone(&entry.image))
     }
 
@@ -258,6 +258,7 @@ mod tests {
         id: (5, 0),
         context: None,
         target: crate::ColourTarget::SRGB,
+        draft: crate::resources::image::JpegDraft::Exact,
     };
 
     fn memo(budget: usize) -> ImageMemo {

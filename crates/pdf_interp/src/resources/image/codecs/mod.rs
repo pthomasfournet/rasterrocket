@@ -14,6 +14,7 @@ mod jpx;
 pub(super) use ccitt::decode_ccitt;
 #[cfg(feature = "cache")]
 pub(super) use dct::DctCacheCtx;
+pub(crate) use dct::dct_scale_denominator;
 pub(super) use dct::{color_transform as dct_color_transform, decode_dct};
 pub(super) use jbig2::decode_jbig2;
 #[cfg(feature = "nvjpeg2k")]

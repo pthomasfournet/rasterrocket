@@ -95,6 +95,7 @@ impl PageRenderer<'_> {
             context: self.default_spaces_context(),
             depth: self.target.canvas.kind().depth(),
             target: self.painting_target(self.stream.resources.xobject_intent(name)),
+            draft: self.jpeg_draft,
         });
         let Some(key) = key else {
             let (resolution, _) = self.decode_image_xobject(name, draw_size);
@@ -178,7 +179,14 @@ impl PageRenderer<'_> {
             Outcome::Image {
                 image,
                 draw_size: made,
-            } if document_images::serves(&image, made, draw_size, self.keeps_tints()) => {
+            } if document_images::serves(
+                &image,
+                key.draft,
+                made,
+                draw_size,
+                self.keeps_tints(),
+            ) =>
+            {
                 if let Some(reason) = &image.partial {
                     self.record_partial_image(Some(name), reason.clone());
                 }
@@ -278,6 +286,7 @@ impl PageRenderer<'_> {
             keep_tints,
             target,
             depth: self.target.canvas.kind().depth(),
+            jpeg_draft: self.jpeg_draft,
         };
         let resolution = self.stream.resources.image(request, &mut ctx);
         #[cfg(feature = "gpu-icc")]

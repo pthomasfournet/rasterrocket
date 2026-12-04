@@ -136,6 +136,7 @@ pub fn resolve_image(
     ImageResolution::Ok(DecodedImage {
         image: img,
         source_width: w,
+        source_height: h,
         interpolate: dict.bool(b"Interpolate").unwrap_or(false),
         own_soft_mask: matches!(smask_entry, Some(Object::Reference(_))),
         partial,
@@ -218,6 +219,10 @@ pub(crate) fn decode_text_layer(
             .i64(b"Width")
             .and_then(|w| u32::try_from(w).ok())
             .unwrap_or(image.width),
+        source_height: dict
+            .i64(b"Height")
+            .and_then(|h| u32::try_from(h).ok())
+            .unwrap_or(image.height),
         image,
         interpolate: dict.bool(b"Interpolate").unwrap_or(false),
         own_soft_mask: false,

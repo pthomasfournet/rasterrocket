@@ -184,7 +184,8 @@ fn reject_rgb_profile(session: &RasterSession) -> Result<(), RasterError> {
 /// [`depth`](RasterOptions::depth), [`deskew`](RasterOptions::deskew),
 /// [`intent`](RasterOptions::intent),
 /// [`black_point_compensation`](RasterOptions::black_point_compensation),
-/// [`preserve_black`](RasterOptions::preserve_black) and
+/// [`preserve_black`](RasterOptions::preserve_black),
+/// [`draft_jpeg`](RasterOptions::draft_jpeg) and
 /// [`cancel`](RasterOptions::cancel);
 /// [`transparent_background`](RasterOptions::transparent_background) is
 /// [`render_page_rgba`]'s.
@@ -214,6 +215,7 @@ pub fn render_page_gray(
     params.intent = opts.intent;
     params.black_point_compensation = opts.black_point_compensation;
     params.preserve_black = opts.preserve_black;
+    params.jpeg_draft = jpeg_draft(opts);
     let (canvas, diagnostics) = render_page_canvas_with_geom(
         session,
         page_num,
@@ -241,6 +243,16 @@ pub fn render_page_gray(
             RenderedPage { skew, ..page }
         }
     })
+}
+
+/// The JPEG draft of a page rendered under `opts`
+/// ([`RasterOptions::draft_jpeg`]).
+pub(crate) const fn jpeg_draft(opts: &RasterOptions) -> crate::JpegDraft {
+    if opts.draft_jpeg {
+        crate::JpegDraft::Scaled
+    } else {
+        crate::JpegDraft::Exact
+    }
 }
 
 /// A gray page at the depth it was rendered at.
@@ -273,7 +285,8 @@ fn deskewed<P: crate::deskew::DeskewPixel>(
 /// Of `opts`, only the per-page fields apply: [`dpi`](RasterOptions::dpi),
 /// [`depth`](RasterOptions::depth), [`intent`](RasterOptions::intent),
 /// [`black_point_compensation`](RasterOptions::black_point_compensation),
-/// [`preserve_black`](RasterOptions::preserve_black) and
+/// [`preserve_black`](RasterOptions::preserve_black),
+/// [`draft_jpeg`](RasterOptions::draft_jpeg) and
 /// [`cancel`](RasterOptions::cancel); [`deskew`](RasterOptions::deskew) is
 /// refused.
 ///
@@ -368,6 +381,7 @@ fn render_transparent(
     params.intent = opts.intent;
     params.black_point_compensation = opts.black_point_compensation;
     params.preserve_black = opts.preserve_black;
+    params.jpeg_draft = jpeg_draft(opts);
     render_page_canvas_with_geom(
         session,
         page_num,
@@ -388,7 +402,8 @@ fn render_transparent(
 /// Of `opts`, only [`dpi`](RasterOptions::dpi),
 /// [`depth`](RasterOptions::depth), [`intent`](RasterOptions::intent),
 /// [`black_point_compensation`](RasterOptions::black_point_compensation),
-/// [`preserve_black`](RasterOptions::preserve_black) and
+/// [`preserve_black`](RasterOptions::preserve_black),
+/// [`draft_jpeg`](RasterOptions::draft_jpeg) and
 /// [`cancel`](RasterOptions::cancel) apply.
 ///
 /// # Errors
@@ -416,6 +431,7 @@ pub fn render_page_cmyk(
     params.intent = opts.intent;
     params.black_point_compensation = opts.black_point_compensation;
     params.preserve_black = opts.preserve_black;
+    params.jpeg_draft = jpeg_draft(opts);
     let (canvas, diagnostics) = render_page_canvas_with_geom(
         session,
         page_num,
@@ -918,6 +934,7 @@ impl<'a> PageJob<'a> {
         }
         renderer.set_antialias(session.text_antialias, session.vector_antialias);
         renderer.set_text_layers_only(session.text_layers_only);
+        renderer.set_jpeg_draft(self.params.jpeg_draft);
         renderer.set_document_fonts(Arc::clone(&session.fonts));
         renderer.set_document_images(Arc::clone(&session.images));
         renderer.set_optional_content(Arc::clone(&session.optional_content));

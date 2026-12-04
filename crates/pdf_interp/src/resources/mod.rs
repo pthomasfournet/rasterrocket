@@ -37,7 +37,7 @@ pub use font::{BaseEncoding, FontDescriptor, PdfFontKind, resolve_font};
 pub use gpu::nvjpeg::NvJpegDecoder;
 pub use image::{
     DecodedImage, IMAGE_FILTER_COUNT, ImageColorSpace, ImageDescriptor, ImageFilter, ImageRequest,
-    ImageResolution, ImageTints, SoftMask, TintData, resolve_image,
+    ImageResolution, ImageTints, JpegDraft, SoftMask, TintData, resolve_image,
 };
 pub use page_resources::{
     FormXObject, PageResources, ResourceIdentity, ResourceKey, ShadingPattern,

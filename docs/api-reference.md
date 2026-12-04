@@ -204,9 +204,12 @@ pub struct RenderParams {
     pub black_point_compensation: bool,  // false
     pub preserve_black: Option<PreserveBlack>, // None = colorimetric CMYK → CMYK
     pub color: ColorModel,               // Rgb (default) or Cmyk
+    pub jpeg_draft: JpegDraft,           // Exact (default) or Scaled
 }
 #[non_exhaustive]
 pub enum ColorModel { Rgb, Cmyk }
+#[non_exhaustive]
+pub enum JpegDraft { Exact, Scaled }
 impl RenderParams {
     pub const fn new(scale: f64) -> Self                     // same scale on both axes
     pub const fn new_xy(scale_x: f64, scale_y: f64) -> Self  // non-square pixels
@@ -219,6 +222,7 @@ impl RenderParams {
     pub const fn with_black_point_compensation(self) -> Self
     pub const fn with_preserve_black(self, mode: PreserveBlack) -> Self
     pub const fn with_cmyk(self) -> Self
+    pub const fn with_jpeg_draft(self, draft: JpegDraft) -> Self
     pub const fn with_band_rows(self, rows: NonZeroU32) -> Self
     pub const fn canvas_layout(&self) -> CanvasLayout  // a page without group or overprint preview
 }
@@ -308,6 +312,8 @@ pub struct IntentSet { /* a set of RenderingIntent */ }      // contains, is_emp
 ```
 
 Renders the page (or `params.region`) as horizontal bands of whole rows from the top, handing each to `sink` in order, so a page larger than memory is drawn a band at a time. Stacked, the bands are the bitmap `render_page_rgb_with` returns for the same `params`, byte for byte. A band holds `params.band_rows` rows (`RenderParams::with_band_rows`), else as many as `SessionConfig::band_bytes` hold. The content is parsed once and executed per band; the bands share the page's decoded images, forms, shadings and tiling cells, its tint budget, its spot-ink slots and its diagnostics, and each has its own operator budget and deadline. A page of one band renders as `render_page_rgb_with` does (on the GPU page device when the session has one); several bands render on the CPU. The byte budget bounds the page the bands make up. Errors are `render_page_rgb_with`'s as `BandError::Raster` (under `strict`, an image failure fails the band where it is met), or the sink's as `BandError::Sink`, after which no band is rendered.
+
+**Draft JPEG decoding.** `RenderParams::with_jpeg_draft(JpegDraft::Scaled)` (`RasterOptions::draft_jpeg = true` for `raster_pdf`, `render_channel` and `PageBuffer`) decodes a JPEG (`DCTDecode`) image drawn at 1/2, 1/4 or 1/8 of its pixel size or less along both axes at that fraction of its size, when the denominator divides its width and height and its frame has the dictionary's dimensions: each sample is the mean of the square of samples the exact decode gives before rounding, and 4:2:0 chroma is not up-sampled first, so pixels change (on 300 ppi scans drawn at half or a quarter of their size, PSNR 55–60 dB against the exact decode; see ROADMAP.md). 4:2:2 and 4:4:0 colour frames, images with a colour-key mask or a matte, and GPU decodes decode in full. A reduced decode is reused only for draws of its own scale and is not kept in the device image cache. `JpegDraft::Exact`, the default, decodes every JPEG exactly. In `rasterrocket-interp`, `PageRenderer::set_jpeg_draft` sets it.
 
 **16 bits per sample.** `RenderParams::with_depth(SampleDepth::Sixteen)` renders the page at 16 bits per channel: colour conversions, shadings, soft masks, transparency groups, blend modes, overprint simulation and images of more than 8 bits keep their levels. `render_page_canvas(session, page_num, &params) -> Result<FinishedCanvas, RasterError>` (and `render_page_canvas_with_diagnostics`) returns the page at the depth asked for, `FinishedCanvas::Rgb8(Bitmap<Rgb8>)` or `FinishedCanvas::Rgb16(Bitmap<Rgb16>)`; `render_page_rgb*` serve 8-bit renders and refuse a 16-bit one with `RasterError::InvalidOptions` naming `render_page_canvas`. `render_page_bands` hands each band as `Band { y, bitmap: BandBitmap::Rgb8(..) | BandBitmap::Rgb16(..) }`. A 16-bit canvas pixel holds 6 bytes (8 over a transparent backdrop) of the page budget (`CanvasLayout::bytes_per_px`). The 8-bit path is unchanged, byte for byte. `PageBuffer` writes 16-bit gray through `render_gray16_into` and its other formats at 8 bits only (`InvalidOptions` at depth 16); deskew runs at either depth (see the `deskew` module).
 
@@ -481,6 +487,7 @@ pub struct RasterOptions {
     pub color: ColorModel,
     pub cancel: Option<CancelToken>,
     pub lookahead: Option<NonZeroUsize>,
+    pub draft_jpeg: bool,
 }
 ```
 
@@ -517,6 +524,7 @@ pub struct RasterOptions {
 | `proof` | not with `transparent_background` or `ColorModel::Cmyk` | Soft-proof every page against its output intent; see **Soft proofs** under [Session API](#session-api). |
 | `color` | not `Cmyk` with `deskew` or `transparent_background` | `ColorModel::Rgb` (default): gray pages, or RGBA over a transparent backdrop; `ColorModel::Cmyk`: `PixelFormat::Cmyk8` pages (`Cmyk16` at depth 16) of the process inks (see **CMYK pages** under the session API). |
 | `transparent_background` | not with `deskew` | When `true`, pages are rendered over a transparent backdrop instead of white paper and yielded as `PixelFormat::Rgba8`: `[R, G, B, A]`, alpha the page's coverage × opacity, colour not premultiplied, `[0, 0, 0, 0]` where nothing paints. The page is painted as an isolated transparency group (knockout when its `/Group` says so). With `deskew` the options are `RasterError::InvalidOptions`. |
+| `draft_jpeg` | — | When `true`, JPEG images are decoded approximately where it saves work (`JpegDraft::Scaled` for every page); see **Draft JPEG decoding** under [Session API](#session-api). Pixels change. Default `false`. |
 | `gray_alpha` | only with `transparent_background` | When `true`, the pages of `transparent_background` are `PixelFormat::GrayAlpha8` (`GrayAlpha16` at depth 16), `[Y, A]`: see `render_page_gray_alpha`. Without `transparent_background` the options are `RasterError::InvalidOptions`. |
 
 `RasterOptions` implements `Default` and is `#[non_exhaustive]`: build it with `RasterOptions::new(dpi)` (every other field at its default) or `RasterOptions::default()`, then assign fields; struct literals and `..Default::default()` updates do not compile outside the crate.
@@ -526,7 +534,7 @@ let mut opts = RasterOptions::new(150.0);
 opts.deskew = true;
 ```
 
-Defaults: `dpi = 300.0`, `first_page = 1`, `last_page = u32::MAX`, `deskew = false`, `pages = None`, `strict = false`, `purpose = RenderPurpose::View`, `annotations = true`, `text_antialias = true`, `vector_antialias = true`, `text_layers_only = false`, `overprint = false`, `decrypt_authorized = false`, `password = None`, `read_into_memory = false`, `font_dirs` empty, `system_fonts = true`, `image_budget = DOCUMENT_IMAGE_BUDGET_BYTES` (256 MiB), `max_page_bytes = DEFAULT_MAX_PAGE_BYTES` (1.8 GB), `page_box = PageBox::Crop`, `rotation = Rotation::None`, `transparent_background = false`, `gray_alpha = false`, `depth = SampleDepth::Eight`, `output_profile = None`, `intent = None`, `black_point_compensation = false`, `preserve_black = None`, `proof = None`, `color = ColorModel::Rgb`, `cancel = None`.
+Defaults: `dpi = 300.0`, `first_page = 1`, `last_page = u32::MAX`, `deskew = false`, `pages = None`, `strict = false`, `purpose = RenderPurpose::View`, `annotations = true`, `text_antialias = true`, `vector_antialias = true`, `text_layers_only = false`, `overprint = false`, `decrypt_authorized = false`, `password = None`, `read_into_memory = false`, `font_dirs` empty, `system_fonts = true`, `image_budget = DOCUMENT_IMAGE_BUDGET_BYTES` (256 MiB), `max_page_bytes = DEFAULT_MAX_PAGE_BYTES` (1.8 GB), `page_box = PageBox::Crop`, `rotation = Rotation::None`, `transparent_background = false`, `gray_alpha = false`, `depth = SampleDepth::Eight`, `output_profile = None`, `intent = None`, `black_point_compensation = false`, `preserve_black = None`, `proof = None`, `color = ColorModel::Rgb`, `cancel = None`, `lookahead = None`, `draft_jpeg = false`.
 
 ---
 
@@ -1102,7 +1110,7 @@ pub use rasterrocket_interp::renderer::{
     ContentFailure, DOCUMENT_IMAGE_BUDGET_BYTES, DevicePage, GlyphCounts, GroupSpaceApproximations,
     ImageFailure, MAX_FORM_DEPTH, PageDiagnostics,
 };
-pub use rasterrocket_interp::resources::ImageFilter;
+pub use rasterrocket_interp::resources::{ImageFilter, JpegDraft};
 pub use rasterrocket_interp::{
     FormType, InvalidRotation, MediaKind, PageBox, PageGeometry, RenderPurpose, Rotation,
     ScriptLocation, UnsupportedFeature,

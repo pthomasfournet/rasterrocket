@@ -148,6 +148,7 @@ fn session_config_for(opts: &RasterOptions) -> SessionConfig {
         preserve_black: _,
         color: _,
         cancel: _,
+        draft_jpeg: _,
         // Applied by the channel's driver.
         lookahead: _,
         // Settings of the session.

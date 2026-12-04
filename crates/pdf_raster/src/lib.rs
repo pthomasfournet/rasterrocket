@@ -216,7 +216,7 @@ pub use pdf_interp::renderer::{
     ContentFailure, DOCUMENT_IMAGE_BUDGET_BYTES, DevicePage, GlyphCounts, GroupSpaceApproximations,
     ImageFailure, MAX_FORM_DEPTH, PageDiagnostics, RenderAbort, ShadingFailure,
 };
-pub use pdf_interp::resources::ImageFilter;
+pub use pdf_interp::resources::{ImageFilter, JpegDraft};
 pub use pdf_interp::{
     CanvasSamples, FormType, InvalidRotation, MediaKind, PageBox, PageGeometry, RenderPurpose,
     Rotation, ScriptLocation, UnsupportedFeature,
@@ -619,6 +619,13 @@ pub struct RasterOptions {
     /// is [`ordered::default_window`] of the render pool, two pages a
     /// thread; `Some(1)` renders one page at a time.
     pub lookahead: Option<std::num::NonZeroUsize>,
+
+    /// Decode JPEG images approximately where it saves work; see
+    /// [`RenderParams::jpeg_draft`].  Default `false`: every JPEG is
+    /// decoded exactly.  `true` decodes a JPEG drawn at 1/2, 1/4 or 1/8
+    /// of its size or less at that size ([`JpegDraft::Scaled`]).  Pixels
+    /// change; meant for OCR and previews.
+    pub draft_jpeg: bool,
 }
 
 impl RasterOptions {
@@ -671,6 +678,7 @@ impl Default for RasterOptions {
             color: ColorModel::Rgb,
             cancel: None,
             lookahead: None,
+            draft_jpeg: false,
         }
     }
 }

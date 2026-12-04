@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use color::SampleDepth;
 
 use crate::BackendPolicy;
+use pdf_interp::resources::JpegDraft;
 use pdf_interp::{PreserveBlack, RenderingIntent};
 
 #[cfg(doc)]
@@ -151,6 +152,12 @@ pub struct RenderParams {
     /// [`transparent_background`](Self::transparent_background), and with
     /// an output profile that is not CMYK.
     pub color: ColorModel,
+    /// How far the decode of a JPEG (`DCTDecode`) image may depart from
+    /// the exact one to save work: [`JpegDraft::Exact`] (the default)
+    /// decodes every JPEG exactly; [`JpegDraft::Scaled`] decodes one drawn
+    /// at 1/2, 1/4 or 1/8 of its size or less at that size, which changes
+    /// pixels.
+    pub jpeg_draft: JpegDraft,
 }
 
 /// The colour model a page is rendered in.
@@ -199,6 +206,7 @@ impl RenderParams {
             black_point_compensation: false,
             preserve_black: None,
             color: ColorModel::Rgb,
+            jpeg_draft: JpegDraft::Exact,
         }
     }
 
@@ -278,6 +286,13 @@ impl RenderParams {
         crate::CanvasLayout::new(samples, self.depth, self.transparent_background)
     }
 
+    /// Decode JPEG images under `draft` (see [`jpeg_draft`](Self::jpeg_draft)).
+    #[must_use]
+    pub const fn with_jpeg_draft(mut self, draft: JpegDraft) -> Self {
+        self.jpeg_draft = draft;
+        self
+    }
+
     /// Render bands of `rows` rows (see [`band_rows`](Self::band_rows)).
     #[must_use]
     pub const fn with_band_rows(mut self, rows: NonZeroU32) -> Self {
@@ -320,6 +335,9 @@ mod tests {
         assert_eq!(params.depth, SampleDepth::Sixteen);
         assert_eq!(params.canvas_layout().bytes_per_px(), 8);
         assert_eq!(params.color, ColorModel::Rgb);
+        assert_eq!(params.jpeg_draft, JpegDraft::Exact);
+        let draft = RenderParams::new(1.0).with_jpeg_draft(JpegDraft::Scaled);
+        assert_eq!(draft.jpeg_draft, JpegDraft::Scaled);
         let cmyk = RenderParams::new(1.0).with_cmyk();
         assert_eq!(cmyk.color, ColorModel::Cmyk);
         assert_eq!(cmyk.canvas_layout().bytes_per_px(), 8);

@@ -63,6 +63,7 @@ mod thresholds;
 mod types;
 
 pub(crate) use bilevel::Bilevel;
+pub(crate) use codecs::dct_scale_denominator;
 #[cfg(feature = "nvjpeg2k")]
 pub(crate) use codecs::{DeviceJpx, Jpeg2kSource};
 pub(crate) use filters::filter_name;
@@ -88,7 +89,7 @@ pub(crate) use thresholds::{JpxSupply, draw_halves, jpx_area_dispatches, jpx_thr
 pub(crate) use types::dominant_filter;
 pub use types::{
     DecodedImage, IMAGE_FILTER_COUNT, ImageColorSpace, ImageData, ImageDecodeCtx, ImageDescriptor,
-    ImageFilter, ImageRequest, ImageResolution, ImageTints, KeptTints, TintData,
+    ImageFilter, ImageRequest, ImageResolution, ImageTints, JpegDraft, KeptTints, TintData,
 };
 
 // Visible only when cargo-fuzz sets `--cfg fuzzing`.  Not part of the public API.

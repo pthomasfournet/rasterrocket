@@ -9,7 +9,7 @@ use crate::resources::image::ImageDecodeCtx;
 use crate::resources::image::colorspace::Samples;
 
 /// A `w × h` RGB gradient, JPEG-coded baseline or progressive.
-fn rgb_jpeg(w: u16, h: u16, progressive: bool) -> Vec<u8> {
+pub(super) fn rgb_jpeg(w: u16, h: u16, progressive: bool) -> Vec<u8> {
     let byte = |v: u16| u8::try_from(v % 256).expect("reduced mod 256");
     let pixels: Vec<u8> = (0..h)
         .flat_map(|y| (0..w).flat_map(move |x| [byte(x * 7), byte(y * 5), byte(x + y)]))
@@ -22,7 +22,17 @@ fn rgb_jpeg(w: u16, h: u16, progressive: bool) -> Vec<u8> {
 }
 
 /// `decode_dct` on the CPU, as the dictionary declares `pdf_w × pdf_h`.
-fn decode(data: &[u8], pdf_w: u32, pdf_h: u32) -> Option<Samples> {
+pub(super) fn decode(data: &[u8], pdf_w: u32, pdf_h: u32) -> Option<Samples> {
+    decode_draft(data, pdf_w, pdf_h, None)
+}
+
+/// [`decode`] reduced for a draw over `reduce_for` device pixels.
+pub(super) fn decode_draft(
+    data: &[u8],
+    pdf_w: u32,
+    pdf_h: u32,
+    reduce_for: Option<(u32, u32)>,
+) -> Option<Samples> {
     let doc = crate::test_helpers::make_doc_with_objects::<&[u8]>(&[]);
     decode_dct(
         data,
@@ -30,13 +40,14 @@ fn decode(data: &[u8], pdf_w: u32, pdf_h: u32) -> Option<Samples> {
         pdf_h,
         &mut ImageDecodeCtx::cpu(&doc),
         None,
+        reduce_for,
         #[cfg(feature = "cache")]
         None,
     )
     .ok()
 }
 
-fn pixels(s: &Samples) -> &[u8] {
+pub(super) fn pixels(s: &Samples) -> &[u8] {
     s.data.as_cpu().expect("CPU samples")
 }
 

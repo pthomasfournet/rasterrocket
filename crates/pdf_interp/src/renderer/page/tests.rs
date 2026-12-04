@@ -2180,6 +2180,7 @@ fn short_stencil_through_a_pattern_is_an_image_failure() {
             filter: ImageFilter::Raw,
         },
         source_width: 4,
+        source_height: 4,
         interpolate: false,
         own_soft_mask: false,
         partial: None,

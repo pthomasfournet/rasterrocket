@@ -20,7 +20,7 @@ use super::error::{Codec, DecodeError};
 use super::filters::{image_filter_chain, is_transport_filter, terminal_decode_parms};
 use super::raw::{apply_stencil_decode, decode_raw};
 use super::smask::{colour_key_mask, colour_key_mask_with};
-use super::{ImageDecodeCtx, ImageDescriptor, ImageFilter, ImageTints, decode_budget};
+use super::{ImageDecodeCtx, ImageDescriptor, ImageFilter, ImageTints, JpegDraft, decode_budget};
 
 /// An image stream and the geometry its dictionary declares.
 pub(super) struct ImageStream<'a> {
@@ -171,6 +171,7 @@ pub(super) fn decode_image_stream(
             h,
             ctx,
             dct_color_transform(doc, parms),
+            draw_size.filter(|_| ctx.jpeg_draft != JpegDraft::Exact),
             #[cfg(feature = "cache")]
             dct_cache,
         ),

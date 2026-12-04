@@ -330,6 +330,8 @@ pub struct PageRenderer<'doc> {
     /// draws, when layered scans are drawn as their text layers alone
     /// (see [`Self::set_text_layers_only`]); `None` otherwise.
     text_layers: Option<text_layers::TextLayers>,
+    /// How far the decode of a JPEG image may depart from the exact one.
+    jpeg_draft: crate::resources::JpegDraft,
     /// The resources, pattern matrix, nesting and marked content of the
     /// content stream being executed.
     stream: StreamContext<'doc>,
@@ -648,6 +650,7 @@ impl<'doc> PageRenderer<'doc> {
             text_antialias: true,
             vector_antialias: true,
             text_layers: None,
+            jpeg_draft: crate::resources::JpegDraft::Exact,
             stream: StreamContext::page(doc, page_id, initial_ctm),
             rotate_cw,
             canvas_swaps: 0,
@@ -746,6 +749,14 @@ impl<'doc> PageRenderer<'doc> {
         self.vector_antialias = vector;
         self.font_cache = FontCache::new(Arc::clone(self.font_cache.document_fonts()), text);
         self.gstate = initial_gstate(self.width, self.height, self.initial_ctm, vector);
+    }
+
+    /// Decode JPEG images under `draft`; the default,
+    /// [`JpegDraft::Exact`](crate::resources::JpegDraft::Exact), decodes
+    /// them exactly.  Call before execute.
+    pub fn set_jpeg_draft(&mut self, draft: crate::resources::JpegDraft) {
+        self.require_unstarted("set_jpeg_draft");
+        self.jpeg_draft = draft;
     }
 
     /// Draw optional content as `optional_content` configures it, and
@@ -939,6 +950,7 @@ impl<'doc> PageRenderer<'doc> {
         );
         child.set_document_fonts(Arc::clone(self.font_cache.document_fonts()));
         child.set_antialias(self.text_antialias, self.vector_antialias);
+        child.set_jpeg_draft(self.jpeg_draft);
         // The child continues the page: its memos, remaining work and
         // optional content are the page's, and its spot colorants take the
         // page's slots.

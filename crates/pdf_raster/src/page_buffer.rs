@@ -104,7 +104,8 @@ impl PageBuffer {
     /// with the same `opts`, of which only [`dpi`](RasterOptions::dpi),
     /// [`deskew`](RasterOptions::deskew), [`intent`](RasterOptions::intent),
     /// [`black_point_compensation`](RasterOptions::black_point_compensation),
-    /// [`preserve_black`](RasterOptions::preserve_black) and
+    /// [`preserve_black`](RasterOptions::preserve_black),
+    /// [`draft_jpeg`](RasterOptions::draft_jpeg) and
     /// [`cancel`](RasterOptions::cancel) apply.
     ///
     /// # Errors
@@ -157,7 +158,8 @@ impl PageBuffer {
     /// [`dpi`](RasterOptions::dpi), [`deskew`](RasterOptions::deskew),
     /// [`intent`](RasterOptions::intent),
     /// [`black_point_compensation`](RasterOptions::black_point_compensation),
-    /// [`preserve_black`](RasterOptions::preserve_black) and
+    /// [`preserve_black`](RasterOptions::preserve_black),
+    /// [`draft_jpeg`](RasterOptions::draft_jpeg) and
     /// [`cancel`](RasterOptions::cancel) apply.  With deskew the canvas is
     /// converted to gray in its own allocation and rotated straight into
     /// `out`, as at 8 bits.
@@ -216,7 +218,8 @@ impl PageBuffer {
     /// at `opts.dpi / 72`.  Of `opts`, only [`dpi`](RasterOptions::dpi),
     /// [`intent`](RasterOptions::intent),
     /// [`black_point_compensation`](RasterOptions::black_point_compensation),
-    /// [`preserve_black`](RasterOptions::preserve_black) and
+    /// [`preserve_black`](RasterOptions::preserve_black),
+    /// [`draft_jpeg`](RasterOptions::draft_jpeg) and
     /// [`cancel`](RasterOptions::cancel) apply.
     ///
     /// # Errors
@@ -245,7 +248,8 @@ impl PageBuffer {
     /// with the same `opts`, of which only [`dpi`](RasterOptions::dpi),
     /// [`intent`](RasterOptions::intent),
     /// [`black_point_compensation`](RasterOptions::black_point_compensation),
-    /// [`preserve_black`](RasterOptions::preserve_black) and
+    /// [`preserve_black`](RasterOptions::preserve_black),
+    /// [`draft_jpeg`](RasterOptions::draft_jpeg) and
     /// [`cancel`](RasterOptions::cancel) apply.
     ///
     /// # Errors
@@ -273,7 +277,8 @@ impl PageBuffer {
     /// same `opts`, of which only [`dpi`](RasterOptions::dpi),
     /// [`intent`](RasterOptions::intent),
     /// [`black_point_compensation`](RasterOptions::black_point_compensation),
-    /// [`preserve_black`](RasterOptions::preserve_black) and
+    /// [`preserve_black`](RasterOptions::preserve_black),
+    /// [`draft_jpeg`](RasterOptions::draft_jpeg) and
     /// [`cancel`](RasterOptions::cancel) apply.
     ///
     /// # Errors
@@ -388,6 +393,7 @@ impl PageBuffer {
         params.intent = opts.intent;
         params.black_point_compensation = opts.black_point_compensation;
         params.preserve_black = opts.preserve_black;
+        params.jpeg_draft = crate::render::jpeg_draft(opts);
         render_page_canvas_with_geom(session, page_num, page_id, geom, &params, &mut self.canvas)
     }
 }

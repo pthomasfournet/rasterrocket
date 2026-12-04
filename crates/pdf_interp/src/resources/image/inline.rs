@@ -85,6 +85,7 @@ pub(crate) fn decode_inline_image(
         Ok(decoded) => ImageResolution::Ok(DecodedImage {
             image: decoded.image,
             source_width: w,
+            source_height: h,
             interpolate: src.dict.bool(b"Interpolate").unwrap_or(false),
             own_soft_mask: false,
             partial: decoded.partial,

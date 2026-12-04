@@ -424,6 +424,7 @@ impl PageRenderer<'_> {
                     keep_tints,
                     target,
                     depth: self.target.canvas.kind().depth(),
+                    jpeg_draft: self.jpeg_draft,
                 };
                 let decoded = crate::resources::image::decode_inline_image(&mut ctx, params, data);
                 #[cfg(feature = "gpu-icc")]

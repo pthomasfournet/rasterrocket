@@ -32,7 +32,7 @@ use pdf::ObjectId;
 
 use super::document_binding::DocumentBinding;
 use crate::resources::DecodedImage;
-use crate::resources::image::{ImageFilter, KeptTints};
+use crate::resources::image::{ImageFilter, JpegDraft, KeptTints, dct_scale_denominator};
 
 /// Host bytes of decoded pixels and masks a session's store holds at most.
 pub const DOCUMENT_IMAGE_BUDGET_BYTES: usize = 256 << 20;
@@ -40,14 +40,16 @@ pub const DOCUMENT_IMAGE_BUDGET_BYTES: usize = 256 << 20;
 /// The identity of a decode: the image stream, the resource context
 /// whose default colour spaces replace its device space, `None` when the
 /// resources in effect define none, the depth of the render, which
-/// decides whether samples of more than 8 bits keep them, and the
-/// rendering intent its colours convert under.
+/// decides whether samples of more than 8 bits keep them, the rendering
+/// intent its colours convert under, and how far a JPEG's decode may
+/// depart from the exact one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ImageKey {
     pub(crate) id: ObjectId,
     pub(crate) context: Option<ObjectId>,
     pub(crate) depth: color::SampleDepth,
     pub(crate) target: crate::ColourTarget,
+    pub(crate) draft: JpegDraft,
 }
 
 /// What decoding an image `XObject` produced, as kept for other pages.
@@ -72,18 +74,28 @@ pub(crate) enum Outcome {
     Local,
 }
 
-/// Whether `image`, decoded for a request at `kept`, is what decoding its
-/// stream for a request at `draw_size` returns, keeping the tints of
-/// `tints`: the requested size selects the resolution level of a JPEG 2000
-/// decode alone, and a decode keeping tints serves a request keeping those
-/// or fewer.
+/// Whether `image`, decoded under `draft` for a request at `kept`, is
+/// what decoding its stream under `draft` for a request at `draw_size`
+/// returns, keeping the tints of `tints`: the requested size selects the
+/// resolution level of a JPEG 2000 decode, and the decode scale of a JPEG
+/// under a draft (see [`dct_scale_denominator`]), and a decode keeping
+/// tints serves a request keeping those or fewer.
 pub(crate) fn serves(
     image: &DecodedImage,
+    draft: JpegDraft,
     kept: Option<(u32, u32)>,
     draw_size: Option<(u32, u32)>,
     tints: KeptTints,
 ) -> bool {
-    (image.image.filter != ImageFilter::Jpx || kept == draw_size) && image.kept_tints >= tints
+    let size_served = match image.image.filter {
+        ImageFilter::Jpx => kept == draw_size,
+        ImageFilter::Dct if draft != JpegDraft::Exact => {
+            let scale = |draw| dct_scale_denominator(image.source_width, image.source_height, draw);
+            scale(kept) == scale(draw_size)
+        }
+        _ => true,
+    };
+    size_served && image.kept_tints >= tints
 }
 
 /// A decode some pages wait for while one page makes it.
@@ -332,6 +344,7 @@ pub(crate) mod tests {
                 filter,
             },
             source_width: 8,
+            source_height: 8,
             interpolate: false,
             own_soft_mask: false,
             partial: None,
@@ -346,6 +359,7 @@ pub(crate) mod tests {
         id: (5, 0),
         context: None,
         target: crate::ColourTarget::SRGB,
+        draft: JpegDraft::Exact,
     };
     const PAGE_1: ObjectId = (10, 0);
     const PAGE_2: ObjectId = (11, 0);
@@ -527,22 +541,72 @@ pub(crate) mod tests {
     #[test]
     fn jpx_decode_serves_only_its_draw_size() {
         let jpx = decoded(ImageFilter::Jpx, 4);
-        assert!(serves(&jpx, Some((4, 4)), Some((4, 4)), KeptTints::None));
-        assert!(!serves(&jpx, Some((4, 4)), Some((8, 8)), KeptTints::None));
+        let exact = JpegDraft::Exact;
+        assert!(serves(
+            &jpx,
+            exact,
+            Some((4, 4)),
+            Some((4, 4)),
+            KeptTints::None
+        ));
+        assert!(!serves(
+            &jpx,
+            exact,
+            Some((4, 4)),
+            Some((8, 8)),
+            KeptTints::None
+        ));
         let raw = decoded(ImageFilter::Raw, 4);
-        assert!(serves(&raw, Some((4, 4)), None, KeptTints::None));
+        assert!(serves(&raw, exact, Some((4, 4)), None, KeptTints::None));
+    }
+
+    #[test]
+    fn a_draft_dct_decode_serves_the_draw_sizes_of_its_scale() {
+        // The source is 8 × 8: a draw within 4 × 4 decodes at half size,
+        // one within 2 × 2 at a quarter, one within 1 × 1 at an eighth.
+        let dct = decoded(ImageFilter::Dct, 4);
+        let scaled = |kept, draw| serves(&dct, JpegDraft::Scaled, kept, draw, KeptTints::None);
+        assert!(scaled(Some((4, 4)), Some((3, 4))));
+        assert!(scaled(Some((4, 4)), Some((4, 3))));
+        assert!(!scaled(Some((4, 4)), Some((2, 2))));
+        assert!(!scaled(Some((4, 4)), Some((5, 4))));
+        assert!(!scaled(Some((4, 4)), None));
+        assert!(scaled(None, Some((5, 4))));
+        assert!(scaled(Some((8, 8)), Some((100, 3))));
+        assert!(scaled(Some((1, 1)), Some((1, 1))));
+        assert!(!scaled(Some((1, 1)), Some((2, 1))));
+        // An exact decode serves every size.
+        assert!(serves(
+            &dct,
+            JpegDraft::Exact,
+            Some((1, 1)),
+            None,
+            KeptTints::None
+        ));
     }
 
     #[test]
     fn a_decode_keeping_tints_serves_requests_keeping_fewer() {
         let mut raw = decoded(ImageFilter::Raw, 4);
-        assert!(!serves(&raw, None, None, KeptTints::Ink));
+        assert!(!serves(&raw, JpegDraft::Exact, None, None, KeptTints::Ink));
         raw.kept_tints = KeptTints::Ink;
-        assert!(serves(&raw, None, None, KeptTints::Ink));
-        assert!(serves(&raw, None, None, KeptTints::None));
-        assert!(!serves(&raw, None, None, KeptTints::InkAndRgb));
+        assert!(serves(&raw, JpegDraft::Exact, None, None, KeptTints::Ink));
+        assert!(serves(&raw, JpegDraft::Exact, None, None, KeptTints::None));
+        assert!(!serves(
+            &raw,
+            JpegDraft::Exact,
+            None,
+            None,
+            KeptTints::InkAndRgb
+        ));
         raw.kept_tints = KeptTints::InkAndRgb;
-        assert!(serves(&raw, None, None, KeptTints::InkAndRgb));
-        assert!(serves(&raw, None, None, KeptTints::Ink));
+        assert!(serves(
+            &raw,
+            JpegDraft::Exact,
+            None,
+            None,
+            KeptTints::InkAndRgb
+        ));
+        assert!(serves(&raw, JpegDraft::Exact, None, None, KeptTints::Ink));
     }
 }
