@@ -161,9 +161,10 @@ fn png_encoder<W: Write>(
     let mut encoder = ::png::Encoder::with_info(out, info)?;
     encoder.set_color(color);
     encoder.set_depth(depth);
-    // Deflate level 1 keeps encode time low across hundreds of pages.  The
-    // filter of each row is set as the row is written (see `row_filter`).
-    encoder.set_deflate_compression(::png::DeflateCompression::Level(1));
+    // Deflate level 2: the lowest level that builds Huffman trees for the
+    // data; level 1 codes every block with the fixed trees.  The filter of
+    // each row is set as the row is written (see `row_filter`).
+    encoder.set_deflate_compression(::png::DeflateCompression::Level(2));
     Ok(encoder.write_header()?)
 }
 
