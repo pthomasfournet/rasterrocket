@@ -3,14 +3,16 @@
 
 Each vendored crate carries an `UPSTREAM.toml` (crate, version, repository,
 path, commit, date, and optionally reviewed, reviewed_date,
-reviewed_version).  The reference point is the last review when `reviewed`
+reviewed_version, advisories_reviewed).  The reference point is the last review when `reviewed`
 is set, else the base commit.  For each crate this reports:
 
 - upstream commits touching the crate's directory after the reference
   commit;
 - crates.io releases newer than the reference version;
 - RustSec advisories filed against the crate (cargo-deny and cargo-audit do
-  not see path dependencies).
+  not see path dependencies).  An advisory whose identifier is listed in
+  `advisories_reviewed` (for example `"RUSTSEC-2026-0001"`) has been judged
+  for the fork and is reported as reviewed without raising the status.
 
 It only reads public APIs.  Exit status, the highest that applies: 0 nothing
 new; 1 upstream commits or releases only; 2 a lookup failed; 3 a RustSec
@@ -157,7 +159,8 @@ class Report(NamedTuple):
 
     name: str
     changes: list[str]  # upstream commits and crates.io releases, for the report
-    advisories: list[str]  # RustSec advisories filed against the crate
+    advisories: list[str]  # RustSec advisories not yet reviewed for the fork
+    reviewed: list[str]  # RustSec advisories listed in `advisories_reviewed`
 
     def status(self) -> int:
         """Return the exit status this report alone calls for."""
@@ -193,8 +196,15 @@ def check(manifest: pathlib.Path) -> Report:
     advisories = get_list(
         f"https://api.github.com/repos/rustsec/advisory-db/contents/crates/{name}"
     )
-    found = [f"RustSec advisory: {a['name']} ({a['html_url']})" for a in advisories]
-    return Report(name, changes, found)
+    known = set(base.get("advisories_reviewed", []))
+    found, reviewed = [], []
+    for a in advisories:
+        ident = a["name"].removesuffix(".md")
+        line = f"RustSec advisory: {ident} ({a['html_url']})"
+        (reviewed if ident in known else found).append(line)
+    stale = sorted(known - {a["name"].removesuffix(".md") for a in advisories})
+    changes += [f"advisories_reviewed lists {s}, which names no advisory" for s in stale]
+    return Report(name, changes, found, [f"{r} (reviewed)" for r in reviewed])
 
 
 def main() -> int:
@@ -220,9 +230,11 @@ def main() -> int:
             continue
         if report.status() == NOTHING_NEW:
             print(f"{report.name}: nothing new upstream")
+            for f in report.reviewed:
+                print(f"  {f}")
             continue
         print(f"{report.name}:")
-        for f in report.advisories + report.changes:
+        for f in report.advisories + report.reviewed + report.changes:
             print(f"  {f}")
         status = max(status, report.status())
     return status
