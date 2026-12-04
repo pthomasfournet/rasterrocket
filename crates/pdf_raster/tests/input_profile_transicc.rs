@@ -370,6 +370,9 @@ fn cmyk_printers_agree_with_little_cms() {
 #[ignore = "needs transicc (liblcms2-utils)"]
 fn gray_printer_agrees_with_little_cms() {
     agrees("printer-gray-v4", 1, ("lattice", &patches(1)), GRAY);
+    // A darkest colorant lighter than `L*` 50 is no black point: compensation
+    // leaves the light ink's conversion as it is.
+    agrees("light-gray-v2", 1, ("lattice", &patches(1)), GRAY);
 }
 
 #[test]

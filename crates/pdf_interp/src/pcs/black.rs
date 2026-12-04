@@ -417,4 +417,23 @@ mod tests {
         assert!((y - 0.05).abs() < 1e-6, "gray {y}");
         assert_eq!(source_black(&gray, intent).unwrap(), y);
     }
+
+    /// A darkest colorant lighter than `L* = 50` is no black point: the
+    /// detected black is 0, not the colorant clamped to `L* = 50`.
+    #[test]
+    fn a_light_darkest_colorant_has_no_black_point() {
+        let mut gray = ColorProfile::new_gray_with_gamma(2.2);
+        for (l, black) in [(49.0, true), (51.0, false), (70.0, false), (97.0, false)] {
+            let k = lab_l_to_y(l);
+            gray.gray_trc = Some(lifted_srgb_curve(k));
+            for intent in [
+                RenderingIntent::RelativeColorimetric,
+                RenderingIntent::Perceptual,
+            ] {
+                let y = source_black(&gray, intent).unwrap();
+                let want = if black { k } else { 0.0 };
+                assert!((y - want).abs() < 1e-6, "L* {l} {intent:?}: {y}");
+            }
+        }
+    }
 }
