@@ -297,9 +297,8 @@ impl PageRenderer<'_> {
                 .get_or_load_showing(font, &ts.font_name, trm, bytes)
         };
         let decoded: Vec<DecodedCode> = CidEncoding::shown_codes(cid_enc, bytes).collect();
-        let drawn = drawn_by(face, cid_enc, &decoded);
         let spacing = (ts.char_spacing, ts.word_spacing);
-        let advances = code_advances(descriptor, face, &decoded, &drawn, &frame, spacing);
+        let advances = code_advances(descriptor, face, cid_enc, &decoded, &frame, spacing);
         let shaped = face.is_some_and(|f| shapes(descriptor, f));
         let fit = face.is_some_and(|f| f.substitute)
             && !descriptor.substitute.standard

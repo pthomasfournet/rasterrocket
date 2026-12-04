@@ -92,27 +92,26 @@ impl TextFrame {
     }
 }
 
-/// The advance of each of the codes `decoded`, drawn as `drawn` by `face`
-/// of the font `descriptor`, under `frame` and the character and word
+/// The advance of each of the codes `decoded`, drawn by `face` of the font
+/// `descriptor` (encoded by `cid_enc`), under `frame` and the character and word
 /// spacing `spacing` (PDF §9.4.4): horizontally `(w0 × Tfs + Tc + Tw) ×
 /// Th`; vertically `w1 × Tfs + Tc + Tw`, along the text matrix's y axis.
 /// Word spacing applies to the byte 32 when it is a one-byte code, never
 /// to a multi-byte code (PDF §9.3.3).  A simple font's code without a
-/// width advances by its drawn glyph's (PDF §9.2.4), and the pen advances
-/// for a glyph that draws nothing.
+/// width advances by its drawn glyph's (PDF §9.2.4), looked up only for
+/// such a code, and the pen advances for a glyph that draws nothing.
 pub(super) fn code_advances(
     descriptor: &FontDescriptor,
     face: Option<&PageFace>,
+    cid_enc: Option<&CidEncoding>,
     decoded: &[DecodedCode],
-    drawn: &[Option<Drawn<'_>>],
     frame: &TextFrame,
     (char_spacing, word_spacing): (f64, f64),
 ) -> Vec<f64> {
     let vertical_enc = descriptor.cid_encoding.as_ref().filter(|enc| enc.vertical);
     decoded
         .iter()
-        .zip(drawn)
-        .map(|(d, &drawn)| {
+        .map(|d| {
             let extra = if d.code == 32 && d.len == 1 {
                 word_spacing
             } else {
@@ -124,7 +123,7 @@ pub(super) fn code_advances(
             }
             let advance_glyph = document_width(descriptor, d).map_or_else(
                 || {
-                    drawn
+                    face.and_then(|face| face.glyph_for(cid_enc, d.code, d.value))
                         .map_or_else(
                             || face.and_then(|face| face.glyph_advance(d.code)),
                             drawn_advance,
