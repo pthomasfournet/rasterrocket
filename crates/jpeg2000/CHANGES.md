@@ -205,6 +205,19 @@ bitplane passes are about half the instructions).
   the 1 152 codestreams once: 612.2 G → 489.3 G user cycles (−20.1 %),
   956.9 G → 771.9 G instructions (−19.3 %), fewest of three runs.
 
+## Wavelet buffers sized once
+
+- `j2c/idwt.rs` (`apply`, `filter_2d_inner`): the two buffers the inverse
+  wavelet transform alternates between are allocated zeroed at their
+  largest decomposition's size (`vec![0.0; n]`, pages the allocator hands
+  out already zero) when they are too small, instead of reserved and then
+  grown level by level with `Vec::resize`, which wrote every new sample
+  with zero first. Each level works on a slice of its own size; the output
+  is truncated to the last level's size. Every sample a level reads is one
+  it wrote, so the output is unchanged. Same machine and core, `decode_u8`
+  of the 1 152 codestreams once: 489.2 G → 444.3 G user cycles (−9.2 %),
+  mean of three alternating runs; checksum unchanged.
+
 ## Truncation report
 
 - `j2c/tile.rs`, `j2c/decode.rs`: `DecoderContext::completeness` reports,

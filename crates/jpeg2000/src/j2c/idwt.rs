@@ -91,12 +91,10 @@ pub(crate) fn apply(
     }
 
     // The coefficient array will always be the one that holds the coefficients
-    // from the highest decomposition. Therefore, reserve as much.
+    // from the highest decomposition. Therefore, size it for that one.
     let (s_min, s_max) = estimate_buffer_size(decompositions.last().unwrap());
     if output.coefficients.len() < s_min {
-        output
-            .coefficients
-            .reserve_exact(s_max - output.coefficients.len());
+        output.coefficients = vec![0.0; s_max];
     }
 
     if decompositions.len() > 1 {
@@ -105,7 +103,7 @@ pub(crate) fn apply(
         let (s_min, s_max) = estimate_buffer_size(&decompositions[decompositions.len() - 2]);
 
         if scratch_buf.len() < s_min {
-            scratch_buf.reserve_exact(s_max - scratch_buf.len());
+            *scratch_buf = vec![0.0; s_max];
         }
     }
 
@@ -148,6 +146,9 @@ pub(crate) fn apply(
     }
 
     output.rect = temp_output.rect;
+    output
+        .coefficients
+        .truncate(output.rect.width() as usize * output.rect.height() as usize);
 }
 
 struct IDWTInput<'a> {
@@ -196,16 +197,13 @@ fn filter_2d_inner<S: Simd>(
     let width = decomposition.rect.width() as usize;
     let height = decomposition.rect.height() as usize;
 
-    // Just a sanity check. We should have allocated enough upfront before
-    // starting the IDWT.
-    assert!(coefficients.capacity() >= width * height);
-
-    // The cleaner way would be to first clear and then resize, so that we
-    // have a clean buffer with just zeroes. However, this is actually not
-    // necessary, because when interleaving and generating the border values
-    // we will replace all the data anyway, so we can save the cost of
-    // the clear operation.
-    coefficients.resize(width * height, 0.0);
+    // The buffer is sized before the IDWT starts. Its stale contents are
+    // never read: interleaving and the border extension overwrite every
+    // sample of the level.
+    if coefficients.len() < width * height {
+        coefficients.resize(width * height, 0.0);
+    }
+    let coefficients = &mut coefficients[..width * height];
 
     if width == 0 || height == 0 {
         return;
