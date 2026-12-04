@@ -35,6 +35,7 @@
 //! must only be used from the thread that constructed it.
 
 #![cfg(feature = "gpu-deskew")]
+#![warn(clippy::undocumented_unsafe_blocks)]
 
 use cudarc::driver::sys::{self, CUdevice_attribute};
 use std::cell::RefCell;
@@ -359,6 +360,8 @@ impl NppRotator {
         let (n_angle, shift_x, shift_y) = centre_pivot_shift(w, h, angle_deg);
 
         // Restore CUDA context (rayon workers may interleave threads between calls).
+        // SAFETY: `self.cu_ctx` is the primary context `new` retained, held
+        // until `drop`.
         let r = unsafe { set_current(self.cu_ctx) };
         if r != 0 {
             return Err(NppRotateError(format!(

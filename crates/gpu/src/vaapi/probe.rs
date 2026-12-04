@@ -130,9 +130,9 @@ pub fn supports_jpeg_decode(path: &str) -> Result<String> {
     let max = unsafe { vaMaxNumEntrypoints(dpy.dpy) };
     let mut entrypoints: Vec<c_int> = vec![0; usize::try_from(max.max(1)).unwrap_or(1)];
     let mut count: c_int = 0;
-    // SAFETY: `entrypoints` holds `vaMaxNumEntrypoints` elements, the
-    // documented capacity requirement; `count` is a valid out-pointer.
     check(
+        // SAFETY: `entrypoints` holds `vaMaxNumEntrypoints` elements, the
+        // documented capacity requirement; `count` is a valid out-pointer.
         unsafe {
             vaQueryConfigEntrypoints(
                 dpy.dpy,

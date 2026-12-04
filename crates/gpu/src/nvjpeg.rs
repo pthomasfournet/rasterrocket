@@ -45,6 +45,7 @@
 
 // All nvJPEG calls are FFI through raw pointers.
 #![cfg(feature = "nvjpeg")]
+#![warn(clippy::undocumented_unsafe_blocks)]
 
 use std::ptr;
 
@@ -720,6 +721,8 @@ impl NvJpegDecoder {
         // CUDA_ERROR_INVALID_DEVICE = 101.
         let ordinal_i32 = i32::try_from(ordinal).map_err(|_| NvJpegError::CudaError(101))?;
         let mut device: i32 = 0;
+        // SAFETY: `device` is a live, writable `i32` out-parameter; the driver
+        // validates the ordinal itself.
         let r = code(unsafe { sys::cuDeviceGet(&raw mut device, ordinal_i32) });
         if r != 0 {
             return Err(NvJpegError::CudaError(r));
@@ -733,7 +736,7 @@ impl NvJpegDecoder {
         // not-yet-fully-initialised context pointer in that window; probing it
         // with cuCtxGetApiVersion distinguishes a live context from a stale one.
         // After the driver finishes cleanup (typically < 200 ms) the next retain
-        // succeeds cleanly.  Pattern confirmed by TensorFlow #51400 and Numba #2875.
+        // succeeds cleanly.
         let mut cu_ctx: CUcontext = ptr::null_mut();
         let mut ctx_ready = false;
         for attempt in 0..3_u32 {
@@ -776,9 +779,16 @@ impl NvJpegDecoder {
         }
 
         // Bind the now-verified primary context to the calling thread.
+        // SAFETY: `cu_ctx` is non-null and retained above.
         let r = unsafe { set_current(cu_ctx) };
         if r != 0 {
-            let _ = unsafe { release_primary(device) };
+            // SAFETY: the retain taken above is held and given up here, once;
+            // null is a valid argument of `cuCtxSetCurrent`, and leaves the
+            // thread bound to no released context.
+            unsafe {
+                let _ = release_primary(device);
+                let _ = set_current(ptr::null_mut());
+            }
             return Err(NvJpegError::CudaError(r));
         }
 
@@ -789,7 +799,12 @@ impl NvJpegDecoder {
         // SAFETY: cuStreamCreate writes to `stream`; flags = 0 is default.
         let r = code(unsafe { sys::cuStreamCreate(&raw mut stream, 0) });
         if r != 0 {
-            let _ = unsafe { release_primary(device) };
+            // SAFETY: as on the failure above: the retain is given up once,
+            // and the thread's binding cleared.
+            unsafe {
+                let _ = release_primary(device);
+                let _ = set_current(ptr::null_mut());
+            }
             return Err(NvJpegError::CudaError(r));
         }
         assert!(

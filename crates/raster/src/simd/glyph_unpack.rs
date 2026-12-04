@@ -12,6 +12,8 @@
 //!   iteration using `vtstq_u8` (test-bits → 0xFF/0x00 in one instruction).
 //! - **Scalar**: one byte at a time, 8 output bytes per iteration.
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 /// Scalar implementation: expand `width` MSB-first packed bits into `out`.
 #[inline]
 pub(super) fn unpack_mono_row_scalar(packed: &[u8], width: usize, out: &mut [u8]) {
