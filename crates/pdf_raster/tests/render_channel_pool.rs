@@ -1,8 +1,10 @@
 //! `render_channel` never parks a rayon worker on its bounded channel, so a
 //! consumer that drains it from inside a pool, or several channels whose
 //! pages run parallel work of their own (deskew's angle sweep), always make
-//! progress.  Each scenario runs on a thread of its own and is joined with a
-//! deadline: a deadlock fails the test instead of hanging the suite.
+//! progress.  Its pages render ahead of the consumer and arrive in page
+//! order, as the serial iterator renders them.  Each scenario runs on a
+//! thread of its own and is joined with a deadline: a deadlock fails the
+//! test instead of hanging the suite.
 
 #[expect(
     dead_code,
@@ -10,11 +12,15 @@
 )]
 mod common;
 
+use std::fmt::Write as _;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use rasterrocket::{RasterError, RasterOptions, RenderedPage, render_channel};
+use rasterrocket::{
+    CancelToken, RasterError, RasterOptions, RenderedPage, raster_pdf, render_channel,
+};
 use rayon::prelude::*;
 
 /// Longest any scenario may take; every one finishes in a few seconds.
@@ -73,13 +79,47 @@ fn bars_pdf(pages: usize) -> Vec<u8> {
     common::assemble_pdf(&objects)
 }
 
+/// A PDF of `pages` pages, 320 × 200 pt each, page `i` (from 0) drawing
+/// `i % 12 + 1` bars, so that no two neighbouring pages are alike.
+fn counted_bars_pdf(pages: usize) -> Vec<u8> {
+    let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 3 + 2 * i)).collect();
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {pages} >>",
+            kids.join(" ")
+        )
+        .into_bytes(),
+    ];
+    for i in 0..pages {
+        let content = (0..=i % 12).fold(String::new(), |mut content, bar| {
+            let _ = write!(content, "10 {} 300 8 re f ", 10 + 15 * bar);
+            content
+        });
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 200] /Contents {} 0 R >>",
+                4 + 2 * i
+            )
+            .into_bytes(),
+        );
+        objects.push(common::stream_object("", content.as_bytes()));
+    }
+    common::assemble_pdf(&objects)
+}
+
 /// `bars_pdf(pages)` written to a scratch file named after `tag`.
 fn scratch_pdf(tag: &str, pages: usize) -> PathBuf {
+    scratch_file(tag, &bars_pdf(pages))
+}
+
+/// `bytes` written to a scratch file named after `tag`.
+fn scratch_file(tag: &str, bytes: &[u8]) -> PathBuf {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "render_channel_pool_{tag}_{}.pdf",
         std::process::id()
     ));
-    std::fs::write(&path, bars_pdf(pages)).expect("write the scratch PDF");
+    std::fs::write(&path, bytes).expect("write the scratch PDF");
     path
 }
 
@@ -193,5 +233,81 @@ fn deskewed_channels_drained_on_every_global_worker_make_progress() {
     for pages in pages {
         assert_eq!(pages, [1, 2, 3]);
     }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// At every lookahead, a slow consumer receives every page in page order,
+/// each byte for byte the page the serial iterator renders.
+#[test]
+fn pages_rendered_ahead_arrive_in_order_as_rendered_serially() {
+    let path = scratch_file("ahead", &counted_bars_pdf(30));
+    let serial: Vec<(u32, Vec<u8>)> = raster_pdf(&path, &RasterOptions::new(72.0))
+        .map(|(page, rendered)| {
+            let rendered = rendered.unwrap_or_else(|e| panic!("page {page}: {e}"));
+            (page, rendered.pixels.as_u8().expect("8-bit gray").to_vec())
+        })
+        .collect();
+    assert_eq!(serial.len(), 30);
+    for lookahead in [None, NonZeroUsize::new(1), NonZeroUsize::new(5)] {
+        let mut opts = RasterOptions::new(72.0);
+        opts.lookahead = lookahead;
+        let ahead = within_deadline("lookahead", {
+            let path = path.clone();
+            move || {
+                render_channel(&path, &opts, 1)
+                    .iter()
+                    .map(|(page, rendered)| {
+                        let rendered = rendered.unwrap_or_else(|e| panic!("page {page}: {e}"));
+                        std::thread::sleep(Duration::from_millis(2));
+                        (page, rendered.pixels.as_u8().expect("8-bit gray").to_vec())
+                    })
+                    .collect::<Vec<_>>()
+            }
+        });
+        assert!(ahead == serial, "lookahead {lookahead:?}: pages differ");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A cancellation raised once page 3 is received ends the channel within
+/// `capacity + 1` pages, the last of them cancelled, though later pages
+/// were rendering or rendered ahead.
+#[test]
+fn a_cancellation_ends_the_channel_at_the_next_page_sent() {
+    let path = scratch_file("cancel", &counted_bars_pdf(40));
+    let received = within_deadline("cancellation", {
+        let path = path.clone();
+        move || {
+            let token = CancelToken::new();
+            let mut opts = RasterOptions::new(72.0);
+            opts.cancel = Some(token.clone());
+            opts.lookahead = NonZeroUsize::new(8);
+            let rx = render_channel(&path, &opts, 1);
+            let mut received = Vec::new();
+            while let Ok((page, rendered)) = rx.recv() {
+                if page == 3 {
+                    // Page 4 is in the channel, page 5 being sent, and
+                    // pages 6 to 11 render, or have rendered, meanwhile.
+                    std::thread::sleep(Duration::from_millis(50));
+                    token.cancel();
+                }
+                received.push((page, rendered.map(|_| ())));
+            }
+            received
+        }
+    });
+    let pages: Vec<u32> = received.iter().map(|(page, _)| *page).collect();
+    let in_order: Vec<u32> = (1..=u32::try_from(pages.len()).unwrap()).collect();
+    assert!(
+        (4..=6).contains(&pages.len()) && pages == in_order,
+        "{pages:?}"
+    );
+    let (last, before) = received.split_last().expect("pages arrive");
+    assert!(before.iter().all(|(_, rendered)| rendered.is_ok()));
+    assert!(
+        matches!(last.1, Err(RasterError::Cancelled)),
+        "{:?}",
+        last.1
+    );
     let _ = std::fs::remove_file(&path);
 }

@@ -1308,7 +1308,8 @@ RasterOptions::new(dpi)   // #[non_exhaustive]; fields: dpi, first_page, last_pa
                           // read_into_memory, font_dirs, system_fonts, image_budget,
                           // max_page_bytes, page_box, rotation, transparent_background,
                           // gray_alpha, depth, output_profile, intent,
-                          // black_point_compensation, preserve_black, proof, color, cancel
+                          // black_point_compensation, preserve_black, proof, color, cancel,
+                          // lookahead
 
 raster_pdf(path, opts) → impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)>
 raster_pdf_from_bytes(bytes, opts) → impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)>
@@ -1492,8 +1493,13 @@ configuration keeps it open across sessions.
 only thread blocked when it is full. The pages render on a private Rayon pool
 (`rasterrocket-render-N`, built once, never dropped) shared by every channel and
 running nothing else, so a consumer on any pool cannot starve a render or its
-deskew sweep. Typical use: `capacity=4`, Tesseract consumes from the other end
-while the next page renders.
+deskew sweep. The channel thread runs its pages through `ordered::run_in_order`
+(`pdf_raster/src/ordered.rs`): up to `RasterOptions::lookahead` pages past the
+first one not yet sent render at once (default two per pool thread), and the
+thread sends them in page order, so a channel holds at most `capacity +
+lookahead` rendered pages. The CLI's comic output and print spool use the same
+driver on their own pool. Typical use: `capacity=4`, Tesseract consumes from
+the other end while the next pages render.
 
 ### 3.8 `hayro-jpeg2000` (`crates/jpeg2000`)
 

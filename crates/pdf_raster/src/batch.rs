@@ -1,9 +1,12 @@
 //! The [`RasterOptions`]-driven entry points: the sequential page iterator
-//! and the channel-fed background render.
+//! and the channel-fed background render, which renders ahead of its
+//! consumer.
+
+use std::ops::ControlFlow;
 
 use crate::{
-    PageSet, RasterError, RasterOptions, RasterSession, RenderedPage, SessionConfig, open_session,
-    open_session_from_bytes, render_page_gray, render_page_rgba,
+    CancelToken, PageSet, RasterError, RasterOptions, RasterSession, RenderedPage, SessionConfig,
+    open_session, open_session_from_bytes, render_page_gray, render_page_rgba,
 };
 
 // ── Sequential iterator ───────────────────────────────────────────────────────
@@ -145,6 +148,8 @@ fn session_config_for(opts: &RasterOptions) -> SessionConfig {
         preserve_black: _,
         color: _,
         cancel: _,
+        // Applied by the channel's driver.
+        lookahead: _,
         // Settings of the session.
         strict,
         purpose,
@@ -258,7 +263,7 @@ impl Iterator for PageIter {
             self.state = None;
             return None;
         };
-        let rendered = render_one(state, page_num);
+        let rendered = render_one(&state.session, &state.opts, page_num);
         if matches!(rendered, Err(RasterError::Cancelled)) {
             // A cancelled run ends with the page that observed it.
             self.state = None;
@@ -296,9 +301,8 @@ where
 ///
 /// # `AssertUnwindSafe` justification
 ///
-/// `render_one` receives a shared `&RenderState` and does not mutate any field
-/// of the struct itself — `session`, `opts`, and `cursor` are all read-only
-/// within `render_one`.  The only interior mutation is in
+/// `render_one` receives a shared `&RasterSession` and `&RasterOptions` and
+/// mutates neither.  The only interior mutation is in
 /// `lend_decoders`/`reclaim_decoders`, which move GPU decoder handles out of
 /// thread-local storage into a locally-owned `PageRenderer` and back.  An
 /// unwind between those two calls is caught by the [`DecoderReclaim`] RAII
@@ -306,16 +310,17 @@ where
 /// not even degrade the next page's decoder backend.  No state shared with
 /// other pages is mutated, and the panicking page's local `PageRenderer` is
 /// discarded rather than reused — we resume from the next page number.
-/// `AssertUnwindSafe` is therefore sound: a caught panic cannot leave `state`
-/// or thread-local decoder slots in an inconsistent state that would corrupt
-/// subsequent pages.
+/// `AssertUnwindSafe` is therefore sound: a caught panic cannot leave the
+/// session, the options or thread-local decoder slots in an inconsistent
+/// state that would corrupt subsequent pages.
 fn render_one_caught(
-    state: &RenderState,
+    session: &RasterSession,
+    opts: &RasterOptions,
     page_num: u32,
 ) -> (u32, Result<RenderedPage, RasterError>) {
     catch_page_panic(
         page_num,
-        std::panic::AssertUnwindSafe(|| render_one(state, page_num)),
+        std::panic::AssertUnwindSafe(|| render_one(session, opts, page_num)),
     )
 }
 
@@ -334,19 +339,28 @@ fn render_one_caught(
 /// `panic = "unwind"` builds and embedders that opt in.
 ///
 /// `AssertUnwindSafe` is sound here: every value the closure touches is either
-/// freshly created inside it (`session`, `state`) or an owned move-in
-/// (`path`, `opts`).  `tx` is a `SyncSender`, which carries no
+/// freshly created inside it (`session`, `cursor`) or owned by the
+/// calling thread and read only (`path`, `opts`).  `tx` is a `SyncSender`, which carries no
 /// unwind-observable invariant — a partially-sent item cannot exist because
 /// `send` is atomic per message.  Nothing observable by a *later* call is
 /// mutated through a shared reference.
+///
+/// The pages render through [`crate::ordered::run_in_order`]: up to
+/// [`RasterOptions::lookahead`] pages past the first one not yet sent
+/// render at once on the render pool, and this thread sends them in page
+/// order.  A send that fails (the receiver is gone) or a cancellation
+/// through [`RasterOptions::cancel`] ends the run: once the token is
+/// raised, the next page to be sent is sent as [`RasterError::Cancelled`],
+/// pages not yet begun are skipped, and those rendering finish and are
+/// dropped.
 fn render_channel_worker(
     tx: &std::sync::mpsc::SyncSender<(u32, Result<RenderedPage, RasterError>)>,
     pool: &rayon::ThreadPool,
     path: &std::path::Path,
-    opts: RasterOptions,
+    opts: &RasterOptions,
 ) {
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let session = match open_session(path, &session_config_for(&opts)) {
+        let session = match open_session(path, &session_config_for(opts)) {
             Ok(s) => s,
             Err(e) => {
                 let _sent = tx.send((1, Err(e)));
@@ -354,22 +368,40 @@ fn render_channel_worker(
             }
         };
 
-        let mut state = RenderState {
-            cursor: PageCursor::new(&opts),
-            session,
-            opts,
-        };
-
-        while let Some(page_num) = state.next_in_range() {
-            // The page renders on the render pool, which runs nothing else:
-            // its parallel work (the deskew sweep) never waits on a worker
-            // held by a consumer, and no worker ever waits on a channel.
-            let item = pool.install(|| render_one_caught(&state, page_num));
-            let cancelled = matches!(item.1, Err(RasterError::Cancelled));
-            if tx.send(item).is_err() || cancelled {
-                return;
-            }
-        }
+        let window = opts
+            .lookahead
+            .unwrap_or_else(|| crate::ordered::default_window(pool));
+        let total = session.total_pages;
+        let mut cursor = PageCursor::new(opts);
+        let pages = std::iter::from_fn(move || cursor.next_page()).take_while(move |&p| p <= total);
+        let session = &session;
+        // The pages render on the render pool, which runs nothing else:
+        // their parallel work (the deskew sweep) never waits on a worker
+        // held by a consumer, and no worker ever waits on a channel; only
+        // this thread does, in `report`.
+        let unsent = crate::ordered::run_in_order(
+            pool,
+            window,
+            pages,
+            |page_num| render_one_caught(session, opts, page_num),
+            |_, (page_num, rendered)| {
+                // A page rendered ahead is not sent once the token is
+                // raised: the next page sent is the cancelled one.
+                let rendered = match rendered {
+                    Ok(_) if opts.cancel.as_ref().is_some_and(CancelToken::is_cancelled) => {
+                        Err(RasterError::Cancelled)
+                    }
+                    other => other,
+                };
+                let cancelled = matches!(rendered, Err(RasterError::Cancelled));
+                if tx.send((page_num, rendered)).is_err() || cancelled {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        );
+        drop(unsent);
     }));
 
     if let Err(payload) = caught {
@@ -431,7 +463,7 @@ pub(crate) fn render_channel(
     // for it there without stealing, since it is no worker of that pool.
     let spawned = std::thread::Builder::new()
         .name(CHANNEL_DRIVER_THREAD.to_owned())
-        .spawn(move || render_channel_worker(&tx, pool, &path_owned, opts_owned));
+        .spawn(move || render_channel_worker(&tx, pool, &path_owned, &opts_owned));
     if let Err(e) = spawned {
         let _sent = spawn_failure_tx.send((
             1,
@@ -481,15 +513,19 @@ fn render_pool() -> Result<&'static rayon::ThreadPool, &'static String> {
 
 // ── Single-page render (gray + deskew, RGBA or CMYK) ──────────────────────────────────
 
-fn render_one(state: &RenderState, page_num: u32) -> Result<RenderedPage, RasterError> {
-    if state.opts.color == crate::ColorModel::Cmyk {
-        crate::render_page_cmyk(&state.session, page_num, &state.opts)
-    } else if state.opts.gray_alpha {
-        crate::render_page_gray_alpha(&state.session, page_num, &state.opts)
-    } else if state.opts.transparent_background {
-        render_page_rgba(&state.session, page_num, &state.opts)
+fn render_one(
+    session: &RasterSession,
+    opts: &RasterOptions,
+    page_num: u32,
+) -> Result<RenderedPage, RasterError> {
+    if opts.color == crate::ColorModel::Cmyk {
+        crate::render_page_cmyk(session, page_num, opts)
+    } else if opts.gray_alpha {
+        crate::render_page_gray_alpha(session, page_num, opts)
+    } else if opts.transparent_background {
+        render_page_rgba(session, page_num, opts)
     } else {
-        render_page_gray(&state.session, page_num, &state.opts)
+        render_page_gray(session, page_num, opts)
     }
 }
 

@@ -200,7 +200,7 @@ if let Some(native_dpi) = page.diagnostics.suggested_dpi(150.0, 600.0) {
 
 ## Concurrent rendering
 
-For multi-document pipelines, use `render_channel` to render pages in the background while OCR processes the previous one:
+For multi-document pipelines, use `render_channel` to render pages in the background while OCR processes the previous one. It renders several pages ahead at once on its own thread pool and delivers them in page order; `opts.lookahead` bounds how many (default: two per pool thread), and a channel holds up to `capacity + lookahead` rendered pages:
 
 ```rust
 use std::path::Path;
@@ -210,7 +210,9 @@ let mut opts = RasterOptions::new(300.0);
 opts.last_page = 100;
 opts.deskew = true;
 
-// capacity=4: up to 4 rendered pages buffered before the producer blocks
+// capacity=4: up to 4 rendered pages buffered before the producer blocks;
+// opts.lookahead = std::num::NonZeroUsize::new(8) would cap the pages
+// rendered ahead (and so the memory held) at 8.
 let rx = render_channel(Path::new("scan.pdf"), &opts, 4);
 
 for (page_num, result) in rx {

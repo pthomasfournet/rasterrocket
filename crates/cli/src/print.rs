@@ -374,12 +374,12 @@ impl<W: PageOut> Spool<W> {
 
     /// Render `pages`, strictly ascending page numbers, with `render` on
     /// `pool` into `sink`, appending a page to the spool once it and every
-    /// page before it are done (see [`crate::pool::run_in_order`], which
+    /// page before it are done (see [`pdf_raster::ordered::run_in_order`], which
     /// bounds the encoded pages held in memory).  Once a page fails, a
     /// render unwinds or the spool cannot be written, no further page is
     /// begun: pages already queued are skipped, and pages rendering finish.
     /// So too once the run is interrupted (see [`crate::interrupt`],
-    /// [`crate::pool::run_in_order_until`]), the spool's error then of kind
+    /// [`pdf_raster::ordered::run_in_order_until`]), the spool's error then of kind
     /// [`io::ErrorKind::Interrupted`].
     ///
     /// Returns the pages that failed, with their errors, and the spool's
@@ -400,8 +400,9 @@ impl<W: PageOut> Spool<W> {
         );
         let (mut errors, mut write_error) = (Vec::new(), None);
         let interrupted = self.interrupted;
-        let unreported = crate::pool::run_in_order_until(
+        let unreported = pdf_raster::ordered::run_in_order_until(
             pool,
+            pdf_raster::ordered::default_window(pool),
             pages,
             render,
             |index, failed| {
@@ -514,8 +515,8 @@ mod tests {
         PageOut, PageSink, Spool, job_title, parse_printer, printer_list, write_printer_list,
     };
     use crate::cleanup::{Page, SpreadHalf};
-    use crate::pool::JOBS_AHEAD_PER_THREAD;
     use crate::render::RenderError;
+    use pdf_raster::ordered::JOBS_AHEAD_PER_THREAD;
 
     /// The image sizes of the pages sent, in order, the job sent `passes`
     /// times; a pass closed between two is recorded as `(0, 0)`.

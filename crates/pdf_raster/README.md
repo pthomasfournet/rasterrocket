@@ -21,7 +21,9 @@ for (page_num, result) in raster_pdf(Path::new("scan.pdf"), &opts) {
 
 - `raster_pdf`, `raster_pdf_from_bytes`, `render_channel`: page iterators
   and a bounded channel, driven by a thread of its own and rendered on a
-  private pool, so it can be drained from inside any Rayon pool.
+  private pool, so it can be drained from inside any Rayon pool; the
+  channel renders up to `RasterOptions::lookahead` pages ahead and delivers
+  them in page order.
 - `open_session` + `render_page_rgb_with` / `render_page_gray`: one open
   document, per-page renders from any thread, with `RenderParams` for
   per-axis scale, a `RenderRegion` window and a `CancelToken`.

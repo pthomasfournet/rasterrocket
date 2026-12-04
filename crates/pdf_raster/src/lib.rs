@@ -52,9 +52,10 @@
 //!
 //! # Streaming: render and process pages in parallel
 //!
-//! For large documents, [`render_channel`] renders on a background thread of
-//! its own and sends pages as they complete, so downstream work (e.g. OCR) can
-//! start immediately rather than waiting for the full render:
+//! For large documents, [`render_channel`] renders several pages ahead on a
+//! pool of its own and sends them in page order, so downstream work (e.g.
+//! OCR) can start immediately rather than waiting for the full render, and
+//! a slow consumer finds the next page ready:
 //!
 //! ```rust,no_run
 //! use std::path::Path;
@@ -121,6 +122,7 @@ pub(crate) mod gpu_init;
 mod gray;
 mod hold;
 mod open;
+pub mod ordered;
 mod output;
 pub(crate) mod page;
 mod page_buffer;
@@ -597,8 +599,21 @@ pub struct RasterOptions {
     ///
     /// Once it is raised, the page in progress stops before its next
     /// content-stream operator and is yielded as [`RasterError::Cancelled`],
-    /// and the iteration (or channel) then ends: no later page is rendered.
+    /// and the iteration (or channel) then ends: no later page is yielded,
+    /// and the iterator renders none.  [`render_channel`] yields the next
+    /// page it sends as cancelled, a page it had rendered ahead included.
     pub cancel: Option<CancelToken>,
+
+    /// How many pages [`render_channel`] may begin past the first page it
+    /// has not yet sent; [`raster_pdf`] and [`raster_pdf_from_bytes`]
+    /// render one page at a time and ignore it.
+    ///
+    /// The pages begun render at once on the channel's render pool and are
+    /// sent in page order, so a channel holds up to `capacity` plus this
+    /// many rendered pages until they are received.  `None` (the default)
+    /// is [`ordered::default_window`] of the render pool, two pages a
+    /// thread; `Some(1)` renders one page at a time.
+    pub lookahead: Option<std::num::NonZeroUsize>,
 }
 
 impl RasterOptions {
@@ -649,6 +664,7 @@ impl Default for RasterOptions {
             proof: None,
             color: ColorModel::Rgb,
             cancel: None,
+            lookahead: None,
         }
     }
 }
@@ -885,15 +901,36 @@ pub fn raster_pdf_from_bytes(
 /// Render a range of pages concurrently using a bounded sync channel.
 ///
 /// Spawns a background thread (named `rasterrocket-channel`) that renders
-/// pages in ascending order and sends each `(page_num, Result<RenderedPage,
-/// RasterError>)` to the returned [`Receiver`](std::sync::mpsc::Receiver) as
-/// it completes.
+/// pages ahead of the consumer and sends each `(page_num,
+/// Result<RenderedPage, RasterError>)` to the returned
+/// [`Receiver`](std::sync::mpsc::Receiver) in ascending page order.
 ///
-/// `capacity` is the maximum number of rendered pages buffered before the
-/// producer blocks.  Use `2`–`8` for typical OCR pipelines (one page rendering
-/// while the previous is being OCR-processed).  `capacity = 0` is silently
-/// raised to `1`.  Dropping the receiver stops the producer after the page
-/// it is rendering.
+/// `capacity` is the maximum number of rendered pages buffered in the
+/// channel before the producer blocks.  Use `2`–`8` for typical OCR
+/// pipelines.  `capacity = 0` is silently raised to `1`.  Dropping the
+/// receiver stops the producer: pages not yet begun are not rendered, and
+/// the pages rendering finish and are discarded.
+///
+/// # Lookahead
+///
+/// Up to [`RasterOptions::lookahead`] pages past the first page not yet
+/// sent render at once (by default [`ordered::default_window`] of the
+/// render pool: two pages a thread); a page rendered before its
+/// predecessors waits for them, so delivery stays in page order.  A
+/// consumer slower than one page render therefore still finds the next
+/// page ready while the pool has threads to spare.  `Some(1)` renders one
+/// page at a time.
+///
+/// # Memory
+///
+/// Each open channel holds one OS thread, its open document, and up to
+/// `capacity + lookahead` rendered pages until they are received, each
+/// the size of its canvas (`width × height × bytes per pixel`, e.g.
+/// 8.4 MB for a US-letter page at 300 dpi gray, 33.7 MB at 300 dpi RGBA),
+/// plus the transient memory of the pages rendering.  Memory therefore
+/// grows with the lookahead and with the number of channels open at once:
+/// lower `lookahead` on a host with many threads and large pages, and
+/// drain or drop the channels you are not reading.
 ///
 /// # Threads
 ///
@@ -905,14 +942,8 @@ pub fn raster_pdf_from_bytes(
 /// then on), which every open channel shares and which runs nothing else,
 /// the parallel work inside a page (the [`deskew`](RasterOptions::deskew)
 /// sweep) included.  The receiver may therefore be drained anywhere, from
-/// inside any rayon pool too, with any number of channels open; each channel
-/// renders one page at a time, and all of them together use at most the
-/// private pool's threads.
-///
-/// Each open channel holds one OS thread, its open document and up to
-/// `capacity + 1` rendered pages until they are received, so memory grows
-/// with the number of channels open at once: drain or drop the channels
-/// you are not reading.
+/// inside any rayon pool too, with any number of channels open; all of
+/// them together use at most the private pool's threads.
 ///
 /// # Errors delivered through the channel
 ///
@@ -925,6 +956,11 @@ pub fn raster_pdf_from_bytes(
 ///   `(1, Err(RasterError::BackendUnavailable(...)))`, channel closes.
 /// - Per-page render errors → `(page_num, Err(...))`, rendering of
 ///   subsequent pages continues.
+/// - Cancellation through [`RasterOptions::cancel`] → the pages already in
+///   the channel and the one being sent arrive as they are; the next page
+///   sent after the token is raised is `(page_num,
+///   Err(RasterError::Cancelled))`, whether it had finished rendering or
+///   not, and the channel closes.
 /// - Per-page panics → delivered as `(page_num, Err(RasterError::RenderPanic
 ///   { .. }))` and rendering continues, **but only under `panic = "unwind"`
 ///   builds** (test profiles, and embedders that override the panic strategy).

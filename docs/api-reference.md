@@ -74,9 +74,13 @@ pub fn render_channel(
 ) -> std::sync::mpsc::Receiver<(u32, Result<RenderedPage, RasterError>)>
 ```
 
-Renders pages in ascending order, streaming results through a bounded sync channel.
+Renders pages ahead of the consumer and streams them, in ascending page order, through a bounded sync channel.
 
-**Threads** — each call drives its document from a thread of its own (`rasterrocket-channel`), the only thread that waits on a full channel. Pages render on a private Rayon pool built on first use (`rasterrocket-render-N`, as many threads as Rayon's global pool has then, following `RAYON_NUM_THREADS` or an embedder's `build_global`, fixed from then on), shared by every open channel and running nothing else, the parallel work inside a page (the `deskew` sweep) included. The receiver may be drained anywhere, from inside any Rayon pool too, with any number of channels open; each channel renders one page at a time, and together they use at most the private pool's threads. Each open channel holds one OS thread, its open document and up to `capacity + 1` rendered pages until they are received, so memory grows with the number of channels open at once: drain or drop the channels you are not reading. The pool is never dropped; its workers keep their GPU decoders across documents for the life of the process, beyond the reach of `release_gpu_thread_state`.
+**Lookahead** — up to `RasterOptions::lookahead` pages past the first page not yet sent render at once; a page finished before its predecessors waits for them, so delivery stays in page order and every page is byte-identical to the serial `raster_pdf` render. `None` (the default) is `ordered::default_window` of the render pool, two pages per thread (48 pages with 24 threads); `Some(1)` renders one page at a time. A consumer that hands pages to several workers (OCR, say) then finds the next page ready while the pool has threads to spare: with 8 render threads, 48 pages of a 300 dpi gray scan reached eight 200 ms workers at 35.8 pages a second rather than 10.3, and a consumer that does nothing at 64.5 rather than 10.6. A single consumer slower than a render gains nothing: it sets the pace either way.
+
+**Memory** — each open channel holds one OS thread, its open document, and up to `capacity + lookahead` rendered pages until they are received, each the size of its canvas (`width × height × bytes per pixel`: 8.4 MB for a US-letter page at 300 dpi gray, 33.7 MB at 300 dpi RGBA), plus the working memory of the pages rendering. With the default lookahead on 24 threads, a 300 dpi gray channel may hold about 50 pages (some 420 MB); lower `lookahead` on hosts with many threads and large pages, and drain or drop the channels you are not reading.
+
+**Threads** — each call drives its document from a thread of its own (`rasterrocket-channel`), the only thread that waits on a full channel. Pages render on a private Rayon pool built on first use (`rasterrocket-render-N`, as many threads as Rayon's global pool has then, following `RAYON_NUM_THREADS` or an embedder's `build_global`, fixed from then on), shared by every open channel and running nothing else, the parallel work inside a page (the `deskew` sweep) included. The receiver may be drained anywhere, from inside any Rayon pool too, with any number of channels open; together they use at most the private pool's threads. The pool is never dropped; its workers keep their GPU decoders across documents for the life of the process, beyond the reach of `release_gpu_thread_state`.
 
 **`capacity`** — maximum number of rendered pages buffered before the producer blocks (natural backpressure). `capacity = 0` is silently raised to `1`. Use `2`–`8` for typical OCR pipelines.
 
@@ -87,9 +91,27 @@ Renders pages in ascending order, streaming results through a bounded sync chann
 - Forced backend unavailable (e.g. `PDF_RASTER_BACKEND=cuda` with no CUDA driver) → `(1, Err(RasterError::BackendUnavailable(...)))`, channel closes.
 - Render thread or render pool not started → `(1, Err(RasterError::BackendUnavailable(...)))`, channel closes.
 - Per-page failures → `(page_num, Err(...))`, remaining pages continue.
+- Cancellation (`RasterOptions::cancel`) → the pages already in the channel and the one being sent arrive as they are; the next page sent after the token is raised is `(page_num, Err(RasterError::Cancelled))`, whether it had finished rendering or not, and the channel closes.
 - Per-page panic → `(page_num, Err(RasterError::RenderPanic { .. }))` and rendering continues, **only** in builds with `panic = "unwind"` (test profiles, or an embedder that overrides the workspace's `panic = "abort"` release profile). Under `panic = "abort"` a panicking page aborts the process.
 
-If the `Receiver` is dropped before the producer finishes, the producer exits cleanly on its next `send` — no panic.
+If the `Receiver` is dropped before the producer finishes, the producer exits cleanly on its next `send` — no panic: pages not yet begun are not rendered, and the pages rendering finish and are discarded.
+
+### `ordered`
+
+```rust
+pub const JOBS_AHEAD_PER_THREAD: usize = 2;
+pub fn default_window(pool: &rayon::ThreadPool) -> NonZeroUsize;
+pub fn run_in_order<J: Send, T: Send>(
+    pool: &rayon::ThreadPool,
+    window: NonZeroUsize,
+    jobs: impl IntoIterator<Item = J>,
+    work: impl Fn(J) -> T + Sync,
+    report: impl FnMut(usize, T) -> ControlFlow<()>,
+) -> Vec<T>;
+pub fn run_in_order_until<J: Send, T: Send>(/* as run_in_order */, cancelled: impl Fn() -> bool) -> Vec<T>;
+```
+
+The driver `render_channel` renders through, for any consumer of jobs in sequence order. `run_in_order` runs `work` on each job on `pool` and hands each outcome, with its index, to `report` on the calling thread in job order; a job is begun only while it lies fewer than `window` jobs past the first outcome not yet reported, so at most `window` outcomes are held at once. `default_window(pool)` is `JOBS_AHEAD_PER_THREAD` jobs per pool thread. Once `report` returns `ControlFlow::Break`, no further job is taken, jobs not yet begun are skipped, jobs in progress finish, and the outcomes not reported are returned in job order. A `work` that unwinds stops the run and its panic is resumed once the jobs in progress have finished. `run_in_order_until` also stops, as on a `Break`, once `cancelled` returns `true` (asked before jobs are taken, before each report, and every 100 ms while waiting). `report` runs on the calling thread and may block without holding a worker of `pool`. The `rrocket` CLI's comic output and print spool use it with the default window.
 
 ---
 
@@ -454,6 +476,7 @@ pub struct RasterOptions {
     pub proof: Option<ProofIntent>,
     pub color: ColorModel,
     pub cancel: Option<CancelToken>,
+    pub lookahead: Option<NonZeroUsize>,
 }
 ```
 
@@ -462,7 +485,8 @@ pub struct RasterOptions {
 | `dpi` | `> 0`, finite | Render resolution in pixels per physical inch. |
 | `first_page` | `≥ 1` | 1-based inclusive. Ignored when `pages` is `Some`. |
 | `last_page` | `≥ first_page` | 1-based inclusive. Clamped to document length silently. Ignored when `pages` is `Some`. |
-| `cancel` | — | When `Some` and cancelled, the page in progress stops at its next operator and is yielded as `RasterError::Cancelled`; the iterator or channel then ends. |
+| `cancel` | — | When `Some` and cancelled, the page in progress stops at its next operator and is yielded as `RasterError::Cancelled`; the iterator or channel then ends. `render_channel` yields the next page it sends as cancelled, a page it had rendered ahead included. |
+| `lookahead` | `Option<NonZeroUsize>` | Pages `render_channel` may begin past the first page it has not sent; `None` is two per render-pool thread, `Some(1)` one page at a time. A channel holds up to `capacity + lookahead` rendered pages; see [`render_channel`](#render_channel). `raster_pdf` and `raster_pdf_from_bytes` ignore it. |
 | `deskew` | — | Applies intensity-weighted projection-profile deskew to gray pages: skew within ±6.75°, measured to about 2/W radians on a page W px wide (0.05° for A4 at 300 dpi). A page without a confident angle (best-to-worst sweep score ratio below 3, e.g. a photograph or a blank page) is left as it is. The measurement is in `RenderedPage::skew`. Disable for native-text PDFs. |
 | `pages` | — | When `Some`, only the pages in the `PageSet` are rendered; `first_page`/`last_page` are ignored. |
 | `strict` | — | When `true`, a page with an image that cannot be decoded or drawn, or is drawn only in part, returns `RasterError::ImageDecodeFailed`, and a page with a content stream that cannot be decoded, or decodes only in part, returns `RasterError::ContentDecodeFailed`, and a page with a shading whose `Function` yields no colour returns `RasterError::ShadingFailed`. When `false`, the image, stream or shading is skipped (or drawn from the data that decoded) and listed in `PageDiagnostics::image_failures`, `PageDiagnostics::content_failures` or `PageDiagnostics::shading_failures`. |

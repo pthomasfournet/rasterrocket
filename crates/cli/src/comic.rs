@@ -109,8 +109,9 @@ pub(crate) fn run(
     let log =
         crate::progress::PageLog::new(config.flags.timings, config.flags.progress, selected.len());
     let (mut written, mut failed) = (0usize, 0usize);
-    let unreported = crate::pool::run_in_order(
+    let unreported = pdf_raster::ordered::run_in_order(
         &pool,
+        pdf_raster::ordered::default_window(&pool),
         std::iter::from_fn(|| pages.next_job()),
         |job| {
             let page_num = job.page();
