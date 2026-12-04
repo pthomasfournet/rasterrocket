@@ -67,7 +67,8 @@ impl Taps {
 /// `left × (1 − wx) + right × wx` per channel, in units of `2^-WEIGHT_BITS`:
 /// a row's horizontal blend before the vertical one.  The sums are formed
 /// in [`Sample::Wide`], which holds a sample times `2^(2·WEIGHT_BITS)`.
-#[inline]
+#[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+#[inline(always)]
 fn horizontal_blend<S: Sample, const N: usize>(
     left: [S; N],
     right: [S; N],
@@ -81,7 +82,8 @@ fn horizontal_blend<S: Sample, const N: usize>(
 /// The blend of two horizontal blends `top` and `bottom` with `bottom`
 /// weighted `wy`, rounded to nearest: a weighted mean of samples with
 /// weights summing to `2^(2·WEIGHT_BITS)`, so a sample after the shift.
-#[inline]
+#[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+#[inline(always)]
 fn vertical_blend<S: Sample, const N: usize>(
     top: &[S::Wide; N],
     bottom: &[S::Wide; N],
@@ -106,7 +108,8 @@ pub(super) fn on_axis(i: i32, n: u32) -> bool {
 /// The first `N` samples of pixel `(x, y)` of an image `width` pixels wide
 /// stored at `bpp` samples per pixel, or the largest sample in every
 /// channel when the pixel lies past the end of `samples`.
-#[inline]
+#[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+#[inline(always)]
 pub(in crate::renderer::page) fn sample_bytes<S: Sample, const N: usize>(
     samples: &[S],
     width: usize,
@@ -172,9 +175,13 @@ impl<'a, const N: usize, S: Sample> BlendedRows<'a, N, S> {
         let [(_, top), (_, bottom)] = &self.slots;
         // An unweighted lower row contributes nothing.
         let bottom = if wy != 0 { bottom } else { top };
-        for ((o, t), b) in self.out.iter_mut().zip(top).zip(bottom) {
-            *o = vertical_blend(t, b, wy);
-        }
+        raster::vectorised(VerticalRow::<N, S, u8> {
+            out: &mut self.out,
+            top,
+            bottom,
+            wy,
+            alpha: None,
+        });
         &self.out
     }
 
@@ -190,11 +197,13 @@ impl<'a, const N: usize, S: Sample> BlendedRows<'a, N, S> {
         let wy = self.hold_rows(row, &fetch);
         let [(_, top), (_, bottom)] = &self.slots;
         let bottom = if wy != 0 { bottom } else { top };
-        for (((o, t), b), &a) in self.out.iter_mut().zip(top).zip(bottom).zip(alpha) {
-            if a != A::ZERO {
-                *o = vertical_blend(t, b, wy);
-            }
-        }
+        raster::vectorised(VerticalRow {
+            out: &mut self.out,
+            top,
+            bottom,
+            wy,
+            alpha: Some(alpha),
+        });
         &self.out
     }
 
@@ -223,7 +232,69 @@ impl<'a, const N: usize, S: Sample> BlendedRows<'a, N, S> {
     /// Blend source row `y` horizontally into slot `slot`.
     fn fill(&mut self, slot: usize, y: u32, fetch: &impl Fn(u32, u32) -> [S; N]) {
         let (held, blended) = &mut self.slots[slot];
-        for (h, col) in blended.iter_mut().zip(&self.cols.cols) {
+        raster::vectorised(HorizontalBlend {
+            out: blended,
+            cols: &self.cols.cols,
+            y,
+            fetch,
+        });
+        *held = Some(y);
+    }
+}
+
+/// The vertical blend of the horizontally blended rows `top` and
+/// `bottom`, `bottom` weighted `wy`, into `out`; with `alpha`, only at the
+/// columns whose alpha is not 0.  A kernel of the host's vector tier.
+struct VerticalRow<'a, const N: usize, S: Sample, A> {
+    out: &'a mut [[S; N]],
+    top: &'a [[S::Wide; N]],
+    bottom: &'a [[S::Wide; N]],
+    wy: u32,
+    alpha: Option<&'a [A]>,
+}
+
+impl<const N: usize, S: Sample, A: Sample> raster::Kernel for VerticalRow<'_, N, S, A> {
+    type Output = ();
+    #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+    #[inline(always)]
+    fn run(self) {
+        let rows = self.out.iter_mut().zip(self.top).zip(self.bottom);
+        match self.alpha {
+            None => {
+                for ((o, t), b) in rows {
+                    *o = vertical_blend(t, b, self.wy);
+                }
+            }
+            Some(alpha) => {
+                for (((o, t), b), &a) in rows.zip(alpha) {
+                    if a != A::ZERO {
+                        *o = vertical_blend(t, b, self.wy);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Source row `y` blended horizontally at every column of `cols` into
+/// `out`, reading samples through `fetch`.  A kernel of the host's vector
+/// tier.
+struct HorizontalBlend<'a, const N: usize, S: Sample, F> {
+    out: &'a mut [[S::Wide; N]],
+    cols: &'a [Option<AxisTaps>],
+    y: u32,
+    fetch: &'a F,
+}
+
+impl<const N: usize, S: Sample, F: Fn(u32, u32) -> [S; N]> raster::Kernel
+    for HorizontalBlend<'_, N, S, F>
+{
+    type Output = ();
+    #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+    #[inline(always)]
+    fn run(self) {
+        let (fetch, y) = (self.fetch, self.y);
+        for (h, col) in self.out.iter_mut().zip(self.cols) {
             *h = match *col {
                 Some(([left, right], wx)) => {
                     let l = fetch(left, y);
@@ -233,7 +304,6 @@ impl<'a, const N: usize, S: Sample> BlendedRows<'a, N, S> {
                 None => [<S::Wide as Wide>::ZERO; N],
             };
         }
-        *held = Some(y);
     }
 }
 

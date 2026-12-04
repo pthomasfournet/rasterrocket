@@ -13,7 +13,7 @@ Given a PDF file, rasterrocket renders each page to an 8-bit grayscale buffer in
 **Supported:** x86-64 (AMD and Intel) and `aarch64` (ARM / Apple Silicon). The hardware each claim was tested on is listed in the README's [Tested hardware](../README.md#tested-hardware); anything else is untested.
 
 **x86-64:**
-- AVX2 SIMD paths are runtime-detected with a scalar fallback.
+- AVX2 SIMD paths are runtime-detected with a scalar fallback. The image resampler, the separable image sampler and the 8-bit ICC matrix conversion also run compiled for x86-64-v3 (AVX2, FMA) on a CPU that has it, with identical output.
 - AVX-512 (`avx512f/bw/vl/dq/vnni/vpopcntdq` and extensions) paths are runtime-detected too: a default build uses them on a CPU that has them. Developed and benchmarked on an AMD Ryzen 9900X3D.
 - The default build targets the x86-64 baseline and runs on any x86-64 CPU. `RUSTFLAGS="-C target-cpu=native"` is the opt-in for a binary tied to the build host's CPU, which lets the compiler vectorise the remaining code at the host's vector width; it may not start on another CPU.
 - All Intel consumer CPUs (Alder/Raptor/Arrow Lake) have AVX2; AVX-512 is disabled on them — Xeon only. Of Intel CPUs only an i7-8700K (Coffee Lake, AVX2) is tested.

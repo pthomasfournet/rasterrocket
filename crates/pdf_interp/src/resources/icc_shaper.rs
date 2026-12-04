@@ -206,6 +206,8 @@ fn encode_table() -> &'static [u8; ENCODE_TABLE_LEN] {
     clippy::cast_precision_loss,
     reason = "v is clamped to [0, 1], so the product lies in [0, ENCODE_TABLE_LEN − 1]"
 )]
+#[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+#[inline(always)]
 const fn encode_index(v: f32) -> usize {
     v.clamp(0.0, 1.0)
         .mul_add((ENCODE_TABLE_LEN - 1) as f32, 0.5) as usize
@@ -308,7 +310,8 @@ impl RgbShaper {
         }
     }
 
-    #[inline]
+    #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+    #[inline(always)]
     fn convert_matrix(
         linear: &[[f32; 256]; 3],
         m: &[[f32; 3]; 3],
@@ -318,7 +321,19 @@ impl RgbShaper {
         let r = linear[0][usize::from(px[0])];
         let g = linear[1][usize::from(px[1])];
         let b = linear[2][usize::from(px[2])];
-        m.map(|row| enc[encode_index(row[2].mul_add(b, row[0].mul_add(r, row[1] * g)))])
+        [
+            Self::matrix_channel(enc, &m[0], r, g, b),
+            Self::matrix_channel(enc, &m[1], r, g, b),
+            Self::matrix_channel(enc, &m[2], r, g, b),
+        ]
+    }
+
+    /// One output channel of [`Self::convert_matrix`]: the encoded value of
+    /// the matrix `row` applied to the linear `r`, `g`, `b`.
+    #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+    #[inline(always)]
+    fn matrix_channel(enc: &[u8; ENCODE_TABLE_LEN], row: &[f32; 3], r: f32, g: f32, b: f32) -> u8 {
+        enc[encode_index(row[2].mul_add(b, row[0].mul_add(r, row[1] * g)))]
     }
 
     /// Rewrite packed three-byte-per-pixel samples in place.  A trailing
@@ -335,12 +350,33 @@ impl RgbShaper {
                     ];
                 }
             }
-            Self::Matrix { linear, matrix } => {
-                let enc = encode_table();
-                for px in pixels {
-                    *px = Self::convert_matrix(linear, matrix, enc, *px);
-                }
-            }
+            Self::Matrix { linear, matrix } => raster::vectorised(MatrixRows {
+                linear,
+                matrix,
+                enc: encode_table(),
+                pixels,
+            }),
+        }
+    }
+}
+
+/// [`RgbShaper::convert_in_place`] of a matrix shaper over `pixels`, as a
+/// kernel of the host's vector tier (its fused multiply-adds then compile
+/// to instructions).
+struct MatrixRows<'a> {
+    linear: &'a [[f32; 256]; 3],
+    matrix: &'a [[f32; 3]; 3],
+    enc: &'a [u8; ENCODE_TABLE_LEN],
+    pixels: &'a mut [[u8; 3]],
+}
+
+impl raster::Kernel for MatrixRows<'_> {
+    type Output = ();
+    #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+    #[inline(always)]
+    fn run(self) {
+        for px in self.pixels {
+            *px = RgbShaper::convert_matrix(self.linear, self.matrix, self.enc, *px);
         }
     }
 }

@@ -1545,7 +1545,7 @@ Implements `std::error::Error`; `InterpError::Pdf(e)` has `e` as its `source()`.
 **Supported:** x86-64 (AMD and Intel) and `aarch64` (ARM / Apple Silicon). The hardware each claim was tested on is listed in the README's [Tested hardware](../README.md#tested-hardware); anything else is untested.
 
 **x86-64:**
-- AVX2 SIMD blend and fill paths are runtime-detected with a scalar fallback.
+- AVX2 SIMD blend and fill paths are runtime-detected with a scalar fallback. The image resampler, the separable image sampler and the 8-bit ICC matrix conversion also run compiled for x86-64-v3 (AVX2, FMA) on a CPU that has it (`rasterrocket_render::vectorised`, `Kernel`), with identical output.
 - AVX-512 (`avx512f/bw/vl/dq/vnni/vpopcntdq` and related sub-extensions) paths are runtime-detected too, in the default build. `RUSTFLAGS="-C target-cpu=native"` is the opt-in for a build tied to the build host's CPU. Developed and benchmarked on an AMD Ryzen 9900X3D.
 - All Intel consumer CPUs (Alder/Raptor/Arrow Lake) have AVX2; AVX-512 is disabled on them — Xeon only. Of Intel CPUs only an i7-8700K (Coffee Lake, AVX2) is tested.
 
