@@ -778,8 +778,18 @@ fn roll(stack: &mut Vec<PsVal>) -> Option<()> {
         return Some(());
     }
     let start = stack.len().checked_sub(n)?;
-    // n ≤ i32::MAX, so the remainder lies in [0, n).
-    let shift = usize::try_from(i64::from(j).rem_euclid(i64::try_from(n).ok()?)).ok()?;
+    // The shift is `j` modulo `n`, in [0, n); a `j` in (−n, n), the usual
+    // case, needs no division.  n ≤ i32::MAX.
+    let n_i64 = i64::try_from(n).ok()?;
+    let j = i64::from(j);
+    let shift = if (0..n_i64).contains(&j) {
+        j
+    } else if (-n_i64..0).contains(&j) {
+        j + n_i64
+    } else {
+        j.rem_euclid(n_i64)
+    };
+    let shift = usize::try_from(shift).ok()?;
     stack[start..].rotate_right(shift);
     Some(())
 }
@@ -787,14 +797,19 @@ fn roll(stack: &mut Vec<PsVal>) -> Option<()> {
 /// A stack number as a 32-bit integer; `None` when it is not integral or
 /// lies outside the `i32` range.
 fn to_i32(n: f64) -> Option<i32> {
-    if n.fract() != 0.0 || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&n) {
+    if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&n) {
         return None;
     }
+    // Within the range the cast truncates towards zero, so `n` is integral
+    // exactly when the truncation converts back to it.
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "n is integral and within the i32 range"
+        reason = "n is within the i32 range; a fraction is detected below"
     )]
-    Some(n as i32)
+    let i = n as i32;
+    #[expect(clippy::float_cmp, reason = "integrality is an exact test")]
+    let integral = f64::from(i) == n;
+    integral.then_some(i)
 }
 
 /// A stack number as a non-negative count for `index`, `copy` and `roll`.
@@ -940,6 +955,42 @@ mod tests {
     fn an_over_long_program_is_rejected_before_it_runs() {
         let src = format!("{{{}}}", " 1 pop".repeat(MAX_PS_TOKENS / 2));
         assert!(matches!(parse_err(&src), ParseError::TooLong(_)));
+    }
+
+    /// `n j roll` rotates the top `n` entries by `j` modulo `n` for a `j`
+    /// within, below and beyond `(−n, n)`.
+    #[test]
+    fn roll_shifts_by_j_modulo_n() {
+        for n in 1..=4_i64 {
+            for j in -9..=9_i64 {
+                let src = format!("{{ 1 2 3 4 {n} {j} roll }}");
+                let mut want = vec![1.0, 2.0, 3.0, 4.0];
+                let start = usize::try_from(4 - n).unwrap();
+                let shift = usize::try_from(j.rem_euclid(n)).unwrap();
+                want[start..].rotate_right(shift);
+                assert_eq!(run(&src, &[], 4), Some(want), "{n} {j} roll");
+            }
+        }
+    }
+
+    /// An integer operand is integral and within the `i32` range; `-0` is 0.
+    #[test]
+    fn integer_operands_are_integral_i32() {
+        assert_eq!(to_i32(-0.0), Some(0));
+        assert_eq!(to_i32(7.0), Some(7));
+        assert_eq!(to_i32(-7.0), Some(-7));
+        assert_eq!(to_i32(f64::from(i32::MAX)), Some(i32::MAX));
+        assert_eq!(to_i32(f64::from(i32::MIN)), Some(i32::MIN));
+        for bad in [
+            2.5,
+            -0.5,
+            f64::from(i32::MAX) + 1.0,
+            f64::from(i32::MIN) - 1.0,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            assert_eq!(to_i32(bad), None, "{bad}");
+        }
     }
 
     /// A stack doubled to 65 536 entries and rolled at depth 50 000 a
