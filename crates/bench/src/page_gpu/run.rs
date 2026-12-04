@@ -1,5 +1,5 @@
 //! Page-level GPU raster benchmark: a whole page rendered from its paint
-//! commands in one submission on a Vulkan or Direct3D 12 device, against the
+//! commands in one submission on a Vulkan, CUDA or Direct3D 12 device, against the
 //! CPU page render.
 //!
 //! The document is `--pages` Letter pages of `--stars` random solid stars
@@ -33,15 +33,17 @@
 //! Run:
 //! ```text
 //! cargo build --release -p bench --features vulkan --bin page_gpu_bench
+//! cargo build --release -p bench --features cuda --bin page_gpu_bench
 //! cargo build --release -p bench --features d3d12 --bin page_gpu_bench   # Windows
-//! target/release/page_gpu_bench [--api vulkan|d3d12] [--device NAME|INDEX] [--pages 5]
+//! target/release/page_gpu_bench [--api vulkan|cuda|d3d12] [--device NAME|INDEX] [--pages 5]
 //!     [--first 1] [--stars 300] [--dpi 150] [--iters 9] [--warmup 2] [--threads N]
 //!     [--mode report|page|cpu|gpu|both] [--write-pdf PATH] [--pdf PATH]
 //! ```
 //! `--api` picks the backend (default `vulkan`), at run time, so one binary
 //! built with both features serves both; a name whose feature is not built
 //! (`d3d12` off Windows) is an error.  The device defaults to
-//! `PDF_RASTER_VULKAN_DEVICE` or `PDF_RASTER_D3D12_DEVICE` by API, else the
+//! `PDF_RASTER_VULKAN_DEVICE`, `PDF_RASTER_CUDA_DEVICE` or
+//! `PDF_RASTER_D3D12_DEVICE` by API, else the
 //! device the backend ranks first.
 
 use std::hint::black_box;
@@ -132,6 +134,11 @@ impl Api for gpu::backend::vulkan::VulkanBackend {
     const DEVICE_ENV: &'static str = "PDF_RASTER_VULKAN_DEVICE";
 }
 
+#[cfg(feature = "cuda")]
+impl Api for gpu::backend::cuda::CudaBackend {
+    const DEVICE_ENV: &'static str = "PDF_RASTER_CUDA_DEVICE";
+}
+
 #[cfg(all(windows, feature = "d3d12"))]
 impl Api for gpu::backend::d3d12::D3d12Backend {
     const DEVICE_ENV: &'static str = "PDF_RASTER_D3D12_DEVICE";
@@ -143,10 +150,12 @@ pub fn main() {
     match cfg.api.as_str() {
         #[cfg(feature = "vulkan")]
         "vulkan" => run::<gpu::backend::vulkan::VulkanBackend>(&cfg),
+        #[cfg(feature = "cuda")]
+        "cuda" => run::<gpu::backend::cuda::CudaBackend>(&cfg),
         #[cfg(all(windows, feature = "d3d12"))]
         "d3d12" => run::<gpu::backend::d3d12::D3d12Backend>(&cfg),
         a => {
-            eprintln!("--api {a}: not vulkan or d3d12, or not built into this binary");
+            eprintln!("--api {a}: not vulkan, cuda or d3d12, or not built into this binary");
             std::process::exit(2);
         }
     }

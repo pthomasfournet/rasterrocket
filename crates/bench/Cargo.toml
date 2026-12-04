@@ -33,6 +33,8 @@ path = "src/page_gpu/main.rs"
 # Vulkan page-raster benchmark (`page_gpu_bench`): the library's GPU page
 # path, on the gpu crate's Vulkan backend.
 vulkan = ["dep:gpu", "gpu/vulkan", "pdf_raster/vulkan"]
+# The same benchmark on the gpu crate's CUDA backend.
+cuda   = ["dep:gpu", "gpu/cuda", "pdf_raster/cuda"]
 # The same benchmark on the gpu crate's Direct3D 12 backend (Windows only).
 d3d12  = ["dep:gpu", "gpu/d3d12", "pdf_raster/d3d12"]
 
