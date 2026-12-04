@@ -6,9 +6,10 @@
 //! floating-point result on a chart of device values, and reported as the
 //! largest and mean difference per profile.  A conversion of matrix/TRC
 //! profiles alone, whose model both evaluate exactly, is held within
-//! [`MAX_LEVELS_8`] at 8 bits and [`MAX_LEVELS_16`] at 16 bits, but for the
-//! perceptual and saturation intents without compensation from a version
-//! 4 source, which Little CMS compensates regardless ([`Case::exempt`]).
+//! [`MAX_LEVELS_8`] at 8 bits and [`MAX_LEVELS_16`] at 16 bits.  The
+//! working space is the version 4 profile it is as the destination of a
+//! source conversion, into which both compensate perceptual and saturation
+//! unasked, and a version 2 profile otherwise.
 //! A group-space conversion whose composite matrix the renderer scales by
 //! more than `1e-4` to keep neutrals neutral is reported only.  A conversion through a
 //! device ↔ PCS table is reported only: two CMMs
@@ -114,6 +115,15 @@ fn working_file(dir: &Path, space: WorkingSpace) -> PathBuf {
     path
 }
 
+/// The working space `space` as a version 4 profile file, the version of
+/// [`WorkingSpace::profile`].
+fn working_file_v4(dir: &Path, space: WorkingSpace) -> PathBuf {
+    let path = dir.join(format!("working-v4-{space:?}.icc"));
+    let bytes = space.profile().encode().expect("encodes");
+    std::fs::write(&path, bytes).expect("writes");
+    path
+}
+
 /// A running maximum and mean of differences.
 #[derive(Default, Clone, Copy)]
 struct Stats {
@@ -215,17 +225,6 @@ impl Case {
         args
     }
 
-    /// Perceptual and saturation without compensation from a version 4
-    /// source: Little CMS compensates them regardless.
-    fn exempt(self, source_v4: bool) -> bool {
-        source_v4
-            && !self.bpc
-            && matches!(
-                self.intent,
-                RenderingIntent::Perceptual | RenderingIntent::Saturation
-            )
-    }
-
     fn label(self) -> String {
         format!(
             "{}{}",
@@ -273,10 +272,6 @@ impl Profile {
             && p.lut_b_to_a_perceptual.is_none()
             && p.lut_b_to_a_colorimetric.is_none()
             && p.lut_b_to_a_saturation.is_none()
-    }
-
-    fn is_v4(&self) -> bool {
-        crate::pcs::black::is_v4(&self.parsed)
     }
 
     fn file(&self, dir: &Path) -> PathBuf {
@@ -534,7 +529,7 @@ fn source_conversions_agree_with_little_cms() {
         let path = profile.file(&dir);
         let (mut all8, mut all16) = (Stats::default(), Stats::default());
         for space in WorkingSpace::ALL {
-            let dest = working_file(&dir, space);
+            let dest = working_file_v4(&dir, space);
             for case in Case::ALL {
                 let target = ColourTarget::new(ColourIntent::new(case.intent, case.bpc), space);
                 let n8 = u8::try_from(n).expect("n");
@@ -550,10 +545,9 @@ fn source_conversions_agree_with_little_cms() {
                     ));
                     continue;
                 };
-                let exempt = case.exempt(profile.is_v4());
                 // The identity of a profile equal to the working space at 8
                 // bits is the device space's conversion, not the profile's.
-                let reported = exempt || !profile.is_matrix() || conv.is_device_equivalent();
+                let reported = !profile.is_matrix() || conv.is_device_equivalent();
                 for depth in [8u8, 16] {
                     let full = if depth == 8 { 255.0 } else { 65535.0 };
                     let chart = quantised(&chart(n), full);
@@ -587,12 +581,10 @@ fn source_conversions_agree_with_little_cms() {
                     }
                     let what = format!("{} {space:?} {}", profile.name, case.label());
                     report.record(&what, depth, stats, reported);
-                    if !exempt {
-                        if depth == 8 {
-                            all8.merge(stats);
-                        } else {
-                            all16.merge(stats);
-                        }
+                    if depth == 8 {
+                        all8.merge(stats);
+                    } else {
+                        all16.merge(stats);
                     }
                 }
             }

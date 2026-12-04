@@ -122,7 +122,8 @@ list is in [ROADMAP.md](ROADMAP.md). Defaults stay on the CPU: every GPU
 path is opt-in.
 
 - **Colour.** Input ICC conversions run under each object's rendering
-  intent, with black-point compensation as the document asks, and agree
+  intent, with black-point compensation as the document asks (always
+  under the perceptual and saturation intents), and agree
   with an independent colour engine to its precision. Under `--output-profile`, pages
   composite in a wide (ROMM-primaries) working space at 16 bits
   (`--working-space`); `--proof` shows a page as the press its

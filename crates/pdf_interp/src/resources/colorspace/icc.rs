@@ -7,8 +7,12 @@
 //! or `AToB2` table of the intent (ICC.1:2022 §8.10.2, `AToB0` standing in
 //! for a table the profile lacks), or, in a profile without such tables,
 //! its matrix/TRC model.  Each model compiles, per working space, at most
-//! once in each form (media-relative, ICC-absolute, black-point
-//! compensated); intents that select the same model share one conversion.
+//! once media-relative and once ICC-absolute, and once black-point
+//! compensated per source black its intents detect; intents that select
+//! the same model, and under compensation the same black, share one
+//! conversion.  Perceptual and saturation conversions are compensated
+//! whether or not compensation is on, the working space being a version 4
+//! profile ([`crate::pcs::black::compensates`]).
 //!
 //! A gray or RGB matrix/TRC model compiles into the shared shaper tables of
 //! `super::super::icc_shaper` for sRGB; for the wide space an RGB one
@@ -110,20 +114,32 @@ impl Model {
 
 /// The forms in which an [`IccProfile`] compiles each [`Model`]: plain,
 /// ICC-absolute, and with black-point compensation.  The conversion of
-/// model `m` in form `f` to working space `w` is held in slot
-/// `(w · FORMS + f) · MODELS + m`.
+/// model `m` in a plain or ICC-absolute form `f` to working space `w` is
+/// held in slot `(w · FORMS + f) · MODELS + m`; the compensated conversion
+/// of the model and source black of intent `i`, in slot
+/// `(w · FORMS + f) · MODELS + i.index()`, `i` the first intent of equal
+/// model and black.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Form {
     /// Media-relative, the model's PCS converted as it is.
     Plain = 0,
     /// ICC-absolute: the PCS scaled by the media white.
     Absolute = 1,
-    /// Media-relative with the model's black point mapped to sRGB black.
+    /// Media-relative with the source black of the intent mapped to the
+    /// working space's black, the PCS origin.
     Compensated = 2,
 }
 
-/// Number of models.
+/// Number of models, equal to the number of rendering intents, which
+/// index the compensated slots.
 const MODELS: usize = 4;
+
+const _: () = assert!(MODELS == RenderingIntent::ALL.len());
+
+/// Whether the working spaces are version 4 profiles, whose perceptual and
+/// saturation conversions into them compensate the source black
+/// ([`crate::pcs::black::compensates`]).
+const WORKING_SPACE_V4: bool = true;
 
 /// Number of forms.
 const FORMS: usize = 3;
@@ -159,9 +175,10 @@ pub(crate) struct IccProfile {
     /// [`RenderingIntent::index`]; an intent without one is not
     /// compensated.
     blacks_defined: [bool; 4],
-    /// The black-point luminance of each model as a conversion source (see
-    /// [`crate::pcs::black::source_black`]), detected on first use.
-    blacks: [OnceLock<f64>; MODELS],
+    /// The black-point luminance of the profile as a conversion source
+    /// under each intent (see [`crate::pcs::black::source_black`]), by
+    /// [`RenderingIntent::index`], detected on first use.
+    blacks: [OnceLock<f64>; 4],
     /// The conversion of each slot, compiled from the profile on first
     /// use; `None` when the profile does not convert.
     conversions: [OnceLock<Option<Arc<IccConversion>>>; SLOTS],
@@ -260,36 +277,51 @@ impl IccProfile {
 
     /// The slot of the conversion to `target`: the model the rendering
     /// intent selects, ICC-absolute when the intent is and the media white
-    /// is not D50, compensated when compensation is on, the intent is not
-    /// absolute, the profile defines a black under the intent and the
-    /// model's black is not the PCS origin, else plain, into the target's
-    /// working space.
+    /// is not D50; compensated when the conversion into the working space
+    /// compensates ([`crate::pcs::black::compensates_into`]: perceptual
+    /// and saturation always, relative colorimetry when compensation is
+    /// on), the profile defines a black under the intent and that black is
+    /// not the PCS origin, held under the first intent of the same model
+    /// and black; else plain, into the target's working space.
     fn slot(&self, target: ColourTarget) -> usize {
-        let intent = target.intent;
-        let model = self.models[intent.intent.index()];
-        let form = match intent.intent {
-            RenderingIntent::AbsoluteColorimetric if self.absolute.is_some() => Form::Absolute,
-            RenderingIntent::AbsoluteColorimetric => Form::Plain,
-            _ if intent.bpc
-                && self.blacks_defined[intent.intent.index()]
-                && self.black(model) > BLACK_EPSILON =>
-            {
-                Form::Compensated
+        let intent = target.intent.intent;
+        let model = self.models[intent.index()];
+        let (form, index) = match intent {
+            RenderingIntent::AbsoluteColorimetric if self.absolute.is_some() => {
+                (Form::Absolute, model as usize)
             }
-            _ => Form::Plain,
+            RenderingIntent::AbsoluteColorimetric => (Form::Plain, model as usize),
+            _ if crate::pcs::black::compensates_into(
+                WORKING_SPACE_V4,
+                intent.cms(),
+                target.intent.bpc,
+            ) && self.blacks_defined[intent.index()]
+                && self.black(intent) > BLACK_EPSILON =>
+            {
+                let black = self.black(intent).to_bits();
+                let first = RenderingIntent::ALL
+                    .into_iter()
+                    .filter(|&i| {
+                        i != RenderingIntent::AbsoluteColorimetric && self.blacks_defined[i.index()]
+                    })
+                    .find(|&i| self.models[i.index()] == model && self.black(i).to_bits() == black)
+                    .unwrap_or(intent);
+                (Form::Compensated, first.index())
+            }
+            _ => (Form::Plain, model as usize),
         };
-        (target.space.index() * FORMS + form as usize) * MODELS + model as usize
+        (target.space.index() * FORMS + form as usize) * MODELS + index
     }
 
-    /// The black-point luminance of `model` as a conversion source,
-    /// detected on first use; 0 without a profile, or when detection fails,
-    /// which is logged.
-    fn black(&self, model: Model) -> f64 {
-        *self.blacks[model as usize].get_or_init(|| {
+    /// The black-point luminance of the profile as a conversion source
+    /// under `intent`, detected on first use; 0 without a profile, or when
+    /// detection fails, which is logged.
+    fn black(&self, intent: RenderingIntent) -> f64 {
+        *self.blacks[intent.index()].get_or_init(|| {
             let Some(profile) = &self.profile else {
                 return 0.0;
             };
-            crate::pcs::black::source_black(profile, model.intent())
+            crate::pcs::black::source_black(profile, intent.cms())
                 .map_err(|e| {
                     log::warn!(
                         "colorspace: ICC black point not found, converting without \
@@ -328,8 +360,13 @@ impl IccProfile {
     /// components, which is logged.
     fn compile(&self, slot: usize) -> Option<IccConversion> {
         let profile = self.profile.as_ref()?;
-        let model = Model::ALL[slot % MODELS];
         let form = [Form::Plain, Form::Absolute, Form::Compensated][slot / MODELS % FORMS];
+        let (model, black) = if form == Form::Compensated {
+            let intent = RenderingIntent::ALL[slot % MODELS];
+            (self.models[intent.index()], self.black(intent))
+        } else {
+            (Model::ALL[slot % MODELS], 0.0)
+        };
         let space = WorkingSpace::ALL[slot / (MODELS * FORMS)];
         let conversion = if model == Model::Matrix {
             match form {
@@ -344,14 +381,14 @@ impl IccProfile {
                         matrix_conversion(&scaled, self.n, space, IDENTITY_MAPS)
                     }
                 }
-                Form::Compensated => compensation_maps(profile, self.black(model))
+                Form::Compensated => compensation_maps(profile, black)
                     .and_then(|maps| matrix_conversion(profile, self.n, space, maps)),
             }
         } else {
             let adjustment = match form {
                 Form::Plain => PcsAdjustment::None,
                 Form::Absolute => PcsAdjustment::Absolute(self.absolute?),
-                Form::Compensated => PcsAdjustment::Compensated(self.black(model)),
+                Form::Compensated => PcsAdjustment::Compensated(black),
             };
             match self.n {
                 1 => tabulated::<1>(profile, model.intent(), adjustment, space),

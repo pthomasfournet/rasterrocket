@@ -52,6 +52,26 @@ pub(crate) fn is_v4(profile: &ColorProfile) -> bool {
     profile.version() >= ProfileVersion::V4_0 && profile.version() != ProfileVersion::Unknown
 }
 
+/// Whether a conversion to `dest` under `intent` compensates the black
+/// point (ISO 18619): never under absolute colorimetry; under perceptual
+/// and saturation when `bpc` asks for it or `dest` is a version 4 profile
+/// (the black of that profile's perceptual and saturation connection being
+/// defined, [`PERCEPTUAL_BLACK_Y`] or its matrix/TRC model's); under
+/// relative colorimetry when `bpc` asks for it.  The version of the source
+/// does not enter.
+pub(crate) fn compensates(dest: &ColorProfile, intent: RenderingIntent, bpc: bool) -> bool {
+    compensates_into(is_v4(dest), intent, bpc)
+}
+
+/// [`compensates`] for a destination of version 4 when `v4`.
+pub(crate) const fn compensates_into(v4: bool, intent: RenderingIntent, bpc: bool) -> bool {
+    match intent {
+        RenderingIntent::AbsoluteColorimetric => false,
+        RenderingIntent::Perceptual | RenderingIntent::Saturation => bpc || v4,
+        RenderingIntent::RelativeColorimetric => bpc,
+    }
+}
+
 /// The neutral `L*` ramp of 256 steps from 0 to 100 through `dest` under
 /// `intent` and back under relative colorimetry: `(L* in, L* out)`, the
 /// outputs made non-increasing towards the dark end.
@@ -195,16 +215,19 @@ pub(crate) fn darkest_colorant_y(
 }
 
 /// The luminance of `profile`'s black point as the source of a conversion
-/// under `intent` (ISO 18619 §6, as Little CMS detects it), at most
-/// [`MAX_BLACK_Y`], else 0:
+/// under `intent` (ISO 18619 §6), at most [`MAX_BLACK_Y`], else 0:
 ///
 /// - an intent for which the profile defines no black
 ///   ([`defines_source_black`]): 0;
 /// - perceptual or saturation tables of a version 4 profile: the black of
-///   the perceptual reference medium, [`PERCEPTUAL_BLACK_Y`];
+///   the perceptual reference medium, [`PERCEPTUAL_BLACK_Y`], also when the
+///   profile has a matrix/TRC model besides, the tables being the model its
+///   conversions evaluate; the matrix/TRC model of a version 4 profile
+///   without tables: its darkest colorant under relative colorimetry;
 /// - relative colorimetry from a CMYK output profile: the round trip
 ///   through the device of the PCS black under perceptual, which discounts
-///   the ink limit; for a version 4 profile, whose perceptual PCS black is
+///   the ink limit, back through the colorimetric table or, absent, the
+///   perceptual one; for a version 4 profile, whose perceptual PCS black is
 ///   the reference medium's, of that black;
 /// - otherwise the darkest device value under `intent`: no colorant of an
 ///   additive space, every ink of a subtractive one.
@@ -318,6 +341,32 @@ mod tests {
         let y = source_black(&profile, RenderingIntent::RelativeColorimetric).unwrap();
         let l = y_to_lab_l(y);
         assert!((l - 10.9).abs() < 0.5, "L* {l}");
+    }
+
+    /// Unasked, perceptual and saturation are compensated into a version 4
+    /// destination only, whatever the source's version: `transicc -n -c0
+    /// -i printer-gray-v4.icc -t0` (Little CMS 2.17, version 4 source)
+    /// gives 0 at black to its own sRGB, a version 4 profile, and 23.47 to
+    /// a version 2 sRGB profile, where `-t1` gives 23.50.
+    #[test]
+    fn the_destination_version_decides_unasked_compensation() {
+        use RenderingIntent::{AbsoluteColorimetric, Perceptual, RelativeColorimetric, Saturation};
+        let fixture = |name: &str| {
+            let path = format!(
+                "{}/../../tests/fixtures/icc/{name}.icc",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            ColorProfile::new_from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let (v2, v4) = (fixture("printer-cmyk-v2"), fixture("printer-cmyk-v4"));
+        for intent in [Perceptual, Saturation] {
+            assert!(compensates(&v4, intent, false));
+            assert!(!compensates(&v2, intent, false));
+            assert!(compensates(&v2, intent, true));
+        }
+        assert!(!compensates(&v4, RelativeColorimetric, false));
+        assert!(compensates(&v2, RelativeColorimetric, true));
+        assert!(!compensates(&v4, AbsoluteColorimetric, true));
     }
 
     #[test]

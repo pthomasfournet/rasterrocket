@@ -25,8 +25,8 @@ use moxcms::{ColorProfile, RenderingIntent};
 use crate::WorkingSpace;
 use crate::pcs::D50;
 use crate::pcs::black::{
-    MAX_BLACK_Y, PERCEPTUAL_BLACK_Y, is_v4, lab_l_to_y, lifted_srgb_curve, round_trip_ramp,
-    source_black,
+    MAX_BLACK_Y, PERCEPTUAL_BLACK_Y, compensates, is_v4, lab_l_to_y, lifted_srgb_curve,
+    round_trip_ramp, source_black,
 };
 
 /// The source profile of a conversion to `dest` under `intent`: the
@@ -73,13 +73,11 @@ fn perceptual_v4_tables(dest: &ColorProfile, intent: RenderingIntent) -> bool {
 /// is lifted to for a conversion to `dest` under `intent`, or `None` for
 /// none.
 ///
-/// A perceptual or saturation conversion to a version 4 profile always
-/// compensates the black point: through its tables to the black of the
-/// perceptual reference medium (ICC.1:2022 §6.3.4.4), to a matrix/TRC
-/// destination to the destination's own.  To a version 2 profile, and
-/// under relative colorimetry, the black is compensated, to the
-/// destination's own, when `bpc` asks for it; under absolute colorimetry
-/// never.  A destination's own black is [`destination_black`]'s.
+/// The black is compensated when [`compensates`] says so (a perceptual or
+/// saturation conversion to a version 4 profile always): through version 4
+/// perceptual or saturation tables to the black of the perceptual reference
+/// medium (ICC.1:2022 §6.3.4.4), otherwise to the destination's own,
+/// [`destination_black`]'s.
 ///
 /// # Errors
 ///
@@ -89,18 +87,11 @@ pub(super) fn black_lift(
     intent: RenderingIntent,
     bpc: bool,
 ) -> Result<Option<f64>, String> {
-    let own_black = match intent {
-        RenderingIntent::Perceptual | RenderingIntent::Saturation => {
-            if perceptual_v4_tables(dest, intent) {
-                return Ok(Some(PERCEPTUAL_BLACK_Y));
-            }
-            bpc || is_v4(dest)
-        }
-        RenderingIntent::RelativeColorimetric => bpc,
-        RenderingIntent::AbsoluteColorimetric => false,
-    };
-    if !own_black {
+    if !compensates(dest, intent, bpc) {
         return Ok(None);
+    }
+    if perceptual_v4_tables(dest, intent) {
+        return Ok(Some(PERCEPTUAL_BLACK_Y));
     }
     destination_black(dest, intent).map(Some)
 }

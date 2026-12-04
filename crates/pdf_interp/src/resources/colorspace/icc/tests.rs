@@ -621,13 +621,56 @@ fn table_profile<const N: usize>() -> Vec<u8> {
     bytes
 }
 
+/// A version 4 RGB display profile with both device → PCS models: the sRGB
+/// matrix/TRC model and `lut16Type` tables to XYZ, neutral, through a CLUT
+/// of two nodes a side, `Y` linear in the mean colorant from the black of
+/// the perceptual reference medium (`AToB0`, `AToB2`) and from `L* = 8`
+/// (`AToB1`) to 1.
+fn matrix_and_tables_profile() -> Vec<u8> {
+    use crate::pcs::black::{PERCEPTUAL_BLACK_Y, lab_l_to_y};
+    use moxcms::{LutDataType, LutStore, LutType, LutWarehouse, Matrix3d};
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "values in [0, 65 535]"
+    )]
+    let level = |v: f64| v.round() as u16;
+    let table = |y0: f64| {
+        let clut: Vec<u16> = (0..8u32)
+            .flat_map(|node| {
+                let y = (1.0 - y0).mul_add(f64::from(node.count_ones()) / 3.0, y0);
+                // The XYZ encoding of `lut16Type`: 1.0 is 32 768.
+                crate::pcs::D50.map(|w| level(w * y * 32_768.0))
+            })
+            .collect();
+        LutWarehouse::Lut(LutDataType {
+            num_input_channels: 3,
+            num_output_channels: 3,
+            num_clut_grid_points: 2,
+            matrix: Matrix3d::IDENTITY,
+            num_input_table_entries: 2,
+            num_output_table_entries: 2,
+            input_table: LutStore::Store16([0, 65_535].repeat(3)),
+            clut_table: LutStore::Store16(clut),
+            output_table: LutStore::Store16([0, 65_535].repeat(3)),
+            lut_type: LutType::Lut16,
+        })
+    };
+    let mut profile = ColorProfile::new_srgb();
+    profile.cicp = None;
+    profile.lut_a_to_b_perceptual = Some(table(PERCEPTUAL_BLACK_Y));
+    profile.lut_a_to_b_colorimetric = Some(table(lab_l_to_y(8.0)));
+    profile.lut_a_to_b_saturation = Some(table(PERCEPTUAL_BLACK_Y));
+    profile.encode().expect("encodes")
+}
+
 /// Saturation from a profile without a saturation table converts through
 /// the perceptual table and, with compensation on, is not compensated: the
 /// profile defines no black under the intent, so its black is the PCS
 /// origin.  `transicc -n -i <profile> -o '*sRGB' -t2 -b` (Little CMS
 /// 2.17) gives the values below for black, a midtone and white, which the
-/// 16-bit conversion meets within a quarter of an 8-bit level; with `-t0
-/// -b` the perceptual black maps to 0.
+/// 16-bit conversion meets within a quarter of an 8-bit level; with `-t0`,
+/// `-b` given or not, the perceptual black maps to 0.
 #[test]
 fn saturation_without_its_table_is_perceptual_uncompensated() {
     /// A colour value and the sRGB value expected of it.
@@ -669,13 +712,21 @@ fn saturation_without_its_table_is_perceptual_uncompensated() {
         assert!(
             alike(
                 compensated(RenderingIntent::Saturation),
+                plain(RenderingIntent::Saturation)
+            ),
+            "{n} components"
+        );
+        // The perceptual intent, whose table it is, is compensated, asked
+        // or not.
+        assert!(
+            !alike(
+                compensated(RenderingIntent::Saturation),
                 plain(RenderingIntent::Perceptual)
             ),
             "{n} components"
         );
-        // The perceptual intent, whose table it is, is compensated.
         assert!(
-            !alike(
+            alike(
                 compensated(RenderingIntent::Perceptual),
                 plain(RenderingIntent::Perceptual)
             ),
@@ -761,4 +812,222 @@ fn equal_unusable_streams_keep_their_own_alternates() {
         *lab,
         IccConversion::Alternate(ColorSpace::Lab(_), _)
     ));
+}
+
+/// Assert that `conv` converts each colour value of `want` at 16 bits to
+/// its sRGB value, clipped to `[0, 255]`, within `tol` of an 8-bit level.
+fn assert_converts(
+    doc: &Document,
+    conv: &IccConversion,
+    want: &[(Vec<f64>, [f64; 3])],
+    tol: f64,
+    what: &str,
+) {
+    for (comps, want) in want {
+        let want = want.map(|v| v.clamp(0.0, 255.0));
+        let wide = conv.convert::<u16>(doc, comps).expect("converts");
+        for (got, w) in wide.iter().zip(want) {
+            let got = f64::from(*got) / 257.0;
+            assert!(
+                (got - w).abs() <= tol,
+                "{what} at {comps:?}: {wide:?} for {want:?}"
+            );
+        }
+    }
+}
+
+/// The colour values `levels` of `n` equal components, as 8-bit levels,
+/// paired with the sRGB values `rows`.
+fn neutral_values<const K: usize>(
+    n: usize,
+    levels: [f64; K],
+    rows: [[f64; 3]; K],
+) -> Vec<(Vec<f64>, [f64; 3])> {
+    levels
+        .map(|v| vec![v / 255.0; n])
+        .into_iter()
+        .zip(rows)
+        .collect()
+}
+
+/// The working spaces are version 4 profiles, into which a perceptual or
+/// saturation conversion compensates the source black.
+#[test]
+fn the_working_spaces_are_version_4_destinations() {
+    for space in WorkingSpace::ALL {
+        assert_eq!(
+            crate::pcs::black::is_v4(&space.profile()),
+            WORKING_SPACE_V4,
+            "{space:?}"
+        );
+    }
+}
+
+/// A perceptual or saturation conversion into the working space, a
+/// version 4 profile, compensates the source black without being asked;
+/// relative colorimetry does not.  Little CMS 2.17, whose sRGB is a
+/// version 4 profile, gives the values below with `transicc -n -c0 -i
+/// <profile> -o '*sRGB'` and `-t0`, `-t2` or `-t1`, no `-b`, at the gray
+/// levels 0, 128 and 255 (with `-t0` to a version 2 sRGB profile the
+/// version 4 gray printer's black is 23.5): the version 4 gray printer,
+/// whose tone curve lifts its black to `L* = 8`, and the version 2 gray
+/// table profile, whose perceptual black is `L* = 6` and which has no
+/// saturation table, so defines no saturation black.  The 16-bit
+/// conversion meets them within a quarter of an 8-bit level.
+#[test]
+fn perceptual_and_saturation_compensate_unasked() {
+    use RenderingIntent::{Perceptual, RelativeColorimetric, Saturation};
+    let levels = [0.0, 128.0, 255.0];
+    let printer = neutral_values(1, levels, [0.0, 146.4074, 255.0].map(|v| [v; 3]));
+    let printer_relative = neutral_values(1, levels, [23.5031, 147.8523, 255.0].map(|v| [v; 3]));
+    let table_perceptual = neutral_values(
+        1,
+        levels,
+        [
+            [-0.1620, -1.2459, 14.6854],
+            [139.9604, 138.8278, 141.7648],
+            [247.6168, 246.1820, 242.3716],
+        ],
+    );
+    let table_saturation = neutral_values(
+        1,
+        levels,
+        [
+            [19.1721, 18.4763, 27.4723],
+            [141.1539, 140.0410, 142.9274],
+            [247.6668, 246.2419, 242.4584],
+        ],
+    );
+    let cases = [
+        (fixture("printer-gray-v4"), Perceptual, &printer),
+        (fixture("printer-gray-v4"), Saturation, &printer),
+        (
+            fixture("printer-gray-v4"),
+            RelativeColorimetric,
+            &printer_relative,
+        ),
+        (gray_table_profile(), Perceptual, &table_perceptual),
+        (gray_table_profile(), Saturation, &table_saturation),
+    ];
+    for (bytes, intent, want) in cases {
+        let doc = make_doc_with_stream(&bytes, " /N 1");
+        let unasked = ColourIntent::new(intent, false);
+        let conv = IccConversion::load(&doc, (2, 0), 1, srgb(unasked)).expect("compiles");
+        assert_converts(&doc, &conv, want, 0.25, &format!("{intent:?}"));
+        let asked = ColourIntent::new(intent, true);
+        let alike = IccConversion::converts_alike(&doc, (2, 0), 1, asked, unasked);
+        let compensated_alike = intent != RelativeColorimetric;
+        assert_eq!(alike, compensated_alike, "{intent:?}");
+    }
+}
+
+/// A version 4 profile with both a matrix/TRC model and tables converts
+/// through its tables, whose perceptual black is that of the perceptual
+/// reference medium: that black is the one compensated.  `transicc -n -c0
+/// -i <profile> -o '*sRGB' -t0` (Little CMS 2.17) takes the black of the
+/// matrix/TRC model instead, the darkest colorant under relative
+/// colorimetry, `L* = 8` through `AToB1`, and gives −17.83, 97.47, 136.18
+/// and 187.40 at the gray levels 0, 32, 64 and 128; with the colorant tags
+/// removed (the `rXYZ` tag signature renamed), so with the tables' own
+/// black, it gives the values below, which the 16-bit conversion meets
+/// within a quarter of an 8-bit level.
+#[test]
+fn a_v4_profile_with_both_models_has_its_tables_black() {
+    let bytes = matrix_and_tables_profile();
+    let profile = ColorProfile::new_from_slice(&bytes).expect("parses");
+    for intent in [
+        moxcms::RenderingIntent::Perceptual,
+        moxcms::RenderingIntent::Saturation,
+    ] {
+        let y = crate::pcs::black::source_black(&profile, intent).unwrap();
+        assert!(
+            (y - crate::pcs::black::PERCEPTUAL_BLACK_Y).abs() < 1e-12,
+            "{intent:?}: {y}"
+        );
+    }
+    let doc = make_doc_with_stream(&bytes, " /N 3");
+    let perceptual = ColourIntent::new(RenderingIntent::Perceptual, false);
+    let conv = IccConversion::load(&doc, (2, 0), 3, srgb(perceptual)).expect("compiles");
+    assert!(matches!(*conv, IccConversion::Transform { n: 3, .. }));
+    let want = neutral_values(
+        3,
+        [0.0, 32.0, 64.0, 128.0, 255.0],
+        [
+            [-0.0612, 0.0472, -0.0115],
+            [99.2597, 99.2812, 99.2649],
+            [137.1966, 137.2170, 137.1998],
+            [187.8484, 187.8516, 187.8440],
+            [255.0016, 254.9997, 254.9984],
+        ],
+    );
+    assert_converts(&doc, &conv, &want, 0.25, "perceptual");
+}
+
+/// `bytes` with the signature of tag `tag` in its tag table renamed to
+/// `zzzz`, a tag no reader knows: the profile without that tag.
+fn without_tag(mut bytes: Vec<u8>, tag: [u8; 4]) -> Vec<u8> {
+    let count = u32::from_be_bytes(bytes[128..132].try_into().unwrap());
+    for entry in 0..usize::try_from(count).unwrap() {
+        let at = 132 + 12 * entry;
+        if bytes[at..at + 4] == tag {
+            bytes[at..at + 4].copy_from_slice(b"zzzz");
+        }
+    }
+    bytes
+}
+
+/// A CMYK printer profile without `AToB1` converts under relative
+/// colorimetry through `AToB0`, and its black there is the round trip of
+/// the PCS black through the device, into it under perceptual and back,
+/// not the darkest ink through `AToB0`.  `transicc -n -c0 -i <profile>
+/// -t1 -b` (Little CMS 2.17, to its sRGB) on the test printers with the
+/// `A2B1` tag signature renamed gives the values below at full ink, 80 %
+/// black, 50 % of every ink and no ink; the 16-bit conversion meets them
+/// within a quarter of an 8-bit level.  The blacks are `L* = 0.43`
+/// (version 2) and 2.93 (version 4; 2.94 here, whose round trip starts at
+/// the reference medium's black, `L* = 3.14`, not at 0); without `-b` the
+/// version 2 printer's full ink gives 1.71, 0, 0.
+#[test]
+fn relative_colorimetry_without_its_table_has_the_round_trip_black() {
+    let inks = |rows: [[f64; 3]; 4]| -> Vec<(Vec<f64>, [f64; 3])> {
+        [[1.0; 4], [0.0, 0.0, 0.0, 0.8], [0.5; 4], [0.0; 4]]
+            .map(|ink| ink.to_vec())
+            .into_iter()
+            .zip(rows)
+            .collect()
+    };
+    let cases = [
+        (
+            "printer-cmyk-v2",
+            0.000_480,
+            inks([
+                [0.1256, -2.0106, -2.7797],
+                [40.6910, 39.4571, 39.0202],
+                [53.7030, 52.4206, 51.9669],
+                [257.4740, 255.7908, 255.2419],
+            ]),
+        ),
+        (
+            "printer-cmyk-v4",
+            0.003_245,
+            inks([
+                [-10.7260, -10.7260, -10.7260],
+                [36.5371, 36.5417, 36.5535],
+                [50.3144, 50.3189, 50.3308],
+                [254.9867, 254.9990, 255.0611],
+            ]),
+        ),
+    ];
+    for (name, black, want) in cases {
+        let bytes = without_tag(fixture(name), *b"A2B1");
+        let profile = ColorProfile::new_from_slice(&bytes).expect("parses");
+        assert!(profile.lut_a_to_b_colorimetric.is_none());
+        let relative = moxcms::RenderingIntent::RelativeColorimetric;
+        let y = crate::pcs::black::source_black(&profile, relative).unwrap();
+        assert!((y - black).abs() < 2.5e-5, "{name}: Y {y}");
+        let doc = make_doc_with_stream(&bytes, " /N 4");
+        let intent = ColourIntent::new(RenderingIntent::RelativeColorimetric, true);
+        let conv = IccConversion::load(&doc, (2, 0), 4, srgb(intent)).expect("compiles");
+        assert_converts(&doc, &conv, &want, 0.25, name);
+    }
 }
