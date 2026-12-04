@@ -25,22 +25,22 @@ mod staged;
 pub use blit_page::{BlitScratch, BlitSource, blit_image, blit_image_box};
 pub use scratch::{DeviceScratch, ScratchPool};
 mod icc_clut;
-#[cfg(any(feature = "vulkan", feature = "d3d12"))]
+#[cfg(any(feature = "vulkan", feature = "d3d12", feature = "cuda"))]
 #[cfg_attr(
     not(any(device_pages, test)),
-    expect(dead_code, reason = "only the Vulkan and D3D12 backends consume it")
+    expect(dead_code, reason = "only the page devices consume it")
 )]
 mod kernel_status;
 pub use icc_clut::{IccClutScratch, icc_clut, icc_clut_matches_cpu, icc_clut16, random_grid};
 pub mod cuda;
 #[cfg(feature = "d3d12")]
 pub mod d3d12;
-#[cfg(any(feature = "vulkan", feature = "d3d12"))]
+#[cfg(any(feature = "vulkan", feature = "d3d12", feature = "cuda"))]
 pub mod page_device;
-#[cfg(any(feature = "vulkan", feature = "d3d12"))]
+#[cfg(any(feature = "vulkan", feature = "d3d12", feature = "cuda"))]
 #[cfg_attr(
     not(device_pages),
-    expect(dead_code, reason = "only the Vulkan and D3D12 backends consume it")
+    expect(dead_code, reason = "only the page devices consume it")
 )]
 mod page_job;
 pub mod params;
@@ -48,7 +48,7 @@ pub mod select;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 
-#[cfg(any(feature = "vulkan", feature = "d3d12"))]
+#[cfg(any(feature = "vulkan", feature = "d3d12", feature = "cuda"))]
 pub use error::DEVICE_LOST_CAUSE;
 pub use error::{BackendError, Result, SelectionFailure};
 
@@ -89,10 +89,10 @@ pub(crate) fn copy_len(
 /// # Errors
 /// [`BackendError::DeviceLimit`] in thread groups, for the first dimension
 /// above its maximum.
-#[cfg(any(feature = "vulkan", feature = "d3d12"))]
+#[cfg(any(feature = "vulkan", feature = "d3d12", feature = "cuda"))]
 #[cfg_attr(
     not(any(device_pages, test)),
-    expect(dead_code, reason = "only the Vulkan and D3D12 backends consume it")
+    expect(dead_code, reason = "only the page devices consume it")
 )]
 pub(crate) fn check_dispatch_groups(
     kernel: &'static str,
@@ -537,10 +537,10 @@ pub trait GpuBackend: Send + Sync + sealed::Sealed {
 /// and the time it held the lock: page runs hold the device one at a time,
 /// so that is the device's time for the run.  A poisoned lock is taken
 /// over: the lock guards no data.
-#[cfg(any(feature = "vulkan", feature = "d3d12"))]
+#[cfg(any(feature = "vulkan", feature = "d3d12", feature = "cuda"))]
 #[cfg_attr(
     not(device_pages),
-    expect(dead_code, reason = "only the Vulkan and D3D12 backends consume it")
+    expect(dead_code, reason = "only the page devices consume it")
 )]
 pub(crate) fn run_page_held<B, F>(
     backend: &B,
@@ -649,7 +649,7 @@ mod tests {
 
     /// A dispatch above the group count of any dimension is a device
     /// limit, in thread groups, which keeps the device.
-    #[cfg(any(feature = "vulkan", feature = "d3d12"))]
+    #[cfg(any(feature = "vulkan", feature = "d3d12", feature = "cuda"))]
     #[test]
     fn a_dispatch_above_the_group_count_is_a_device_limit() {
         let max = [65_535, 65_535, 1];

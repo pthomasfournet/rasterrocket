@@ -5,7 +5,8 @@
 //!
 //! - `device_pages`: set when the crate is built with a GPU backend that
 //!   renders whole pages on the device, i.e. when
-//!   `any(feature = "vulkan", all(windows, feature = "d3d12"))` holds;
+//!   `any(feature = "vulkan", feature = "cuda", all(windows, feature =
+//!   "d3d12"))` holds;
 //! - `gpu_devices`: set when the crate is built with any GPU decoder, compute
 //!   backend or device image cache a renderer can hold (`nvjpeg`,
 //!   `nvjpeg2k`, `vaapi`, `gpu-icc`, `cache`, `vulkan`, or `d3d12` on
@@ -21,7 +22,7 @@ fn main() {
     let feature = |name: &str| std::env::var_os(format!("CARGO_FEATURE_{name}")).is_some();
     let windows = std::env::var_os("CARGO_CFG_WINDOWS").is_some();
     let d3d12 = windows && feature("D3D12");
-    if feature("VULKAN") || d3d12 {
+    if feature("VULKAN") || feature("CUDA") || d3d12 {
         println!("cargo::rustc-cfg=device_pages");
     }
     if d3d12

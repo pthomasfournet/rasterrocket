@@ -17,6 +17,7 @@
 //!
 //! Run with:
 //!   `cargo test -p rasterrocket --features cache,gpu-validation --test cache_render_parity`
+//!   `cargo test -p rasterrocket --features cache,gpu-validation,cuda --test cache_render_parity` (GPU pages on CUDA too)
 //!   `cargo test -p rasterrocket --features cache,vulkan --test cache_render_parity`
 //!   `PDF_RASTER_VULKAN_DEVICE=radv cargo test -p rasterrocket --features cache,vulkan --test cache_render_parity`
 //!   `cargo test -p rasterrocket --features cache,d3d12 --test cache_render_parity` (Windows)
@@ -493,6 +494,12 @@ fn cached_images_on_a_device_page_render_identically(backend: Backend) {
 #[test]
 fn cached_images_on_a_vulkan_device_page_render_identically() {
     cached_images_on_a_device_page_render_identically(Backend::Vulkan);
+}
+
+#[cfg(all(feature = "gpu-validation", feature = "cuda"))]
+#[test]
+fn cached_images_on_a_cuda_device_page_render_identically() {
+    cached_images_on_a_device_page_render_identically(Backend::Cuda);
 }
 
 #[cfg(all(windows, feature = "d3d12"))]

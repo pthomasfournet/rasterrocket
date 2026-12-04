@@ -7,6 +7,8 @@ pub enum DeviceApi {
     Vulkan,
     /// Direct3D 12; required by `PDF_RASTER_REQUIRE_D3D12=1`.
     D3d12,
+    /// CUDA; required by `PDF_RASTER_REQUIRE_CUDA=1`.
+    Cuda,
 }
 
 impl DeviceApi {
@@ -15,6 +17,7 @@ impl DeviceApi {
         match self {
             Self::Vulkan => "PDF_RASTER_REQUIRE_VULKAN",
             Self::D3d12 => "PDF_RASTER_REQUIRE_D3D12",
+            Self::Cuda => "PDF_RASTER_REQUIRE_CUDA",
         }
     }
 
@@ -23,6 +26,7 @@ impl DeviceApi {
         match self {
             Self::Vulkan => "Vulkan",
             Self::D3d12 => "D3D12",
+            Self::Cuda => "CUDA",
         }
     }
 
@@ -60,8 +64,8 @@ pub fn or_skip<T, E: std::fmt::Display>(api: DeviceApi, opened: Result<T, E>) ->
 pub const GPU_PAGE_POLICY_VAR: &str = "RR_GPU_PAGE_POLICY";
 
 /// The forcing policy the GPU-page tests run under: the policy
-/// [`GPU_PAGE_POLICY_VAR`] names (`vulkan` or `d3d12`), `ForceVulkan`
-/// when it is unset or empty.
+/// [`GPU_PAGE_POLICY_VAR`] names (`vulkan`, `d3d12` or `cuda`),
+/// `ForceVulkan` when it is unset or empty.
 ///
 /// # Panics
 ///
@@ -74,8 +78,12 @@ pub fn gpu_page_policy() -> rasterrocket::BackendPolicy {
         return BackendPolicy::ForceVulkan;
     }
     match value.parse() {
-        Ok(policy @ (BackendPolicy::ForceVulkan | BackendPolicy::ForceD3d12)) => policy,
-        _ => panic!("{GPU_PAGE_POLICY_VAR}={value:?}: expected `vulkan` or `d3d12`"),
+        Ok(
+            policy @ (BackendPolicy::ForceVulkan
+            | BackendPolicy::ForceD3d12
+            | BackendPolicy::ForceCuda),
+        ) => policy,
+        _ => panic!("{GPU_PAGE_POLICY_VAR}={value:?}: expected `vulkan`, `d3d12` or `cuda`"),
     }
 }
 
@@ -86,18 +94,20 @@ impl DeviceApi {
         match policy {
             BackendPolicy::Auto | BackendPolicy::ForceVulkan => Some(Self::Vulkan),
             BackendPolicy::ForceD3d12 => Some(Self::D3d12),
+            BackendPolicy::ForceCuda => Some(Self::Cuda),
             _ => None,
         }
     }
 
     /// Set `config`'s device selector of the API to the one its
     /// environment variable (`PDF_RASTER_VULKAN_DEVICE`,
-    /// `PDF_RASTER_D3D12_DEVICE`) names.
+    /// `PDF_RASTER_D3D12_DEVICE`, `PDF_RASTER_CUDA_DEVICE`) names.
     pub fn select_from_env(self, config: &mut rasterrocket::SessionConfig) {
         use rasterrocket::SessionConfig;
         match self {
             Self::Vulkan => config.vulkan_device = SessionConfig::vulkan_device_from_env(),
             Self::D3d12 => config.d3d12_device = SessionConfig::d3d12_device_from_env(),
+            Self::Cuda => config.cuda_device = SessionConfig::cuda_device_from_env(),
         }
     }
 }
@@ -105,7 +115,7 @@ impl DeviceApi {
 /// [`or_skip`] for a GPU-page session under `policy`: a failure is a skip
 /// unless the run requires the API the policy renders on
 /// (`PDF_RASTER_REQUIRE_VULKAN` for Vulkan, `PDF_RASTER_REQUIRE_D3D12`
-/// for Direct3D 12).
+/// for Direct3D 12, `PDF_RASTER_REQUIRE_CUDA` for CUDA).
 ///
 /// # Panics
 ///

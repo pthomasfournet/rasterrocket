@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 #[cfg(device_pages)]
-use crate::device_init::{SessionDevice, init_backend};
+use crate::device_init::session_backend;
 use crate::{BackendPolicy, FormType, RasterError, SessionConfig, UnsupportedFeature};
 
 /// An opened PDF document ready for per-page rendering.
@@ -463,14 +463,16 @@ pub fn open_session_from_reader(
     open_session_from_bytes(bytes, config)
 }
 
-/// Why `policy` cannot run in this build: a `Force*` policy whose backend
-/// was not compiled in (`ForceVulkan` without the `vulkan` feature,
-/// `ForceD3d12` without the `d3d12` feature or off Windows, `ForceCuda`
-/// without `gpu-icc`, `cache`, `gpu-deskew` or `nvjpeg2k`; `nvjpeg` alone
-/// leaves nothing on the device, its decoder being disabled).  Without this gate the backend's
-/// cfg-gated initialisation disappears and the forced render silently runs
-/// on the CPU, the fallback the `Force*` variants exist to prevent.
-const fn uncompiled_backend(policy: BackendPolicy) -> Option<&'static str> {
+/// Why `policy` cannot run in this build, for a session that renders GPU
+/// pages when `gpu_pages`: a `Force*` policy whose backend was not
+/// compiled in (`ForceVulkan` without the `vulkan` feature, `ForceD3d12`
+/// without the `d3d12` feature or off Windows, `ForceCuda` without
+/// `gpu-icc`, `cache`, `gpu-deskew` or `nvjpeg2k`, or without `cuda` and
+/// `gpu_pages`; `nvjpeg` alone leaves nothing on the device, its decoder
+/// being disabled).  Without this gate the backend's cfg-gated
+/// initialisation disappears and the forced render silently runs on the
+/// CPU, the fallback the `Force*` variants exist to prevent.
+const fn uncompiled_backend(policy: BackendPolicy, gpu_pages: bool) -> Option<&'static str> {
     let vulkan = cfg!(feature = "vulkan");
     let d3d12 = cfg!(all(windows, feature = "d3d12"));
     let cuda = cfg!(any(
@@ -478,7 +480,7 @@ const fn uncompiled_backend(policy: BackendPolicy) -> Option<&'static str> {
         feature = "cache",
         feature = "gpu-deskew",
         feature = "nvjpeg2k"
-    ));
+    )) || (cfg!(feature = "cuda") && gpu_pages);
     match policy {
         BackendPolicy::ForceVulkan if !vulkan => Some(
             "ForceVulkan requires the `vulkan` Cargo feature; \
@@ -491,9 +493,15 @@ const fn uncompiled_backend(policy: BackendPolicy) -> Option<&'static str> {
             "ForceD3d12 (--backend d3d12) is available on Windows only; \
              pick another --backend."
         }),
+        BackendPolicy::ForceCuda if !cuda && cfg!(feature = "cuda") => Some(
+            "ForceCuda in a build whose only CUDA feature is `cuda` renders GPU pages alone; \
+             add --gpu-pages, rebuild with the `gpu-icc`, `cache`, `gpu-deskew` or `nvjpeg2k` \
+             Cargo feature, or pick another --backend.",
+        ),
         BackendPolicy::ForceCuda if !cuda => Some(
-            "ForceCuda requires the `gpu-icc`, `cache`, `gpu-deskew` or `nvjpeg2k` Cargo feature; \
-             rebuild with the desired feature set or pick another --backend.",
+            "ForceCuda requires the `cuda` (with --gpu-pages), `gpu-icc`, `cache`, `gpu-deskew` \
+             or `nvjpeg2k` Cargo feature; rebuild with the desired feature set or pick another \
+             --backend.",
         ),
         _ => None,
     }
@@ -504,8 +512,11 @@ const fn uncompiled_backend(policy: BackendPolicy) -> Option<&'static str> {
 /// # Errors
 ///
 /// [`RasterError::BackendUnavailable`] for a forced backend not compiled in.
-pub(crate) fn check_backend_compiled(policy: BackendPolicy) -> Result<(), RasterError> {
-    uncompiled_backend(policy).map_or(Ok(()), |reason| {
+pub(crate) fn check_backend_compiled(
+    policy: BackendPolicy,
+    gpu_pages: bool,
+) -> Result<(), RasterError> {
+    uncompiled_backend(policy, gpu_pages).map_or(Ok(()), |reason| {
         Err(RasterError::BackendUnavailable(reason.to_owned()))
     })
 }
@@ -520,21 +531,19 @@ fn open_session_with_doc(
     let doc = Arc::new(doc);
     let total_pages = doc.page_count_fast();
 
-    check_backend_compiled(config.policy)?;
+    check_backend_compiled(config.policy, config.gpu_pages)?;
     config.check()?;
     crate::decoders::warn_inert_jpx_threshold(config.policy);
     // The Vulkan backend initialises up front so that failures surface
     // here rather than mid-render.
     #[cfg(feature = "vulkan")]
-    let vk_backend = init_backend::<gpu::backend::vulkan::VulkanBackend>(
-        config.policy,
-        gpu::backend::vulkan::VulkanBackend::session_selector(config),
-    )?;
+    let vk_backend = session_backend::<gpu::backend::vulkan::VulkanBackend>(config)?;
     #[cfg(all(windows, feature = "d3d12"))]
-    let d3d12_backend = init_backend::<gpu::backend::d3d12::D3d12Backend>(
-        config.policy,
-        gpu::backend::d3d12::D3d12Backend::session_selector(config),
-    )?;
+    let d3d12_backend = session_backend::<gpu::backend::d3d12::D3d12Backend>(config)?;
+    // The CUDA page device opens with the session under `ForceCuda` when
+    // the session renders GPU pages, and is held by them alone.
+    #[cfg(feature = "cuda")]
+    let cuda_pages = session_backend::<gpu::backend::cuda::CudaBackend>(config)?;
     #[cfg(device_pages)]
     let device_pages = crate::device_pages::SessionDevicePages::for_session(
         config,
@@ -542,6 +551,8 @@ fn open_session_with_doc(
         vk_backend.as_ref(),
         #[cfg(all(windows, feature = "d3d12"))]
         d3d12_backend.as_ref(),
+        #[cfg(feature = "cuda")]
+        cuda_pages.as_ref(),
     )?;
 
     #[cfg(any(feature = "gpu-icc", feature = "cache"))]
@@ -725,7 +736,10 @@ fn new_cuda_image_cache(ctx: &gpu::GpuCtx) -> gpu::cache::DeviceImageCache {
 /// A device image cache on `backend` (Vulkan, Direct3D 12), under the
 /// VRAM budget the device reports ([`gpu::cache::VramBudget::from_backend`]),
 /// or the default one when the query fails.
-#[cfg(all(feature = "cache", device_pages))]
+#[cfg(all(
+    feature = "cache",
+    any(feature = "vulkan", all(windows, feature = "d3d12"))
+))]
 fn new_device_image_cache<B: gpu::cache::CacheBackend<Device = Arc<B>>>(
     backend: &Arc<B>,
 ) -> gpu::cache::DeviceImageCache<B> {
@@ -870,12 +884,34 @@ mod tests {
         }
     }
 
+    /// A build whose only CUDA feature is `cuda` accepts `ForceCuda` with
+    /// GPU pages and refuses it without them, naming `--gpu-pages`.
+    #[cfg(all(
+        feature = "cuda",
+        not(any(
+            feature = "gpu-icc",
+            feature = "cache",
+            feature = "gpu-deskew",
+            feature = "nvjpeg2k"
+        ))
+    ))]
+    #[test]
+    fn force_cuda_with_the_cuda_feature_alone_needs_gpu_pages() {
+        assert!(check_backend_compiled(BackendPolicy::ForceCuda, true).is_ok());
+        match check_backend_compiled(BackendPolicy::ForceCuda, false) {
+            Err(crate::RasterError::BackendUnavailable(msg)) => {
+                assert!(msg.contains("--gpu-pages"), "{msg}");
+            }
+            other => panic!("expected BackendUnavailable, got {other:?}"),
+        }
+    }
+
     /// A build without the D3D12 backend refuses `ForceD3d12`, naming the
     /// feature on Windows and the platform elsewhere.
     #[cfg(not(all(windows, feature = "d3d12")))]
     #[test]
     fn force_d3d12_without_the_feature_is_unavailable() {
-        match check_backend_compiled(BackendPolicy::ForceD3d12) {
+        match check_backend_compiled(BackendPolicy::ForceD3d12, false) {
             Err(crate::RasterError::BackendUnavailable(msg)) => {
                 if cfg!(windows) {
                     assert!(msg.contains("`d3d12`"), "{msg}");
@@ -892,6 +928,6 @@ mod tests {
     #[cfg(all(windows, feature = "d3d12"))]
     #[test]
     fn force_d3d12_with_the_feature_is_compiled() {
-        assert!(check_backend_compiled(BackendPolicy::ForceD3d12).is_ok());
+        assert!(check_backend_compiled(BackendPolicy::ForceD3d12, false).is_ok());
     }
 }

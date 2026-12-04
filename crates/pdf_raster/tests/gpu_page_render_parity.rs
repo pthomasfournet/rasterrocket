@@ -4,15 +4,18 @@
 //! declines must render on the CPU with the reason reported.
 //!
 //! Sessions run under the forcing policy `RR_GPU_PAGE_POLICY` names
-//! (`vulkan`, the default, or `d3d12`), which opens the device at session
-//! open, so every page is offered to it; `PDF_RASTER_VULKAN_DEVICE` or
-//! `PDF_RASTER_D3D12_DEVICE` picks the device.  The tests skip when no
-//! device opens, unless `PDF_RASTER_REQUIRE_VULKAN=1` or
-//! `PDF_RASTER_REQUIRE_D3D12=1` requires the policy's API.
+//! (`vulkan`, the default, `d3d12` or `cuda`), which opens the device at
+//! session open, so every page is offered to it;
+//! `PDF_RASTER_VULKAN_DEVICE`, `PDF_RASTER_D3D12_DEVICE` or
+//! `PDF_RASTER_CUDA_DEVICE` picks the device.  The tests skip when no
+//! device opens, unless `PDF_RASTER_REQUIRE_VULKAN=1`,
+//! `PDF_RASTER_REQUIRE_D3D12=1` or `PDF_RASTER_REQUIRE_CUDA=1` requires
+//! the policy's API.
 //!
 //! Run with:
 //!   `cargo test -p rasterrocket --features vulkan --test gpu_page_render_parity`
 //!   `RR_GPU_PAGE_POLICY=d3d12 cargo test -p rasterrocket --features d3d12 --test gpu_page_render_parity`
+//!   `RR_GPU_PAGE_POLICY=cuda cargo test -p rasterrocket --features cuda --test gpu_page_render_parity`
 
 #![cfg(device_pages)]
 

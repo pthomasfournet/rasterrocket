@@ -122,7 +122,7 @@ PageRenderer::execute(ops)           dispatch loop:
     │
     │   (with SessionConfig::gpu_pages, a qualifying page is recorded as
     │    gpu::page::PageCommands instead and rendered by
-    │    PageDevice::render_page (Vulkan or Direct3D 12) into the same
+    │    PageDevice::render_page (Vulkan, Direct3D 12 or CUDA) into the same
     │    canvas; see §3.6)
     │
     ▼ PageRenderer::try_finish_keeping(transparent)
@@ -1092,7 +1092,7 @@ GpuBackend trait          (backend/mod.rs)
 ├── VulkanBackend         (backend/vulkan/) — ash 0.38 + gpu-allocator + slangc-compiled SPIR-V
 └── D3d12Backend          (backend/d3d12/)  — windows 0.62 + slangc → HLSL → dxc-compiled DXIL (Windows)
 
-PageDevice: GpuBackend    (backend/page_device.rs) — whole-page raster; VulkanBackend, D3d12Backend
+PageDevice: GpuBackend    (backend/page_device.rs) — whole-page raster; VulkanBackend, D3d12Backend, CudaBackend (`cuda` feature)
 ```
 
 The trait surface is `begin_page → record_* → submit_page → wait_page`
@@ -1171,12 +1171,12 @@ an AMD Radeon iGPU and WARP 1.0.22 under Windows 11; untested on Intel
 adapters.
 
 **`PageDevice`** (`backend/page_device.rs`) is the whole-page interface the
-two page backends implement: device selection without opening
+three page backends implement: device selection without opening
 (`check_selector`, `resolve_devices`, `usable_gpus`; `open` opens one),
 `render_page` and `render_page_timed` (the latter returns `PageTimes`: the
 host stages, and the device stages measured by timestamps), `page_paths`
 (64-bit integers in kernels: `shaderInt64` on Vulkan, `Int64ShaderOps` on
-Direct3D 12), `page_mean` (an exponentially weighted mean of the time a page
+Direct3D 12, always on CUDA), `page_mean` (an exponentially weighted mean of the time a page
 raster holds the device, the newest weighing 1/8), and `retires_device`
 (every error but `DeviceLimit` and `OutOfMemory`, which concern the page
 alone). Concurrent `render_page` calls stage their inputs and read their
@@ -1184,7 +1184,18 @@ pixels in parallel, each in one of three buffer sets kept between pages,
 and run on the device one at a time. `rasterrocket` builds on it through
 `SessionDevice` (`device_init.rs`: the API's selector, registry and forcing
 policy) and `SessionDevicePages` (`device_pages/`: Vulkan under `Auto` and
-`ForceVulkan`, Direct3D 12 under `ForceD3d12`; §3.7).
+`ForceVulkan`, Direct3D 12 under `ForceD3d12`, CUDA under `ForceCuda`; §3.7).
+The CUDA page device (`backend/cuda/page.rs`) runs the same Slang kernels,
+compiled to CUDA C++ by `slangc` and to PTX by nvcc
+(`build_support/cuda_page_build.rs`), on the calling thread's stream.  A
+kernel reads its push constants' device address and each buffer's address
+and element count from the module constant `SLANG_globalParams`, at the
+offsets of `kernels/cuda_params.rs` (checked against slangc's reflection at
+build time); one constant serves every launch of a module, so a band writes
+it, launches and waits under the backend's page lock.  The device stages are
+timed by CUDA events.  A band's pixels are bounded by 4 GiB (the kernels'
+32-bit indices) and the device memory `cuMemGetInfo` reports free beside
+the inputs; `CUDA_ERROR_OUT_OF_MEMORY` is `BackendError::OutOfMemory`.
 
 **Backend start-up under `Auto`.**  A session under `BackendPolicy::Auto`
 initialises no GPU backend, image cache or nvJPEG decoder: it renders on the
@@ -1196,8 +1207,9 @@ their backend.
 
 **Kernel inventory** (`kernels/kernel_list.rs`).  Two kernel sources exist in
 **both** `.cu` (CUDA, compiled to PTX by `nvcc`) and `.slang` (compiled by
-`slangc` to SPIR-V under the `vulkan` feature, and to HLSL, then DXIL by
-`dxc`, under `d3d12`); `page_raster` exists in Slang only, compiled as
+`slangc` to SPIR-V under the `vulkan` feature, to HLSL, then DXIL by
+`dxc`, under `d3d12`, and the Slang-only kernels to CUDA C++, then PTX by
+nvcc, under `cuda`); `page_raster` exists in Slang only, compiled as
 `page_raster` and `page_raster_paths` (and, for the tests only,
 `page_raster_paths_poisoned`, with `FLOOR_DIV_POISON`), and the test-only
 `floor_div_probe` kernels check the 64-bit floor division (`floor_div.slang`) the paths
@@ -1218,7 +1230,7 @@ or the host evaluator and require byte-equal output; the page-device tests
 compare it with the host model of the page raster.
 
 **Page raster** (`gpu::page`, `backend/page_job.rs`, `backend/vulkan/page.rs`,
-`backend/d3d12/page.rs`; `PageDevice`).  A
+`backend/d3d12/page.rs`, `backend/cuda/page.rs`; `PageDevice`).  A
 `PageCommands` list holds a page as paint commands over an opaque RGB page
 of 8 or 16 bits per sample, each limited to an inclusive pixel rectangle and
 painted in push order: one colour at a constant alpha whose per-pixel
@@ -1285,7 +1297,11 @@ under that cfg with a clear error pointing at the build host.  Slang→SPIR-V
 compile is gated on `CARGO_FEATURE_VULKAN`.  Slang→HLSL→DXIL compile is gated
 on `CARGO_FEATURE_D3D12` (`build_support/dxil_build.rs`) and requires
 slangc 2026.20 and DXC 1.9.2609; another version, or a missing compiler,
-fails the build with the install commands.
+fails the build with the install commands.  Slang→CUDA C++→PTX is gated on
+`CARGO_FEATURE_CUDA` and a working nvcc (`build_support/cuda_page_build.rs`):
+nvcc compiles with `-fmad=false`, since slangc does not carry the `precise`
+qualifier of `floor_div.slang` into CUDA C++, and without nvcc the page
+PTX are placeholders too, so the CUDA page device fails to open.
 
 **Optional decoders** (feature-gated)
 - `nvjpeg` — `NvJpegDecoder`, TLS one-per-thread, primary `GPU_HYBRID`, fallback `DEFAULT`

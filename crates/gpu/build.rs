@@ -5,6 +5,8 @@
 //! - `.slang` → SPIR-V via `slangc` for the Vulkan backend (when `vulkan` is on).
 //! - `.slang` → HLSL via `slangc`, then DXIL via `dxc`, for the D3D12 backend
 //!   (when `d3d12` is on; `build_support/dxil_build.rs`).
+//! - `.slang` → CUDA C++ via `slangc`, then PTX via `nvcc`, for the CUDA
+//!   page device (when `cuda` is on; `build_support/cuda_page_build.rs`).
 //! - Emits `cargo:rustc-link-{search,lib}` directives per active GPU feature.
 //! - Emits the `device_pages` cfg ([`emit_device_pages_cfg`]).
 //!
@@ -27,6 +29,10 @@ include!("shim/nvjpeg2k_layout.rs");
 #[cfg(feature = "d3d12")]
 #[path = "build_support/dxil_build.rs"]
 mod dxil_build;
+
+#[cfg(feature = "cuda")]
+#[path = "build_support/cuda_page_build.rs"]
+mod cuda_page_build;
 
 /// Emit a `cargo:rustc-link-search` directive for the first of `dirs` that
 /// exists on the filesystem, then emit `cargo:rustc-link-lib=dylib={lib}`,
@@ -299,15 +305,15 @@ fn tool_output(cmd: &mut Command, what: &str, missing: &str) -> std::process::Ou
 
 /// Emit the `device_pages` cfg: set when the crate is built with a backend
 /// that renders whole pages on the device, i.e. when
-/// `any(feature = "vulkan", all(windows, feature = "d3d12"))` holds.  The
-/// `d3d12` backend compiles to nothing off Windows, so the feature counts
-/// only on a Windows target.  The cfg applies to every target of the
-/// package and is declared to `check-cfg`.
+/// `any(feature = "vulkan", feature = "cuda", all(windows, feature =
+/// "d3d12"))` holds.  The `d3d12` backend compiles to nothing off Windows,
+/// so the feature counts only on a Windows target.  The cfg applies to
+/// every target of the package and is declared to `check-cfg`.
 fn emit_device_pages_cfg() {
     println!("cargo::rustc-check-cfg=cfg(device_pages)");
     let feature = |name: &str| env::var_os(format!("CARGO_FEATURE_{name}")).is_some();
     let windows = env::var_os("CARGO_CFG_WINDOWS").is_some();
-    if feature("VULKAN") || (windows && feature("D3D12")) {
+    if feature("VULKAN") || feature("CUDA") || (windows && feature("D3D12")) {
         println!("cargo::rustc-cfg=device_pages");
     }
 }
@@ -416,6 +422,14 @@ fn main() {
     // `CUDA_ERROR_INVALID_IMAGE` the first time `GpuCtx::init` runs.
     if nvcc_works(nvcc) {
         compile_cuda_kernels(&kernels_dir, &out_dir, nvcc, &host);
+        #[cfg(feature = "cuda")]
+        cuda_page_build::compile_cuda_page_kernels(
+            &kernels_dir,
+            &out_dir,
+            nvcc,
+            &host,
+            &cuda_arch(),
+        );
     } else {
         println!(
             "cargo:warning=NVCC unavailable ({}); writing placeholder PTX. \
@@ -424,6 +438,8 @@ fn main() {
         );
         println!("cargo:rustc-cfg=ptx_placeholder");
         write_placeholder_ptx(&out_dir);
+        #[cfg(feature = "cuda")]
+        cuda_page_build::write_placeholder_page_ptx(&out_dir);
     }
 
     // Slang→SPIR-V kernel compile, gated on the `vulkan` feature.  Independent
@@ -489,7 +505,7 @@ fn nvcc_works(nvcc: &OsStr) -> bool {
 /// CUDA 13 compiles for; the driver compiles its PTX for every newer device
 /// when the module loads.
 fn compile_cuda_kernels(kernels_dir: &Path, out_dir: &Path, nvcc: &OsStr, host: &HostCompiler) {
-    let arch = env::var("CUDA_ARCH").unwrap_or_else(|_| "sm_75".to_owned());
+    let arch = cuda_arch();
 
     for kernel in CUDA_KERNELS {
         let src = kernels_dir.join(format!("{kernel}.cu"));
@@ -504,6 +520,12 @@ fn compile_cuda_kernels(kernels_dir: &Path, out_dir: &Path, nvcc: &OsStr, host: 
             &src,
         );
     }
+}
+
+/// The CUDA architecture the PTX is compiled for: `CUDA_ARCH`, else
+/// `sm_75`.
+fn cuda_arch() -> String {
+    env::var("CUDA_ARCH").unwrap_or_else(|_| "sm_75".to_owned())
 }
 
 /// A failed tool's diagnostic: its stderr and its stdout, each trimmed, the

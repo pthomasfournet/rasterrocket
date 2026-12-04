@@ -4,12 +4,12 @@
 
 #![cfg(feature = "cache")]
 
-#[cfg(device_pages)]
+#[cfg(any(feature = "vulkan", all(windows, feature = "d3d12")))]
 use std::sync::Arc;
 
 use gpu::GpuCtx;
 use gpu::blit::BlitBbox;
-#[cfg(device_pages)]
+#[cfg(any(feature = "vulkan", all(windows, feature = "d3d12")))]
 use gpu::cache::{CacheBackend, DeviceImageCache, ImageCache};
 use gpu::cache::{CachedDeviceImage, CachedImage};
 use raster::pipe::ChannelMask;
@@ -318,7 +318,7 @@ fn blit_on_cuda(
 /// kernel and the target's download run as one page on `cache`'s backend
 /// ([`gpu::backend::blit_image`], with buffers pooled on the backend), and
 /// the box is passed to `composite` whole.
-#[cfg(device_pages)]
+#[cfg(any(feature = "vulkan", all(windows, feature = "d3d12")))]
 fn blit_on_device<B: CacheBackend<Device = Arc<B>>>(
     cache: &DeviceImageCache<B>,
     image: &CachedDeviceImage<B>,
@@ -361,7 +361,7 @@ fn blit_on_device<B: CacheBackend<Device = Arc<B>>>(
 }
 
 /// The outcome of an image whose backend is not that of the page's cache.
-#[cfg(device_pages)]
+#[cfg(any(feature = "vulkan", all(windows, feature = "d3d12")))]
 fn backend_mismatch() -> BlitOutcome {
     log::warn!("blit_image: an image reached a cache of another backend");
     BlitOutcome::NotStarted

@@ -334,8 +334,8 @@ fn a_timed_page_is_the_untimed_page_on<B: PageDevice>(backend: &B) {
         assert_eq!(plain, stamped);
         assert!(times.device_raster > std::time::Duration::ZERO, "{times:?}");
         assert!(
-            times.device_raster < times.submit_wait,
-            "the raster lies within the wait: {times:?}"
+            times.device_raster < times.record + times.submit_wait,
+            "the raster lies within the recording and the wait: {times:?}"
         );
     }
     backend
@@ -463,6 +463,24 @@ fn d3d12_concurrent_pages_each_get_their_own_pixels() {
 fn vulkan_retires_device_on_every_error_but_limits_and_memory() {
     retires_device_on_every_error_but_limits_and_memory_of::<crate::backend::vulkan::VulkanBackend>(
     );
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_concurrent_pages_each_get_their_own_pixels() {
+    if let Some(backend) = crate::backend::cuda::test_backend() {
+        concurrent_pages_each_get_their_own_pixels_on(&backend);
+        assert!(
+            backend.page_sets_within_bound(),
+            "more buffer sets than the bound"
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_retires_device_on_every_error_but_limits_and_memory() {
+    retires_device_on_every_error_but_limits_and_memory_of::<crate::backend::cuda::CudaBackend>();
 }
 
 #[cfg(all(windows, feature = "d3d12"))]

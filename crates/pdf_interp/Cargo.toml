@@ -30,6 +30,8 @@ cache            = ["dep:gpu", "gpu/cache"]
 vulkan           = ["dep:gpu", "gpu/vulkan"]
 # Direct3D 12 compute backend (Windows only; inert elsewhere).
 d3d12            = ["dep:gpu", "gpu/d3d12"]
+# The CUDA page device (the device page raster on CUDA).
+cuda             = ["dep:gpu", "gpu/cuda"]
 # Noto fallback faces for Greek, Cyrillic, Hebrew, Arabic, Devanagari, Thai,
 # Bengali, Tamil, Armenian, Georgian, Ethiopic and symbols compiled into the
 # binary (fonts/noto/, ~0.75 MB), drawn when no installed face covers a

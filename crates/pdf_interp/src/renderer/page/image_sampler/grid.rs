@@ -195,12 +195,7 @@ impl SampleGrid {
     /// table, `(y1 - y0) * ENTRY_WORDS` words; `None` when the draw's terms
     /// exceed the Q32 table range and the grid evaluates the inverse matrix
     /// per pixel instead.
-    #[cfg(any(
-        feature = "cache",
-        feature = "vulkan",
-        all(windows, feature = "d3d12"),
-        test
-    ))]
+    #[cfg(any(feature = "cache", device_pages, test))]
     pub(in crate::renderer::page) fn tables(&self) -> Option<(&[u32], &[u32])> {
         match &self.map {
             GridMap::Tables { cols, rows } => Some((cols, rows)),

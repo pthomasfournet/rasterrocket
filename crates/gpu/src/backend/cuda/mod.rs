@@ -2,16 +2,24 @@
 //!
 //! Wraps the existing `GpuCtx` and per-kernel `lib_kernels::*` functions.
 //! Per-page batching is recorded into a `PageRecorder`; see `page_recorder.rs`.
+//! With the `cuda` feature the backend is also a page device (`page.rs`).
 
+#[cfg(feature = "cuda")]
+mod page;
 mod page_recorder;
 mod select;
 mod transfer;
 
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use page::test_backend;
+#[cfg(feature = "cuda")]
+pub use select::resolve_cuda_devices;
 pub use select::{cuda_device_names, resolve_cuda_device};
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, PinnedHostSlice};
+use cudarc::driver::sys::CUresult;
+use cudarc::driver::{CudaContext, CudaSlice, DriverError, PinnedHostSlice};
 
 use crate::GpuCtx;
 use crate::backend::{BackendError, GpuBackend, Result, VramBudget, params, reject_zero_size};
@@ -26,11 +34,38 @@ pub(super) fn be(e: impl std::fmt::Display) -> BackendError {
     BackendError::msg(e.to_string())
 }
 
+/// The error of a failed allocation of `size` bytes for `what`:
+/// [`BackendError::OutOfMemory`] when the driver had no memory left for
+/// it, the context staying usable.
+fn alloc_error(e: DriverError, what: &'static str, size: usize) -> BackendError {
+    if e.0 == CUresult::CUDA_ERROR_OUT_OF_MEMORY {
+        BackendError::OutOfMemory {
+            what,
+            bytes: u64::try_from(size).unwrap_or(u64::MAX),
+        }
+    } else {
+        be(e)
+    }
+}
+
+/// The error of a page whose context is lost, `detail` naming the failed
+/// call and the driver's code, with [`DEVICE_LOST_CAUSE`].
+///
+/// [`DEVICE_LOST_CAUSE`]: crate::backend::DEVICE_LOST_CAUSE
+#[cfg(feature = "cuda")]
+#[doc(hidden)]
+#[must_use]
+pub fn context_lost_error(detail: &str) -> BackendError {
+    BackendError::msg(format!("{detail} ({})", crate::backend::DEVICE_LOST_CAUSE))
+}
+
 /// `size > 0` bytes of zeroed device memory.  The memset is queued on the
 /// calling thread's stream, ahead of that thread's later kernels and copies.
 fn alloc_zeroed(ctx: &GpuCtx, size: usize, what: &'static str) -> Result<CudaSlice<u8>> {
     reject_zero_size(size, what)?;
-    ctx.stream().alloc_zeros::<u8>(size).map_err(be)
+    ctx.stream()
+        .alloc_zeros::<u8>(size)
+        .map_err(|e| alloc_error(e, what, size))
 }
 
 /// `size > 0` bytes of zeroed, page-locked host memory in `ctx`, allocated
@@ -47,7 +82,8 @@ fn alloc_pinned(
         )));
     }
     // SAFETY: the bytes are zeroed below, before any view of them exists.
-    let mut buf = unsafe { ctx.alloc_pinned_with_flags::<u8>(size, 0) }.map_err(be)?;
+    let mut buf = unsafe { ctx.alloc_pinned_with_flags::<u8>(size, 0) }
+        .map_err(|e| alloc_error(e, what, size))?;
     let ptr = buf.as_mut_ptr().map_err(be)?;
     // SAFETY: `ptr` addresses the `size` bytes just allocated, which no copy
     // references yet.
@@ -59,6 +95,9 @@ fn alloc_pinned(
 pub struct CudaBackend {
     ctx: Arc<GpuCtx>,
     recorder: page_recorder::PageRecorder,
+    /// The page raster's kernels, buffer sets, launch lock and clock.
+    #[cfg(feature = "cuda")]
+    pages: page::CudaPages,
 }
 
 impl CudaBackend {
@@ -87,6 +126,8 @@ impl CudaBackend {
     pub fn from_ctx(ctx: Arc<GpuCtx>) -> Self {
         Self {
             recorder: page_recorder::PageRecorder::new(Arc::clone(&ctx)),
+            #[cfg(feature = "cuda")]
+            pages: page::CudaPages::default(),
             ctx,
         }
     }

@@ -93,35 +93,58 @@ fn gpu_pages_accept_force_d3d12() {
 }
 
 /// GPU pages under a backend that renders none are refused naming the
-/// backends that do on the platform: `auto`, `vulkan`, and `d3d12` on
-/// Windows only.
+/// backends that do in the build: `auto`, `vulkan`, `d3d12` on Windows
+/// only, and `cuda` with the `cuda` feature only.
 #[test]
 fn gpu_pages_are_refused_under_other_backends_naming_those_that_render() {
     use super::SessionConfig;
     use crate::RasterError;
-    for policy in [BackendPolicy::CpuOnly, BackendPolicy::ForceCuda] {
-        let mut config = SessionConfig::with_policy(policy);
-        config.gpu_pages = true;
-        let Err(RasterError::InvalidOptions(msg)) = config.check_gpu_pages() else {
-            panic!("{policy:?}: GPU pages accepted");
-        };
-        if cfg!(device_pages) {
-            for named in [
-                format!("--backend {}", policy.name()),
-                "--backend auto".to_owned(),
-                "--backend vulkan".to_owned(),
-            ] {
-                assert!(msg.contains(&named), "{policy:?}: {msg}");
-            }
-            assert_eq!(
-                msg.contains("d3d12"),
-                cfg!(windows),
-                "{policy:?}: Direct3D 12 named off Windows or omitted on it: {msg}"
-            );
-        } else {
-            assert!(msg.contains("`vulkan`"), "{policy:?}: {msg}");
-            assert_eq!(msg.contains("`d3d12`"), cfg!(windows), "{policy:?}: {msg}");
+    let policy = BackendPolicy::CpuOnly;
+    let mut config = SessionConfig::with_policy(policy);
+    config.gpu_pages = true;
+    let Err(RasterError::InvalidOptions(msg)) = config.check_gpu_pages() else {
+        panic!("GPU pages accepted under {policy:?}");
+    };
+    if cfg!(device_pages) {
+        for named in ["--backend cpu", "--backend auto", "--backend vulkan"] {
+            assert!(msg.contains(named), "{msg}");
         }
+        assert_eq!(
+            msg.contains("d3d12"),
+            cfg!(windows),
+            "Direct3D 12 named off Windows or omitted on it: {msg}"
+        );
+        assert_eq!(
+            msg.contains("--backend cuda"),
+            cfg!(feature = "cuda"),
+            "CUDA named without the `cuda` feature or omitted with it: {msg}"
+        );
+    } else {
+        assert!(msg.contains("`vulkan`"), "{msg}");
+        assert_eq!(msg.contains("`d3d12`"), cfg!(windows), "{msg}");
+        assert!(msg.contains("`cuda`"), "{msg}");
+    }
+}
+
+/// GPU pages are accepted under `ForceCuda` in a build with the `cuda`
+/// feature, with a device list beside the session's own device; without
+/// it they are refused naming the feature.
+#[test]
+fn gpu_pages_accept_force_cuda_with_the_cuda_feature() {
+    use super::SessionConfig;
+    use crate::RasterError;
+    let mut config = SessionConfig::with_policy(BackendPolicy::ForceCuda);
+    config.gpu_pages = true;
+    config.gpu_devices = vec!["all".to_owned()];
+    config.cuda_device = Some("0".to_owned());
+    let cuda = cfg!(feature = "cuda");
+    match config.check_gpu_pages() {
+        Ok(()) => assert!(cuda, "accepted without the `cuda` feature"),
+        Err(RasterError::InvalidOptions(msg)) => {
+            assert!(!cuda, "{msg}");
+            assert!(msg.contains("`cuda` feature"), "{msg}");
+        }
+        Err(other) => panic!("expected InvalidOptions, got {other:?}"),
     }
 }
 

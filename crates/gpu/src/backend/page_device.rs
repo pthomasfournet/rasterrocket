@@ -22,7 +22,9 @@ pub struct PageTimes {
     /// Host: writing the inputs into the staging buffers, or into the
     /// device buffers in place.
     pub write: Duration,
-    /// Host: beginning and recording the page's command buffer.
+    /// Host: beginning and recording the page's command buffer.  A
+    /// backend whose device runs work as it is queued (CUDA) runs part of
+    /// the page during this time.
     pub record: Duration,
     /// Host: submitting the page and waiting for it to complete.
     pub submit_wait: Duration,
@@ -210,6 +212,18 @@ macro_rules! on_each_backend {
                 #[test]
                 fn $name() {
                     if let Some(backend) = crate::backend::d3d12::test_backend() {
+                        super::$body(&backend);
+                    }
+                }
+            )*
+        }
+
+        #[cfg(feature = "cuda")]
+        mod cuda {
+            $(
+                #[test]
+                fn $name() {
+                    if let Some(backend) = crate::backend::cuda::test_backend() {
                         super::$body(&backend);
                     }
                 }

@@ -45,6 +45,34 @@ pub fn resolve_cuda_device(selector: &DeviceSelector) -> Result<usize, BackendEr
     resolve(&refs, selector)
 }
 
+/// The ordinals of the CUDA devices `selectors` name, in their order.
+///
+/// # Errors
+///
+/// [`BackendError::DeviceSelection`] when the list is empty, a selector
+/// matches no device or several, or two name the same device, its message
+/// listing every device; [`BackendError::Other`] when the devices cannot
+/// be enumerated.
+#[cfg(feature = "cuda")]
+pub fn resolve_cuda_devices(selectors: &[DeviceSelector]) -> Result<Vec<usize>, BackendError> {
+    let names = cuda_device_names()?;
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    crate::backend::select::resolve_each(
+        selectors,
+        "CUDA device",
+        |selector| match_selector(&refs, selector),
+        |i| refs[i],
+    )
+    .map_err(|(failure, reason)| BackendError::DeviceSelection {
+        failure: if refs.is_empty() {
+            SelectionFailure::NoneUsable
+        } else {
+            failure
+        },
+        message: format!("{reason}\navailable CUDA devices:\n{}", describe(&refs)),
+    })
+}
+
 /// [`resolve_cuda_device`] among the devices `names`.
 fn resolve(names: &[&str], selector: &DeviceSelector) -> Result<usize, BackendError> {
     match_selector(names, selector).map_err(|(failure, reason)| {

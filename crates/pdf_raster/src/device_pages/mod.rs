@@ -3,8 +3,8 @@
 //!
 //! A session renders its GPU pages on one device, or on several
 //! ([`SessionConfig::gpu_devices`]), all of one API: Vulkan under `Auto`
-//! and `ForceVulkan`, Direct3D 12 under `ForceD3d12`
-//! ([`SessionDevicePages`]).  Unless the session holds its devices
+//! and `ForceVulkan`, Direct3D 12 under `ForceD3d12`, CUDA under
+//! `ForceCuda` ([`SessionDevicePages`]).  Unless the session holds its devices
 //! already, each is opened on a thread of its own when the first page that
 //! qualifies asks for one, so a job none of whose pages qualifies opens
 //! none.  Every page that qualifies renders on a device: its worker waits
@@ -39,6 +39,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use gpu::backend::BackendError;
+#[cfg(feature = "cuda")]
+use gpu::backend::cuda::CudaBackend;
 #[cfg(all(windows, feature = "d3d12"))]
 use gpu::backend::d3d12::D3d12Backend;
 use gpu::backend::page_device::PageDevice;
@@ -73,13 +75,16 @@ pub(crate) enum SessionDevicePages {
     /// Under `ForceD3d12`.
     #[cfg(all(windows, feature = "d3d12"))]
     D3d12(DevicePages<D3d12Backend>),
+    /// Under `ForceCuda`.
+    #[cfg(feature = "cuda")]
+    Cuda(DevicePages<CudaBackend>),
 }
 
 impl SessionDevicePages {
     /// The GPU pages of a session opened with `config` that holds the
-    /// Vulkan backend `vulkan` and the Direct3D 12 backend `d3d12`, on the
-    /// API of `config`'s policy: `None` unless the config asks for them
-    /// ([`DevicePages::for_session`]).
+    /// Vulkan backend `vulkan`, the Direct3D 12 backend `d3d12` and the
+    /// CUDA backend `cuda`, on the API of `config`'s policy: `None` unless
+    /// the config asks for them ([`DevicePages::for_session`]).
     ///
     /// # Errors
     ///
@@ -88,6 +93,7 @@ impl SessionDevicePages {
         config: &crate::SessionConfig,
         #[cfg(feature = "vulkan")] vulkan: Option<&Arc<VulkanBackend>>,
         #[cfg(all(windows, feature = "d3d12"))] d3d12: Option<&Arc<D3d12Backend>>,
+        #[cfg(feature = "cuda")] cuda: Option<&Arc<CudaBackend>>,
     ) -> Result<Option<Self>, RasterError> {
         match config.policy {
             #[cfg(feature = "vulkan")]
@@ -98,6 +104,8 @@ impl SessionDevicePages {
             BackendPolicy::ForceD3d12 => {
                 Ok(DevicePages::for_session(config, d3d12)?.map(Self::D3d12))
             }
+            #[cfg(feature = "cuda")]
+            BackendPolicy::ForceCuda => Ok(DevicePages::for_session(config, cuda)?.map(Self::Cuda)),
             _ => Ok(None),
         }
     }
@@ -109,6 +117,8 @@ impl SessionDevicePages {
             Self::Vulkan(pages) => pages.counts(),
             #[cfg(all(windows, feature = "d3d12"))]
             Self::D3d12(pages) => pages.counts(),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(pages) => pages.counts(),
         }
     }
 
@@ -127,6 +137,8 @@ impl SessionDevicePages {
             Self::Vulkan(pages) => pages.offer(job, buffers),
             #[cfg(all(windows, feature = "d3d12"))]
             Self::D3d12(pages) => pages.offer(job, buffers),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(pages) => pages.offer(job, buffers),
         }
     }
 }

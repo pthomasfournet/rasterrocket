@@ -57,7 +57,7 @@ pub(crate) mod decode_queue;
 #[cfg(feature = "vaapi")]
 pub(crate) mod jpeg;
 pub(crate) mod jpeg_sof;
-#[cfg(any(feature = "vulkan", feature = "d3d12"))]
+#[cfg(any(feature = "vulkan", feature = "d3d12", feature = "cuda"))]
 pub mod page;
 #[cfg(feature = "cache")]
 mod staging;

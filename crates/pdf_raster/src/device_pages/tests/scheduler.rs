@@ -419,6 +419,7 @@ pub(super) fn held_pages_push_claims_to_the_other_device<B: Api>() {
 /// pages it rendered: every device renders some, together all of them.
 /// Enough pages are rendered at once that each device holds one before
 /// any has a mean page raster.
+#[cfg(any(feature = "vulkan", all(windows, feature = "d3d12")))]
 fn pages_spread_over_two_devices<B: Api>() {
     const PAGES: u32 = 48;
     let doc = pdf(&[DEVICE; PAGES as usize]);
@@ -567,7 +568,7 @@ fn a_lost_device_is_retired_with_its_cause<B: Api>() {
 }
 
 /// [`a_lost_device_is_retired_with_its_cause`].
-#[cfg(feature = "vulkan")]
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
 pub(super) fn a_lost_device_retires_and_the_page_renders_on_the_cpu<B: Api>() {
     a_lost_device_is_retired_with_its_cause::<B>();
 }

@@ -601,7 +601,8 @@ pub(crate) struct Args {
     /// `cpu`    — CPU only; all GPU init is skipped.
     /// `cuda`   — Require CUDA (nvJPEG2000 for JPEG 2000 images of at least
     ///            2 097 152 pixels or the `PDF_RASTER_JPX_THRESHOLD` area,
-    ///            ICC, image cache; nvJPEG while its threshold enables it);
+    ///            ICC, image cache; nvJPEG while its threshold enables it;
+    ///            with --gpu-pages and the `cuda` feature, whole pages);
     ///            exit with error if unavailable.
     /// `vaapi`  — Require VA-API JPEG; exit with error if the DRM device cannot be opened.
     /// `vulkan` — Require the Vulkan compute backend.
@@ -653,7 +654,7 @@ pub(crate) struct Args {
     )]
     pub d3d12_device: Option<String>,
 
-    /// Render pages whole on a Vulkan or Direct3D 12 GPU beside the CPU workers.
+    /// Render pages whole on a Vulkan, Direct3D 12 or CUDA GPU beside the CPU workers.
     ///
     /// Under --backend auto the device opens when the first page that may
     /// render on it is reached, so a document with no such page opens none.
@@ -669,16 +670,21 @@ pub(crate) struct Args {
     /// than --band-mib is offered to the device whole, and drawn in bands
     /// on the CPU only when the device declines it.
     /// Needs a build with the `vulkan` feature and --backend auto or
-    /// vulkan, or a Windows build with the `d3d12` feature and --backend
-    /// d3d12; and --aaVector yes.
+    /// vulkan, a Windows build with the `d3d12` feature and --backend
+    /// d3d12, or a build with the `cuda` feature and --backend cuda (the
+    /// device of `PDF_RASTER_CUDA_DEVICE`, device 0 without it, opened at
+    /// start-up); and --aaVector yes.  CUDA is tested on an RTX 5070 and an
+    /// RTX 2080 SUPER; datacenter GPUs (A100, H100) are untested.
     #[arg(long = "gpu-pages", verbatim_doc_comment)]
     pub gpu_pages: bool,
 
     /// The devices --gpu-pages renders on: a comma-separated list
     /// of device indices (from 0, in enumeration order) or name
     /// substrings, as --vulkan-device (or, under --backend d3d12,
-    /// --d3d12-device, which also takes `warp`) takes, or `all` for every usable
-    /// GPU (not a CPU implementation such as llvmpipe, nor WARP).
+    /// --d3d12-device, which also takes `warp`; under --backend cuda,
+    /// `PDF_RASTER_CUDA_DEVICE`, over CUDA device ordinals) takes, or `all`
+    /// for every usable GPU (not a CPU implementation such as llvmpipe, nor
+    /// WARP).
     ///
     /// Each page takes the open device where it expects the shortest wait
     /// (the pages it holds and this one, times its recent mean time per
@@ -1707,7 +1713,9 @@ pub(crate) enum BackendArg {
     Auto,
     /// Skip all GPU init; use CPU paths only.
     Cpu,
-    /// Require CUDA — error loudly if CUDA / nvJPEG is unavailable.
+    /// Require CUDA — error loudly if CUDA / nvJPEG is unavailable.  With
+    /// --gpu-pages in a build with the `cuda` feature, pages render whole
+    /// on a CUDA device.
     Cuda,
     /// Require VA-API JPEG — error loudly if the DRM device cannot be opened.
     #[cfg(feature = "vaapi")]
@@ -1779,9 +1787,9 @@ impl Args {
     /// consulted only under `auto` or `vulkan` and `PDF_RASTER_D3D12_DEVICE`
     /// only under `d3d12`, each only when its flag is absent, and neither
     /// is ever rejected.
-    /// Rejects `--gpu-pages` with a backend other than `auto`, `vulkan` and
-    /// `d3d12`, with `--aaVector no`, and in a binary without the backend's
-    /// feature (`vulkan`, or `d3d12` on Windows)
+    /// Rejects `--gpu-pages` with a backend other than `auto`, `vulkan`,
+    /// `d3d12` and `cuda`, with `--aaVector no`, and in a binary without the
+    /// backend's feature (`vulkan`, `d3d12` on Windows, or `cuda`)
     /// ([`SessionConfig::check_gpu_pages`]), so the refusal precedes any
     /// decryption prompt and covers comic input, which opens no session.
     fn session_config(&self) -> Result<SessionConfig, String> {
@@ -2071,9 +2079,8 @@ mod page_list_tests {
                 .session_config()
                 .expect_err("a conflicting --gpu-pages was accepted")
         };
-        let conflicts: [(&[&str], &str); 3] = [
+        let conflicts: [(&[&str], &str); 2] = [
             (&["--backend", "cpu"], "--backend cpu"),
-            (&["--backend", "cuda"], "--backend cuda"),
             (
                 &["--backend", "vulkan", "--aaVector", "no"],
                 "--aaVector no",
@@ -2081,13 +2088,11 @@ mod page_list_tests {
         ];
         for (flags, named) in conflicts {
             let msg = refusal(&[&["--gpu-pages"], flags].concat());
-            let named = if cfg!(feature = "vulkan") {
-                named
-            } else {
-                "`vulkan`"
-            };
+            let names_the_flag =
+                cfg!(feature = "vulkan") || (cfg!(feature = "cuda") && named == "--backend cpu");
+            let named = if names_the_flag { named } else { "`vulkan`" };
             assert!(msg.contains("--gpu-pages") && msg.contains(named), "{msg}");
-            if !cfg!(feature = "vulkan") {
+            if !names_the_flag {
                 assert_eq!(msg.contains("`d3d12`"), cfg!(windows), "{msg}");
             }
         }
@@ -2237,6 +2242,31 @@ mod page_list_tests {
                 )),
                 "{err}"
             );
+        }
+    }
+
+    /// GPU pages under --backend cuda are accepted, with a device list, in
+    /// a build with the `cuda` feature and refused naming it in any other.
+    #[test]
+    fn gpu_pages_are_accepted_with_cuda_in_a_cuda_build() {
+        let cuda = cfg!(feature = "cuda");
+        for flags in [
+            &["--gpu-pages", "--backend", "cuda"][..],
+            &["--gpu-pages", "--backend", "cuda", "--gpu-devices", "all"],
+        ] {
+            match args_with(flags).session_config() {
+                Ok(config) => {
+                    assert!(cuda, "accepted without the `cuda` feature");
+                    assert!(config.gpu_pages);
+                }
+                Err(msg) => {
+                    assert!(!cuda, "{msg}");
+                    assert!(
+                        msg.contains("--gpu-pages") && msg.contains("`cuda` feature"),
+                        "{msg}"
+                    );
+                }
+            }
         }
     }
 

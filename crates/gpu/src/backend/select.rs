@@ -100,8 +100,8 @@ pub(crate) fn match_selector(
 /// `kind` names a device of the API (`Vulkan device`) and `name` gives a
 /// device's name, for the reasons.
 #[cfg_attr(
-    not(any(feature = "vulkan", all(feature = "d3d12", windows))),
-    expect(dead_code, reason = "only the Vulkan and D3D12 backends consume it")
+    not(any(feature = "vulkan", feature = "cuda", all(feature = "d3d12", windows))),
+    expect(dead_code, reason = "only the page devices consume it")
 )]
 pub(crate) fn resolve_each<'a>(
     selectors: &[DeviceSelector],
