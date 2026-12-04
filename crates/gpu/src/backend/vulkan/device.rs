@@ -16,10 +16,9 @@ use ash::ext::{memory_budget, pci_bus_info};
 use ash::khr::{portability_enumeration, portability_subset};
 use ash::vk;
 use std::ffi::{CStr, c_char};
-use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use crate::backend::{BackendError, Result};
 
@@ -27,11 +26,10 @@ use super::error::vk_err;
 use super::select::{self, Candidate, Ineligible, PciAddress};
 use crate::backend::select::DeviceSelector;
 
-/// Owned Vulkan handles.
+/// A logical device and the queries made of its physical device.
 ///
-/// Field declaration order matters: Rust drops fields in declaration
-/// order, so the `Drop` impl below tears them down explicitly to enforce
-/// `device → instance → entry`.
+/// The device is created on the process's instance ([`Vulkan`]) and
+/// destroyed when the last reference drops, unless it is lost.
 pub(super) struct DeviceCtx {
     pub(super) device: ash::Device,
     /// Index into the device's queue-family list — used at command pool create time.
@@ -83,38 +81,25 @@ pub(super) struct DeviceCtx {
     /// The physical device's position in `vkEnumeratePhysicalDevices`
     /// order.
     pub(super) index: usize,
-    /// Borrowed PFNs onto the live instance for runtime queries (e.g. memory budget).
+    /// The process's instance, for runtime queries (e.g. memory budget).
     pub(super) instance: ash::Instance,
-    /// Vulkan loader; must outlive instance.  Released after the instance
-    /// is destroyed, and never when the device is left undestroyed (lost),
-    /// since unloading the loader would unmap code the leaked device and
-    /// instance may still run.
-    pub(super) entry: ManuallyDrop<ash::Entry>,
 }
 
 impl Drop for DeviceCtx {
     fn drop(&mut self) {
         if self.is_lost() {
             log::warn!(
-                "vulkan: device {} is left undestroyed, with its instance and the Vulkan \
-                 loader: work submitted to it may still run",
+                "vulkan: device {} is left undestroyed: work submitted to it may still run",
                 self.index
             );
             return;
         }
-        let _lifecycle = instance_lifecycle();
-        // SAFETY: every owned handle was created via the matching create_*
-        // call; the destroy_* calls here, in reverse order, are sound
-        // because the context is owned exclusively, `VulkanBackend::drop`
-        // waited for the device to go idle before any child of the device
-        // dropped, and a device whose drain failed is lost (returned above).
-        // The instance created through the loader is destroyed before
-        // `entry`, which is not used after this.
-        unsafe {
-            self.device.destroy_device(None);
-            self.instance.destroy_instance(None);
-            ManuallyDrop::drop(&mut self.entry);
-        }
+        let _lifecycle = lifecycle();
+        // SAFETY: the device was created by `create_device` and is owned
+        // exclusively here; `VulkanBackend::drop` waited for it to go idle
+        // before any child of the device dropped, and a device whose drain
+        // failed is lost (returned above).
+        unsafe { self.device.destroy_device(None) };
         let _ = OPEN_DEVICES.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -123,43 +108,105 @@ impl Drop for DeviceCtx {
 /// built, decremented once its device and instance are destroyed.
 static OPEN_DEVICES: AtomicUsize = AtomicUsize::new(0);
 
-/// The logical devices, each with its instance, that the process holds:
-/// one per live backend.  A device counts until `vkDestroyInstance` has
-/// returned for it.
+/// The logical devices that the process holds: one per live backend.  A
+/// device counts until `vkDestroyDevice` has returned for it.
 pub(super) fn open_devices() -> usize {
     OPEN_DEVICES.load(Ordering::Acquire)
 }
 
-/// Serialises instance creation and destruction across the process.
+/// The process's backend lifecycle lock, held while the value lives
+/// ([`lifecycle`]).
 ///
-/// The Vulkan loader updates process-global state (its driver and implicit
-/// layer lists, and the libraries behind them) during `vkCreateInstance` and
-/// `vkDestroyInstance` under its own lock, while
-/// `vkEnumerateInstanceExtensionProperties` reads that state without it:
-/// creating backends on several threads at once calls through a freed
-/// layer pointer.  Holding this lock from loading the loader to the end of
-/// device creation, and around teardown, keeps each thread's view whole.
-fn instance_lifecycle() -> MutexGuard<'static, ()> {
-    static LIFECYCLE: Mutex<()> = Mutex::new(());
-    LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner)
+/// Unlike a mutex guard, it may be stored in a value that moves between
+/// threads: `VulkanBackend::drop` keeps it in a field so that the lock
+/// covers the drop of the fields declared before it.
+pub(super) struct Lifecycle(());
+
+/// Whether the lifecycle lock is held.
+static LIFECYCLE: Mutex<bool> = Mutex::new(false);
+/// Notified when the lifecycle lock is released.
+static LIFECYCLE_FREE: Condvar = Condvar::new();
+
+impl Drop for Lifecycle {
+    fn drop(&mut self) {
+        *LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        LIFECYCLE_FREE.notify_one();
+    }
 }
 
-/// Initialise the Vulkan loader, instance, and device.
+/// Serialises the opening and the teardown of Vulkan backends across the
+/// process: the creation of the instance, of a device and of the objects a
+/// backend makes at open, and the destruction of a backend's objects and of
+/// its device.  Not reentrant.
+///
+/// The loader updates process-global state (its driver and implicit layer
+/// lists) during `vkCreateInstance` under its own lock, while
+/// `vkEnumerateInstanceExtensionProperties` reads that state without it.
+/// A driver may also deadlock when one backend's objects are destroyed on
+/// one thread while another backend is opened or torn down on another.
+/// The lock is not held while a backend is in use.
+pub(super) fn lifecycle() -> Lifecycle {
+    let mut held = LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner);
+    while *held {
+        held = LIFECYCLE_FREE
+            .wait(held)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+    *held = true;
+    drop(held);
+    Lifecycle(())
+}
+
+/// The process's Vulkan loader and instance: created by the first backend,
+/// device check or device listing that succeeds, and never destroyed, so
+/// the loader is never unloaded.
+///
+/// Destroying the last instance and creating another later can leave a
+/// driver's devices out of the new instance's enumeration, and a device
+/// left lost must keep its instance and the loader's code.
+struct Vulkan {
+    /// The loader library, kept loaded for the instance.
+    _entry: ash::Entry,
+    instance: ash::Instance,
+}
+
+/// The process's [`Vulkan`], created now if no earlier call succeeded.
+///
+/// # Errors
+/// The loader's or `vkCreateInstance`'s error; a later call tries again.
+fn vulkan(_lifecycle: &Lifecycle) -> Result<&'static Vulkan> {
+    static VULKAN: OnceLock<Vulkan> = OnceLock::new();
+    if let Some(vulkan) = VULKAN.get() {
+        return Ok(vulkan);
+    }
+    let entry = load_entry()?;
+    let instance = create_instance(&entry)?;
+    // The lifecycle lock excludes another initialisation, so this one is
+    // stored.
+    Ok(VULKAN.get_or_init(|| Vulkan {
+        _entry: entry,
+        instance,
+    }))
+}
+
+/// Create a logical device on the process's instance, which is made first
+/// if no earlier call made it.
 ///
 /// Returns an `Arc<DeviceCtx>` so the slab allocator, pipeline cache, and
 /// per-page recorder can hold their own clones without lifetime-threading
 /// the `ash::Device` reference everywhere.  `selector`, when given,
 /// names the physical device; otherwise the automatic ranking applies.
-pub(super) fn init(selector: Option<&DeviceSelector>) -> Result<Arc<DeviceCtx>> {
+pub(super) fn init(
+    lifecycle: &Lifecycle,
+    selector: Option<&DeviceSelector>,
+) -> Result<Arc<DeviceCtx>> {
     let Picked {
-        _lifecycle,
-        entry,
         instance,
         phys,
         index,
         chosen,
         compute_queue_family,
-    } = open_and_pick(selector)?;
+    } = open_and_pick(vulkan(lifecycle)?, selector)?;
     // SAFETY: `phys` was enumerated from the live `instance`.
     let mem_props = unsafe { instance.get_physical_device_memory_properties(phys) };
 
@@ -173,10 +220,8 @@ pub(super) fn init(selector: Option<&DeviceSelector>) -> Result<Arc<DeviceCtx>> 
 
     log_chosen_device(&dev_props, &chosen, selector);
 
-    let (device, compute_queue, setup) = destroy_instance_on_err(
-        &instance,
-        create_device(&instance, phys, compute_queue_family, chosen.int64),
-    )?;
+    let (device, compute_queue, setup) =
+        create_device(&instance, phys, compute_queue_family, chosen.int64)?;
 
     let integrated = dev_props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
     let buffer_heaps = buffer_heaps(&mem_props, integrated);
@@ -201,7 +246,6 @@ pub(super) fn init(selector: Option<&DeviceSelector>) -> Result<Arc<DeviceCtx>> 
         has_int64: setup.int64,
         index,
         instance,
-        entry: ManuallyDrop::new(entry),
     }))
 }
 
@@ -344,58 +388,45 @@ impl DeviceCtx {
 }
 
 /// Resolve `selector` against the enumerated physical devices without
-/// creating a logical device: an instance is created, the devices are
-/// enumerated and ranked as [`init`] does, and the instance is destroyed.
+/// creating a logical device: the devices of the process's instance are
+/// enumerated and ranked as [`init`] does.
 ///
 /// # Errors
 /// [`BackendError::DeviceSelection`] when `selector` matches no device,
 /// several, or one that cannot host the backend; the loader's or the
 /// instance's error when Vulkan itself is unavailable.
 pub(super) fn check_selector(selector: &DeviceSelector) -> Result<()> {
-    let picked = open_and_pick(Some(selector))?;
-    // Safety: the instance has no child objects; physical-device handles
-    // are not owned.
-    unsafe { picked.instance.destroy_instance(None) };
-    Ok(())
+    let lifecycle = lifecycle();
+    open_and_pick(vulkan(&lifecycle)?, Some(selector)).map(drop)
 }
 
 /// The enumeration indices of the devices `selectors` name, in their
 /// order, or of every usable GPU when `selectors` is `None`, without
-/// creating a logical device: an instance is created, the devices are
-/// enumerated as [`init`] does, and the instance is destroyed.
+/// creating a logical device: the devices of the process's instance are
+/// enumerated as [`init`] does.
 ///
 /// # Errors
 /// [`BackendError::DeviceSelection`] as [`select::pick_many`] and
 /// [`select::usable_gpus`] report it; the loader's or the instance's
 /// error when Vulkan itself is unavailable.
 pub(super) fn resolve_devices(selectors: Option<&[DeviceSelector]>) -> Result<Vec<usize>> {
-    let _lifecycle = instance_lifecycle();
-    let entry = load_entry()?;
-    let instance = create_instance(&entry)?;
-    let picked = (|| {
-        // SAFETY: `instance` was created above and is destroyed only after this closure.
-        let physicals = unsafe { instance.enumerate_physical_devices() }
-            .map_err(vk_err("vkEnumeratePhysicalDevices"))?;
-        let candidates = physicals
-            .iter()
-            .map(|&p| describe_physical_device(&instance, p))
-            .collect::<Result<Vec<_>>>()?;
-        selectors.map_or_else(
-            || select::usable_gpus(&candidates),
-            |selectors| select::pick_many(&candidates, selectors),
-        )
-    })();
-    // Safety: the instance has no child objects; physical-device handles
-    // are not owned.
-    unsafe { instance.destroy_instance(None) };
-    picked
+    let lifecycle = lifecycle();
+    let instance = &vulkan(&lifecycle)?.instance;
+    // SAFETY: the process's instance is never destroyed.
+    let physicals = unsafe { instance.enumerate_physical_devices() }
+        .map_err(vk_err("vkEnumeratePhysicalDevices"))?;
+    let candidates = physicals
+        .iter()
+        .map(|&p| describe_physical_device(instance, p))
+        .collect::<Result<Vec<_>>>()?;
+    selectors.map_or_else(
+        || select::usable_gpus(&candidates),
+        |selectors| select::pick_many(&candidates, selectors),
+    )
 }
 
-/// A loaded loader, an instance on it, and the physical device chosen on
-/// that instance, with the lifecycle lock still held.
+/// The process's instance and the physical device chosen on it.
 struct Picked {
-    _lifecycle: MutexGuard<'static, ()>,
-    entry: ash::Entry,
     instance: ash::Instance,
     phys: vk::PhysicalDevice,
     /// The position of `phys` in enumeration order.
@@ -404,44 +435,21 @@ struct Picked {
     compute_queue_family: u32,
 }
 
-/// Take the lifecycle lock, load the loader, create an instance, and pick
-/// the device `selector` names (or the best-ranked one).  On failure no
-/// instance is left behind.
-fn open_and_pick(selector: Option<&DeviceSelector>) -> Result<Picked> {
-    let lifecycle = instance_lifecycle();
-    let entry = load_entry()?;
-    let instance = create_instance(&entry)?;
-    let (phys, index, chosen, compute_queue_family) = destroy_instance_on_err(
-        &instance,
-        pick_physical_device(&instance, selector).and_then(|(phys, index, chosen)| {
-            let family = chosen
-                .compute_queue
-                .map_err(|why| BackendError::msg(format!("picked an unusable device: {why}")))?;
-            Ok((phys, index, chosen, family))
-        }),
-    )?;
+/// Pick the device of `vulkan`'s instance that `selector` names (or the
+/// best-ranked one).
+fn open_and_pick(vulkan: &Vulkan, selector: Option<&DeviceSelector>) -> Result<Picked> {
+    let instance = vulkan.instance.clone();
+    let (phys, index, chosen) = pick_physical_device(&instance, selector)?;
+    let compute_queue_family = chosen
+        .compute_queue
+        .map_err(|why| BackendError::msg(format!("picked an unusable device: {why}")))?;
     Ok(Picked {
-        _lifecycle: lifecycle,
-        entry,
         instance,
         phys,
         index,
         chosen,
         compute_queue_family,
     })
-}
-
-/// Pass `result` through, destroying `instance` first when it is an error.
-///
-/// Only valid while `instance` has no live child objects: every caller is
-/// in [`open_and_pick`] or [`init`] before a logical device exists, and
-/// [`create_device`] creates none on failure.
-fn destroy_instance_on_err<T>(instance: &ash::Instance, result: Result<T>) -> Result<T> {
-    if result.is_err() {
-        // Safety: per the precondition above, no child objects exist.
-        unsafe { instance.destroy_instance(None) };
-    }
-    result
 }
 
 /// Load the Vulkan loader: the platform's default name first, then the

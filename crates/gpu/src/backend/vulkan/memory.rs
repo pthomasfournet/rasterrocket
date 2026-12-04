@@ -352,8 +352,8 @@ fn free_buffer(parent: &Arc<Inner>, buffer: vk::Buffer, alloc: Allocation, kind:
 ///
 /// The allocator, whose drop frees its memory blocks on the device, is
 /// dropped by `Drop::drop`, before `device`, which may hold the last
-/// reference to the device context and destroy the device and instance
-/// when it drops.  A buffer that outlives its backend holds the last
+/// reference to the device context and destroy the device when it
+/// drops.  A buffer that outlives its backend holds the last
 /// reference to this struct, so this order is what keeps the allocator's
 /// teardown on a live device.  On a lost device the allocator is leaked
 /// with the memory work may still use.

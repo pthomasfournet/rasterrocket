@@ -7,7 +7,7 @@
 //! [`SessionConfig::cuda_device`] for CUDA, or a device index from
 //! [`resolve_page_devices`]), and shared by every
 //! session alive at once that names the same device.  The registry of each API ([`SessionDevice::registry`]) holds a
-//! backend weakly: it is destroyed, its device and instance with it, when
+//! backend weakly: it is destroyed, its device with it, when
 //! the last session holding it drops, and a later session builds it anew.
 //! Failures are retained: repeated sessions do not retry an init that
 //! already failed.

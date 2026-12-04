@@ -82,12 +82,16 @@ pub struct VulkanBackend {
     )]
     pipelines: Arc<pipeline::PipelineCache>,
     memory: memory::SlabAllocator,
+    /// The lifecycle lock while the fields above drop: set by `Drop`, and
+    /// released, as it drops, before `device`, whose own drop takes it.
+    teardown: Option<device::Lifecycle>,
     device: Arc<device::DeviceCtx>,
 }
 
 impl VulkanBackend {
-    /// Initialise the Vulkan loader, instance, device, and kernel pipelines
-    /// on the automatically ranked physical device.
+    /// Open a device, its allocator and its pipeline cache on the
+    /// automatically ranked physical device; the process's loader and
+    /// instance are made first if no earlier backend made them.
     ///
     /// # Errors
     /// Returns `BackendError` if no suitable Vulkan 1.3+ device is present,
@@ -188,11 +192,19 @@ impl PageDevice for VulkanBackend {
     /// As [`VulkanBackend::new`], on the device named by `selector` when
     /// given.
     fn open(selector: Option<&DeviceSelector>) -> Result<Self> {
-        let device = device::init(selector)?;
-        let memory = memory::SlabAllocator::new(device.clone())?;
-        let pipelines = pipeline::PipelineCache::new(device.clone())?;
-        let recorder = recorder::PageRecorder::new(device.clone(), pipelines.clone())?;
-        let transfer = transfer::TransferContext::new(device.clone())?;
+        let lifecycle = device::lifecycle();
+        let device = device::init(&lifecycle, selector)?;
+        // A failure drops what was made under the lock; the device, whose
+        // drop takes the lock, drops after it is released.
+        let made = (|| {
+            let memory = memory::SlabAllocator::new(device.clone())?;
+            let pipelines = pipeline::PipelineCache::new(device.clone())?;
+            let recorder = recorder::PageRecorder::new(device.clone(), pipelines.clone())?;
+            let transfer = transfer::TransferContext::new(device.clone())?;
+            Ok((memory, pipelines, recorder, transfer))
+        })();
+        drop(lifecycle);
+        let (memory, pipelines, recorder, transfer) = made?;
         Ok(Self {
             scratch: crate::backend::DeviceScratch::new(),
             page_scratch: crate::backend::ScratchPool::bounded(page::PAGE_SETS),
@@ -203,12 +215,13 @@ impl PageDevice for VulkanBackend {
             page_clock: crate::backend::page_job::PageClock::default(),
             pipelines,
             memory,
+            teardown: None,
             device,
         })
     }
 
-    /// An instance is created and destroyed; no logical device or pipeline
-    /// is built.
+    /// The devices of the process's instance are enumerated; no logical
+    /// device or pipeline is built.
     fn check_selector(selector: &DeviceSelector) -> Result<()> {
         device::check_selector(selector)
     }
@@ -293,7 +306,7 @@ impl PageDevice for VulkanBackend {
 
 /// The Vulkan devices the process holds open: one for each
 /// [`VulkanBackend`] alive, none once every backend has dropped and its
-/// device and instance are destroyed.
+/// device is destroyed.  The process's instance and loader stay.
 #[must_use]
 pub fn open_devices() -> usize {
     device::open_devices()
@@ -358,7 +371,10 @@ impl VulkanBackend {
 /// the per-module Drop impls then leak their handles rather than destroy
 /// them under running work.
 impl Drop for VulkanBackend {
+    /// Waits for the device to go idle and holds the lifecycle lock until
+    /// every field but the device has dropped.
     fn drop(&mut self) {
+        self.teardown = Some(device::lifecycle());
         if let Err(e) = self.device.drain() {
             log::warn!("vulkan: waiting for the device to drain on drop failed: {e}");
         }
@@ -605,7 +621,7 @@ mod tests {
     }
 
     /// Buffers that outlive their backend free their memory on a live
-    /// device: the device and its instance are destroyed only after the
+    /// device: the device is destroyed only after the
     /// last buffer, and the allocator, are gone.
     #[test]
     fn vulkan_buffers_outlive_their_backend() {
@@ -617,6 +633,38 @@ mod tests {
         drop(backend);
         drop(device);
         drop(host);
+    }
+
+    /// A backend opened after the last one dropped finds the same device:
+    /// the process's instance outlives every device.
+    #[test]
+    fn a_backend_reopens_on_the_same_device() {
+        let Some(first) = test_backend() else {
+            return;
+        };
+        let index = first.device.index;
+        drop(first);
+        let again = test_backend().expect("the device reopens after its backend dropped");
+        assert_eq!(again.device.index, index);
+    }
+
+    /// Backends opened and dropped on several threads at once, each thread
+    /// exiting after its drop, all open and tear down.
+    #[test]
+    fn backends_open_and_drop_on_several_threads() {
+        if test_backend().is_none() {
+            return;
+        }
+        for _ in 0..10 {
+            let threads: Vec<_> = (0..2)
+                .map(|_| std::thread::spawn(|| drop(test_backend().expect("a backend opens"))))
+                .collect();
+            for thread in threads {
+                thread
+                    .join()
+                    .expect("a thread opened and dropped a backend");
+            }
+        }
     }
 
     /// A lost device refuses pages, transfers and host accesses, and the

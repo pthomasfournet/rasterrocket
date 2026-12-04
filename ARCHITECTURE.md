@@ -1128,10 +1128,14 @@ draws on the CPU, and a later session is not given the context.
 selector (`SessionConfig::vulkan_device`, an entry of `gpu_devices`, or none:
 a selector is resolved to its device index before the registry lookup, and a
 backend opened for the automatically ranked device on a device that already
-has one is dropped for the live one); loads the Vulkan instance, picks a device
+has one is dropped for the live one); uses the process's Vulkan instance
+(created by the first backend and never destroyed, so the loader stays
+loaded), picks a device
 (an index or a name substring when selected, otherwise ranked discrete >
 integrated > virtual > CPU), creates a single compute queue, and lazy-loads
-SPIR-V → `VkPipeline` per kernel.  Persistent `VkPipelineCache` blob at
+SPIR-V → `VkPipeline` per kernel.  Backends open and tear down one at a
+time across the process (`device::lifecycle`), never while another is
+opening or being destroyed.  Persistent `VkPipelineCache` blob at
 `$XDG_CACHE_HOME/rasterrocket/vulkan_pipeline_cache-<vendor>-<device>-<driver>-<uuid>.bin`
 across runs, one file per device and driver, replaced by rename.  Shared
 via `Arc<VulkanBackend>`.  The renderer dispatches the ICC grid conversion

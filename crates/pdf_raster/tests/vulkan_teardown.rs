@@ -1,4 +1,4 @@
-//! The Vulkan device of a session is destroyed, with its instance, when the
+//! The Vulkan device of a session is destroyed when the
 //! last session holding it drops: no device outlives the sessions, so no
 //! driver thread runs while the process exits.
 //!
