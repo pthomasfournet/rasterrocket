@@ -59,7 +59,10 @@ unsafe fn v3<K: Kernel>(kernel: K) -> K::Output {
 }
 
 #[cfg(test)]
-#[expect(clippy::inline_always, reason = "kernels are inlined into the vector tier")]
+#[expect(
+    clippy::inline_always,
+    reason = "kernels are inlined into the vector tier"
+)]
 mod tests {
     use super::{Kernel, vectorised};
 
