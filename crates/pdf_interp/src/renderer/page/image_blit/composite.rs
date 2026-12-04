@@ -279,6 +279,19 @@ impl PageRenderer<'_> {
                     && rgb_transfer.is_none()
             })
             .and_then(SeparableTaps::on_image_columns);
+        // The columns of a stencil whose samples reach the canvas by
+        // coverage alone, where the clip admits a whole row: a sample of 0
+        // paints the fill colour at the maximum coverage, which the
+        // coverage blend copies, and one of the maximum paints nothing.
+        let stencil_columns = separable
+            .as_ref()
+            .filter(|_| {
+                stencil
+                    && compositor.paint.is_none()
+                    && compositor.solid.is_none()
+                    && compositor.wide_transfer.is_none()
+            })
+            .and_then(SeparableTaps::on_image_columns);
         // A row-blended draw placed one sample per pixel along x: a row
         // whose source y is one unweighted sample row reads that row's
         // samples `[start, start + span)` as they are, the blend of a single
@@ -294,6 +307,15 @@ impl PageRenderer<'_> {
             // `Some((columns, row taps))` for a separable grid; a row whose
             // source y lies off the image admits no pixel.
             let separable_row = separable.as_ref().map(|cols| (cols, grid.row_taps(dy)));
+            let mask_row = mask_rows
+                .as_mut()
+                .and_then(|rows| rows.row(dy, separable_row.and_then(|(_, row)| row)));
+            // Every pixel of a row whose mask alpha is 0 throughout has
+            // alpha 0, which leaves the pixel; the samples of a column of
+            // alpha 0 are not read.
+            if mask_row.is_some_and(|alpha| alpha.iter().all(|&a| a == A::ZERO)) {
+                continue;
+            }
             let samples = match (row_blend.as_mut(), separable_row, unit_start) {
                 (Some(blend), Some((_, Some(([sy, _], 0)))), Some(sx)) => {
                     let at = (sy as usize * img_w + sx as usize) * bpp;
@@ -304,16 +326,19 @@ impl PageRenderer<'_> {
                     }
                 }
                 (Some(RowBlend::Rgb(rows)), Some((_, Some(row))), _) => {
-                    RowSamples::Rgb(rows.blend_row(row, rgb))
+                    RowSamples::Rgb(match mask_row {
+                        Some(alpha) => rows.blend_row_where(row, rgb, alpha),
+                        None => rows.blend_row(row, rgb),
+                    })
                 }
                 (Some(RowBlend::Gray(rows)), Some((_, Some(row))), _) => {
-                    RowSamples::Gray(rows.blend_row(row, gray))
+                    RowSamples::Gray(match mask_row {
+                        Some(alpha) => rows.blend_row_where(row, gray, alpha),
+                        None => rows.blend_row(row, gray),
+                    })
                 }
                 _ => RowSamples::PerPixel,
             };
-            let mask_row = mask_rows
-                .as_mut()
-                .and_then(|rows| rows.row(dy, separable_row.and_then(|(_, row)| row)));
             if let Some(cols) = stored_columns.clone()
                 && row_clip.is_full()
                 && (mask.is_none() || mask_row.is_some())
@@ -323,6 +348,18 @@ impl PageRenderer<'_> {
                     cols,
                     samples,
                     mask_row
+                ))
+            {
+                continue;
+            }
+            if let Some(cols) = stencil_columns.clone()
+                && row_clip.is_full()
+                && with_canvas!(&mut self.target.canvas, |b| store_stencil_row(
+                    b,
+                    (grid.x0, dy),
+                    cols,
+                    samples,
+                    fill_color
                 ))
             {
                 continue;
@@ -456,6 +493,53 @@ fn store_row<P: Pixel, T: Sample, A: Sample>(
             }
         }
         RowSamples::PerPixel => return false,
+    }
+    true
+}
+
+/// Write the stencil samples `cols` of one device row of a stencil draw
+/// into row `y` of `bitmap`, sample `i` at column `x0 + i`: `fill` where
+/// the sample is 0 (coverage the maximum, which the coverage blend copies)
+/// and nothing where it is the maximum (coverage 0).  Columns past the
+/// row's end are not written.  Returns `false`, writing nothing, unless the
+/// samples are blended a row at a time, of the bitmap's depth, and each is
+/// 0 or the maximum.
+///
+/// The bitmap is RGB without an alpha plane, the bitmap of the coverage
+/// blend.
+fn store_stencil_row<P: Pixel, T: Sample>(
+    bitmap: &mut Bitmap<P>,
+    (x0, y): (u32, u32),
+    cols: Range<usize>,
+    samples: RowSamples<'_, T>,
+    fill: [T; 3],
+) -> bool {
+    debug_assert!(
+        matches!(P::MODE, PixelMode::Rgb8 | PixelMode::Rgb16) && bitmap.alpha_plane().is_none(),
+        "rows are stored only on the bitmap of the coverage blend"
+    );
+    let RowSamples::Gray(gray) = samples else {
+        return false;
+    };
+    let (Some(src), Some(fill)) = (
+        P::Sample::same_depth(gray[cols.clone()].as_flattened()),
+        P::Sample::same_depth(&fill[..]),
+    ) else {
+        return false;
+    };
+    let (zero, max) = (<P::Sample as Sample>::ZERO, <P::Sample as Sample>::MAX);
+    if src.iter().any(|&s| s != zero && s != max) {
+        return false;
+    }
+    let fill = [fill[0], fill[1], fill[2]];
+    let (row, _, _) = bitmap.row_planes_mut(y);
+    let Some(dst) = row.get_mut((x0 as usize + cols.start) * 3..) else {
+        return true;
+    };
+    for (px, &s) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src) {
+        if s == zero {
+            *px = fill;
+        }
     }
     true
 }

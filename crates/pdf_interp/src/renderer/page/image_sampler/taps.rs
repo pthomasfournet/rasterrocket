@@ -168,29 +168,56 @@ impl<'a, const N: usize, S: Sample> BlendedRows<'a, N, S> {
         row: AxisTaps,
         fetch: impl Fn(u32, u32) -> [S; N],
     ) -> &[[S; N]] {
+        let wy = self.hold_rows(row, &fetch);
+        let [(_, top), (_, bottom)] = &self.slots;
+        // An unweighted lower row contributes nothing.
+        let bottom = if wy != 0 { bottom } else { top };
+        for ((o, t), b) in self.out.iter_mut().zip(top).zip(bottom) {
+            *o = vertical_blend(t, b, wy);
+        }
+        &self.out
+    }
+
+    /// [`Self::blend_row`] at the columns where `alpha`, one per
+    /// bounding-box column, is not 0; the samples at the other columns are
+    /// unspecified.
+    pub(in crate::renderer::page) fn blend_row_where<A: Sample>(
+        &mut self,
+        row: AxisTaps,
+        fetch: impl Fn(u32, u32) -> [S; N],
+        alpha: &[A],
+    ) -> &[[S; N]] {
+        let wy = self.hold_rows(row, &fetch);
+        let [(_, top), (_, bottom)] = &self.slots;
+        let bottom = if wy != 0 { bottom } else { top };
+        for (((o, t), b), &a) in self.out.iter_mut().zip(top).zip(bottom).zip(alpha) {
+            if a != A::ZERO {
+                *o = vertical_blend(t, b, wy);
+            }
+        }
+        &self.out
+    }
+
+    /// Hold the source rows the device row whose y taps are `row` reads,
+    /// blended horizontally, in the slots: the upper row in slot 0 and,
+    /// when it is weighted, the lower in slot 1; a slot already holding
+    /// either row is kept, so a draw stepping through the source rows in
+    /// either direction blends each row once.  Returns the lower row's
+    /// weight.
+    fn hold_rows(&mut self, row: AxisTaps, fetch: &impl Fn(u32, u32) -> [S; N]) -> u32 {
         let ([upper, lower], wy) = row;
-        // Slot 0 holds the upper row and, when it is weighted, slot 1 the
-        // lower; a slot already holding either row is kept, so a draw
-        // stepping through the source rows in either direction blends each
-        // row once.
         let lower_needed = wy != 0;
         let holds = |slot: usize, y: u32| self.slots[slot].0 == Some(y);
         if !holds(0, upper) && (holds(1, upper) || (lower_needed && holds(0, lower))) {
             self.slots.swap(0, 1);
         }
         if self.slots[0].0 != Some(upper) {
-            self.fill(0, upper, &fetch);
+            self.fill(0, upper, fetch);
         }
         if lower_needed && self.slots[1].0 != Some(lower) {
-            self.fill(1, lower, &fetch);
+            self.fill(1, lower, fetch);
         }
-        let [(_, top), (_, bottom)] = &self.slots;
-        // An unweighted lower row contributes nothing.
-        let bottom = if lower_needed { bottom } else { top };
-        for ((o, t), b) in self.out.iter_mut().zip(top).zip(bottom) {
-            *o = vertical_blend(t, b, wy);
-        }
-        &self.out
+        wy
     }
 
     /// Blend source row `y` horizontally into slot `slot`.
