@@ -259,6 +259,15 @@ per-row spans, each fully covered or carrying one byte per pixel. With
 vector antialiasing off, paths are scan-converted at pixel centres by
 `XPathScanner`.
 
+**Clip** (`clip/`)
+A `Clip` is a rectangle intersected with a list of path regions, coverage
+tables when antialiased and `XPathScanner`s otherwise. An axis-aligned
+rectangular path narrows the rectangle; any other path adds a region over the
+rectangle and narrows the rectangle to the whole pixels the region passes, so
+every fill, stroke, glyph, image and shading drawn under the clip iterates
+that box rather than the one before the path. The bounds are whole pixels, so
+no pixel's coverage changes.
+
 Three compositing pipeline variants, selected at paint time by `PipeState::no_transparency()` / `use_aa_path()`, each generic over the sample type, so one formula serves 8- and 16-bit canvases (coverage stays 8-bit and is widened exactly at the boundary):
 
 | Variant | When |

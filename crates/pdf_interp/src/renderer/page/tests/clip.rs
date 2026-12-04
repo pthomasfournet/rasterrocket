@@ -83,3 +83,68 @@ fn clip_then_end_path_paints_nothing_and_clips() {
         }
     }
 }
+
+/// The path of a circle of radius `r` around `(cx, cy)`: four Béziers,
+/// one a quadrant.
+fn circle(cx: f64, cy: f64, r: f64) -> String {
+    let k = 0.5523 * r;
+    let quadrant = |(sx, sy): (f64, f64)| {
+        // From the axis point at angle θ to the one at θ + 90°.
+        let (ax, ay) = (sx, sy);
+        let (bx, by) = (-sy, sx);
+        format!(
+            " {} {} {} {} {} {} c",
+            bx.mul_add(k, ax.mul_add(r, cx)),
+            by.mul_add(k, ay.mul_add(r, cy)),
+            ax.mul_add(k, bx.mul_add(r, cx)),
+            ay.mul_add(k, by.mul_add(r, cy)),
+            bx.mul_add(r, cx),
+            by.mul_add(r, cy)
+        )
+    };
+    let arcs: String = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
+        .into_iter()
+        .map(quadrant)
+        .collect();
+    format!("{} {cy} m{arcs} h", cx + r)
+}
+
+/// Circular clips over a page-sized fill: the clip in force after `W n`
+/// has the bounds of the pixels the circle passes, not the page's,
+/// whether or not it is antialiased.
+#[test]
+fn a_circular_clip_bounds_the_clip_to_the_pixels_it_passes() {
+    const SIDE: u32 = 96;
+    let doc = crate::test_helpers::empty_doc();
+    for antialias in [true, false] {
+        for (i, j) in (0..3).flat_map(|i| (0..3).map(move |j| (i, j))) {
+            let (cx, cy) = (
+                f64::from(i).mul_add(31.3, 16.17),
+                f64::from(j).mul_add(30.9, 15.61),
+            );
+            let content = format!("{} W n 0 g 0 0 {SIDE} {SIDE} re f", circle(cx, cy, 13.7));
+            let mut renderer = PageRenderer::new(SIDE, SIDE, &doc, (1, 0));
+            renderer.set_antialias(antialias, antialias);
+            renderer.execute(&crate::content::parse(content.as_bytes()));
+            let canvas = renderer.rgb_canvas();
+            let (stride, data) = (canvas.stride, canvas.data());
+            let bbox = (0..SIDE)
+                .flat_map(|y| (0..SIDE).map(move |x| (x, y)))
+                .filter(|&(x, y)| data[y as usize * stride + x as usize * 3] != 255)
+                .map(|xy| <[u32; 2]>::from(xy).map(|v| i32::try_from(v).expect("on the page")))
+                .fold(None, |b: Option<(i32, i32, i32, i32)>, [x, y]| {
+                    Some(b.map_or((x, y, x, y), |(x0, y0, x1, y1)| {
+                        (x0.min(x), y0.min(y), x1.max(x), y1.max(y))
+                    }))
+                })
+                .expect("the circle passes pixels");
+            let clip = &renderer.gstate.current().clip;
+            let got = (clip.x_min_i, clip.y_min_i, clip.x_max_i, clip.y_max_i);
+            assert_eq!(got, bbox, "circle at ({cx}, {cy}), aa {antialias}");
+            assert!(
+                bbox.2 - bbox.0 < 30 && bbox.3 - bbox.1 < 30,
+                "the circle's bounds, not the page's: {bbox:?}"
+            );
+        }
+    }
+}

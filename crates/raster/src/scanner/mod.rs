@@ -335,6 +335,29 @@ impl XPathScanner {
         self.x_min > self.x_max || self.y_min > self.y_max
     }
 
+    /// The pixels of columns `x0..=x1` that [`Self::test`] passes, as
+    /// `(x0, y0, x1, y1)` inclusive; `None` when it passes none.  A row
+    /// whose winding ends inside the shape passes every pixel right of its
+    /// last intersection.
+    #[must_use]
+    pub fn bounds_within(&self, x0: i32, x1: i32) -> Option<(i32, i32, i32, i32)> {
+        let mut bounds: Option<(i32, i32, i32, i32)> = None;
+        for y in self.nonempty_rows() {
+            let passed = iter::ScanIterator::new(self, y)
+                .map(|(a, b)| (a.max(x0), b.min(x1)))
+                .filter(|(a, b)| a <= b);
+            let Some((lo, hi)) = passed.fold(None, |row: Option<(i32, i32)>, (a, b)| {
+                Some(row.map_or((a, b), |(lo, _)| (lo, b)))
+            }) else {
+                continue;
+            };
+            bounds = Some(bounds.map_or((lo, y, hi, y), |(bx0, by0, bx1, _)| {
+                (bx0.min(lo), by0, bx1.max(hi), y)
+            }));
+        }
+        bounds
+    }
+
     /// Iterate over only the scanlines that have at least one intersection.
     ///
     /// Skips empty rows using the `row_start` sentinel array — an empty row has

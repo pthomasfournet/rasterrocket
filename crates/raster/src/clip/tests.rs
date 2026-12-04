@@ -130,20 +130,24 @@ fn a_folded_clip_answers_as_the_conjunction_of_its_paths() {
                                 .iter()
                                 .map(|c| c.test_span(x0, x0 + len, y))
                                 .collect();
-                            let want = if results.iter().all(|&r| r == ClipResult::AllInside) {
-                                ClipResult::AllInside
-                            } else if results[0] == ClipResult::AllOutside {
-                                // The rectangle, shared by every clip, excludes the span.
-                                ClipResult::AllOutside
-                            } else {
-                                ClipResult::Partial
-                            };
-                            assert_eq!(
-                                folded.test_span(x0, x0 + len, y),
-                                want,
-                                "test_span {x0}..={} on {y}",
-                                x0 + len
-                            );
+                            let all_inside = results.iter().all(|&r| r == ClipResult::AllInside);
+                            let got = folded.test_span(x0, x0 + len, y);
+                            let span = format!("test_span {x0}..={} on {y}", x0 + len);
+                            assert_eq!(got == ClipResult::AllInside, all_inside, "{span}");
+                            if outside_every_rect(&singles, x0, x0 + len, y) {
+                                // The intersection of the clips' rectangles
+                                // excludes the span.
+                                assert_eq!(got, ClipResult::AllOutside, "{span}");
+                            }
+                            if got == ClipResult::AllOutside {
+                                // Some clip passes no coverage at each pixel.
+                                for x in x0..=x0 + len {
+                                    assert!(
+                                        singles.iter().any(|c| coverage_row(c, y, x, 1)[0] == 0),
+                                        "{span}: ({x}, {y}) passes every clip"
+                                    );
+                                }
+                            }
                         }
                     }
                     // The folded coverage is the product of the singles',
@@ -172,6 +176,22 @@ fn a_folded_clip_answers_as_the_conjunction_of_its_paths() {
         partly_inside >= 20,
         "{partly_inside} of 48 trials had a boundary"
     );
+}
+
+/// Whether the span `x0..=x1` on row `y` lies outside the intersection of
+/// the clips' rectangles.
+fn outside_every_rect(clips: &[Clip], x0: i32, x1: i32, y: i32) -> bool {
+    let fold = |init: f64, f: fn(f64, f64) -> f64, edge: fn(&Clip) -> f64| {
+        clips.iter().map(edge).fold(init, f)
+    };
+    let x_min = fold(f64::NEG_INFINITY, f64::max, |c| c.x_min);
+    let y_min = fold(f64::NEG_INFINITY, f64::max, |c| c.y_min);
+    let x_max = fold(f64::INFINITY, f64::min, |c| c.x_max);
+    let y_max = fold(f64::INFINITY, f64::min, |c| c.y_max);
+    f64::from(x1) + 1.0 <= x_min
+        || f64::from(x0) >= x_max
+        || f64::from(y) + 1.0 <= y_min
+        || f64::from(y) >= y_max
 }
 
 /// The clip's coverage of pixels `x..x + n` on row `y`.
@@ -412,4 +432,82 @@ fn rect_beyond_the_i32_range_saturates_its_bounds() {
         (above.x_min_i, above.y_min_i, above.x_max_i, above.y_max_i),
         (i32::MAX, i32::MAX, i32::MAX - 1, i32::MAX - 1)
     );
+}
+
+/// A path clip narrows the clip rectangle to the bounding box of the
+/// pixels its region passes, on whole pixels, and passes and scales every
+/// pixel as the region within the old rectangle does.
+#[test]
+fn a_path_clip_narrows_the_rectangle_to_the_pixels_it_passes() {
+    let mut seed = 11;
+    for antialias in [false, true] {
+        for eo in [false, true] {
+            for trial in 0..12 {
+                let path = random_polygon(&mut seed);
+                // Half the trials start from a rectangle with fractional
+                // edges, which a narrowing must not move inward.
+                let (x0, y0, x1, y1) = if trial % 2 == 0 {
+                    (0.0, 0.0, 64.0, 64.0)
+                } else {
+                    (6.25, 3.5, 57.75, 60.5)
+                };
+                let rect = Clip::new(x0, y0, x1, y1, antialias);
+                let mut clip = Clip::new(x0, y0, x1, y1, antialias);
+                clip.clip_to_path(&path, eo);
+                let region = clip.regions().next().expect("a path region");
+                let coverage = |x: i32, y: i32| -> u8 {
+                    if !rect.test(x, y) {
+                        return 0;
+                    }
+                    match region {
+                        Region::Aliased(s) => u8::from(s.test(x, y)) * u8::MAX,
+                        Region::Area(t) => t.coverage(x, y),
+                    }
+                };
+                let mut bbox: Option<(i32, i32, i32, i32)> = None;
+                for y in -2..66 {
+                    let mut got = [u8::MAX; 70];
+                    clip.mul_row(y, -2, &mut got);
+                    for (x, &g) in (-2..).zip(&got) {
+                        let want = coverage(x, y);
+                        assert_eq!(g, want, "mul_row ({x}, {y}), aa {antialias}, eo {eo}");
+                        if !antialias {
+                            assert_eq!(clip.test(x, y), want != 0, "test ({x}, {y})");
+                        }
+                        if want != 0 {
+                            bbox = Some(bbox.map_or((x, y, x, y), |(a, b, c, d)| {
+                                (a.min(x), b.min(y), c.max(x), d.max(y))
+                            }));
+                        }
+                    }
+                }
+                let got = (clip.x_min_i <= clip.x_max_i && clip.y_min_i <= clip.y_max_i)
+                    .then_some((clip.x_min_i, clip.y_min_i, clip.x_max_i, clip.y_max_i));
+                assert_eq!(got, bbox, "aa {antialias}, eo {eo}, trial {trial}");
+                // A narrowed edge lies on a pixel boundary or where it was.
+                for (edge, old) in [
+                    (clip.x_min, x0),
+                    (clip.y_min, y0),
+                    (clip.x_max, x1),
+                    (clip.y_max, y1),
+                ] {
+                    assert!(
+                        edge.fract() == 0.0 || (edge - old).abs() < f64::EPSILON,
+                        "edge {edge}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A path clip that passes no pixel of the rectangle empties it.
+#[test]
+fn a_path_clip_outside_the_rectangle_empties_it() {
+    for antialias in [false, true] {
+        let mut clip = Clip::new(0.0, 0.0, 16.0, 16.0, antialias);
+        clip_to_diamond(&mut clip, 40.0, 8.0, 5.0);
+        assert!(clip.x_min_i > clip.x_max_i || clip.y_min_i > clip.y_max_i);
+        assert_eq!(clip.test_rect(0, 0, 15, 15), ClipResult::AllOutside);
+    }
 }
