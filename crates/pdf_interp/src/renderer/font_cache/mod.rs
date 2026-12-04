@@ -37,18 +37,20 @@ use font::{
 use pdf::{BudgetCache, ObjectId};
 
 use super::document_binding::DocumentBinding;
-use super::fallback::{FallbackGlyph, FallbackResolver};
+use super::fallback::FallbackResolver;
 use super::substitutes::substitute_program;
 use super::system_fonts::FontLibrary;
 use crate::resources::font::{CidEncoding, FontDescriptor, fallback_font};
 use crate::resources::{PageResources, ResourceKey};
 
 mod code_to_gid;
+mod fallback_glyphs;
 #[cfg(test)]
 mod test_fonts;
 mod vertical;
 
 use code_to_gid::{ResolvedTable, resolved_code_to_gid};
+use fallback_glyphs::FallbackGlyphs;
 use vertical::{VerticalFallback, glyph_transform};
 
 // ── Cache ─────────────────────────────────────────────────────────────────────
@@ -92,7 +94,7 @@ pub(crate) struct PageFace {
     /// shown codes need them.
     fallback_faces: Vec<Option<FontFace>>,
     /// The fallback glyph of each (code, CID) shown with this face.
-    fallback_glyphs: HashMap<(u32, u32), Option<FallbackGlyph>>,
+    fallback_glyphs: FallbackGlyphs,
     /// The vertical-form CIDs this face draws by a horizontal glyph, with
     /// the mapping that stands in for the vertical form.
     vertical_fallbacks: Arc<HashMap<u32, VerticalFallback>>,
@@ -110,7 +112,7 @@ impl PageFace {
     /// `None` when this face draws the code itself.
     #[must_use]
     pub(crate) fn fallback_glyph(&self, code: u32, cid: u32) -> Option<(&FontFace, u32)> {
-        let (slot, selector) = (*self.fallback_glyphs.get(&(code, cid))?)?;
+        let (slot, selector) = self.fallback_glyphs.get(code, cid)??;
         Some((self.fallback_faces.get(slot)?.as_ref()?, selector))
     }
 }
@@ -605,7 +607,7 @@ impl FontCache {
             substitute,
             fallback,
             fallback_faces: Vec::new(),
-            fallback_glyphs: HashMap::new(),
+            fallback_glyphs: FallbackGlyphs::new(desc.cid_encoding.is_none()),
             vertical_fallbacks,
             vertical_faces: HashMap::new(),
         })
@@ -635,14 +637,14 @@ impl FallbackLoader<'_> {
         };
         let simple = desc.cid_encoding.is_none();
         let mut visit = |code: u32, cid: u32| {
-            if face.fallback_glyphs.contains_key(&(code, cid)) {
+            if face.fallback_glyphs.get(code, cid).is_some() {
                 return;
             }
             let glyph = (!simple || face.face.glyph_index(code) == 0)
                 .then(|| resolver.glyph(code, cid))
                 .flatten()
                 .filter(|&(slot, _)| self.ensure_face(face, &resolver, slot));
-            let _ = face.fallback_glyphs.insert((code, cid), glyph);
+            face.fallback_glyphs.insert(code, cid, glyph);
         };
         CidEncoding::shown_codes(desc.cid_encoding.as_ref(), bytes)
             .for_each(|d| visit(d.code, d.value));
