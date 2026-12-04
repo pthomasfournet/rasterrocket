@@ -79,6 +79,7 @@ use limits::{
 #[cfg(feature = "nvjpeg2k")]
 pub(crate) use resolve::reduced_draw_size;
 pub use resolve::resolve_image;
+pub(crate) use resolve::{TextLayerMask, decode_text_layer};
 pub use smask::SoftMask;
 #[cfg(any(feature = "nvjpeg", feature = "vaapi"))]
 pub(crate) use thresholds::GPU_JPEG_THRESHOLD_PX;

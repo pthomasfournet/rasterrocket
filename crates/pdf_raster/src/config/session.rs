@@ -205,6 +205,18 @@ pub struct SessionConfig {
     /// `false` scan-converts at pixel centres, giving hard bilevel edges;
     /// such fills always run on the CPU.
     pub vector_antialias: bool,
+    /// Whether a layered (mixed raster content) scan is drawn as its text
+    /// layers alone, for OCR.
+    ///
+    /// Default `false`.  `true` paints each image drawn through a bilevel
+    /// mask (a stencil `/Mask`, or an `/SMask` of one bit a sample), a
+    /// layered scan's text layer, black through its mask without decoding
+    /// its own samples, and leaves out each image that is not a text layer
+    /// whose drawn box contains the box of a text layer the page's content
+    /// stream draws: the scan's background.  Lossy: the colours of the text
+    /// and the background, photographs in it included, are lost; the
+    /// page's other content draws as it does without it.
+    pub text_layers_only: bool,
     /// Whether overprint (`OP`, `op`, `OPM`; PDF 2.0 §8.6.7) is simulated.
     ///
     /// Default `false`: every object knocks out what lies beneath it.  `true`
@@ -437,6 +449,7 @@ impl SessionConfig {
             annotations: true,
             text_antialias: true,
             vector_antialias: true,
+            text_layers_only: false,
             overprint: false,
             font_dirs: Vec::new(),
             system_fonts: true,

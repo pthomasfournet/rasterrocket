@@ -84,6 +84,9 @@ impl PageRenderer<'_> {
                 return;
             }
         }
+        if self.draw_as_text_layer(name) {
+            return;
+        }
         self.record_intent(self.stream.resources.xobject_intent(name));
         self.trace_image_xobject(name);
         let draw_size = image_draw_size(&self.gstate.current().ctm);

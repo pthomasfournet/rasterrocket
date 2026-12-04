@@ -454,6 +454,14 @@ pub(crate) struct Args {
     #[arg(long)]
     pub overprint: bool,
 
+    /// Draw layered (mixed raster content) scans as their text layers
+    /// alone, for OCR: each image drawn through a one-bit mask is painted
+    /// black through the mask, and the background image it lies over is
+    /// left out.  Lossy: the colours of the text and of the background,
+    /// photographs in it included, are lost.  Other pages render unchanged.
+    #[arg(long = "text-layers-only")]
+    pub text_layers_only: bool,
+
     /// Do not draw annotations (form fields, comments, stamps and other
     /// PDF annotations); render the page content alone.
     #[arg(long = "hide-annotations")]
@@ -1855,6 +1863,7 @@ impl Args {
         config.text_antialias = self.antialias == AaFlag::Yes;
         config.vector_antialias = self.vector_antialias == AaFlag::Yes;
         config.overprint = self.overprint;
+        config.text_layers_only = self.text_layers_only;
         config.page_box = self.page_box.into();
         config.rotation = self.rotate.unwrap_or_default();
         if let Some(mib) = self.max_page_mib {
@@ -2413,6 +2422,13 @@ mod page_list_tests {
         assert!(!base_args().session_config().unwrap().overprint);
         let config = args_with(&["--overprint"]).session_config().unwrap();
         assert!(config.overprint);
+    }
+
+    #[test]
+    fn text_layers_only_flag_reaches_session_config() {
+        assert!(!base_args().session_config().unwrap().text_layers_only);
+        let config = args_with(&["--text-layers-only"]).session_config().unwrap();
+        assert!(config.text_layers_only);
     }
 
     #[test]

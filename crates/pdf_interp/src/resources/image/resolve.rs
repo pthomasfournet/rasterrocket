@@ -145,6 +145,89 @@ pub fn resolve_image(
     })
 }
 
+/// The bilevel mask stream an image draws through, which makes the image a
+/// layered scan's text layer: its `/SMask` when one bit a sample, else its
+/// stencil `/Mask` (an image mask, or one bit a sample).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextLayerMask {
+    /// A stencil `/Mask`: a sample decoded as 0 shows the image.
+    Stencil(ObjectId),
+    /// A one-bit `/SMask`: a sample decoded as 1 shows the image.
+    Soft(ObjectId),
+}
+
+impl TextLayerMask {
+    /// The text-layer mask of the image dictionary `dict`; `None` for an
+    /// image mask, an image without a mask stream, or one whose mask is not
+    /// bilevel.  An `/SMask` replaces a `/Mask` (§11.6.5.3), so an image
+    /// with an `/SMask` of more than one bit a sample has none.
+    pub(crate) fn of(doc: &Document, dict: &Dictionary) -> Option<Self> {
+        let dict = DictView::new(doc, dict);
+        let is_mask = dict.bool(b"ImageMask").unwrap_or(false);
+        let mask_dict = |id: ObjectId| {
+            let object = doc.get_object(id).ok()?;
+            let stream = object.as_stream()?;
+            let view = DictView::new(doc, &stream.dict);
+            Some((
+                view.bool(b"ImageMask").unwrap_or(false),
+                view.i64(b"BitsPerComponent"),
+            ))
+        };
+        match mask_entries(dict, is_mask) {
+            (Some(&Object::Reference(id)), _) => {
+                (mask_dict(id)?.1 == Some(1)).then_some(Self::Soft(id))
+            }
+            (None, Some(Mask::Entry(&Object::Reference(id)))) => {
+                let (image_mask, bits) = mask_dict(id)?;
+                (image_mask || bits == Some(1)).then_some(Self::Stencil(id))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The text layer of an image whose mask is `mask` (see [`TextLayerMask`]),
+/// as a stencil: the mask decoded at its own resolution, `0x00` where it
+/// shows the image and `0xFF` where it does not, of the mask's `/Width`
+/// and `/Interpolate`.  The image's own samples are not decoded.
+///
+/// # Errors
+/// The reason, naming the mask, when its object is not a stream or it
+/// does not decode to a stencil.
+pub(crate) fn decode_text_layer(
+    ctx: &mut ImageDecodeCtx<'_>,
+    mask: TextLayerMask,
+) -> Result<DecodedImage, String> {
+    let (id, soft) = match mask {
+        TextLayerMask::Stencil(id) => (id, false),
+        TextLayerMask::Soft(id) => (id, true),
+    };
+    let named = |e: String| {
+        let kind = if soft { "/SMask" } else { "/Mask" };
+        format!("{kind} (object {} {}): {e}", id.0, id.1)
+    };
+    let object = ctx.doc.get_object(id).map_err(|e| named(e.to_string()))?;
+    let stream = object
+        .as_stream()
+        .ok_or_else(|| named("not a stream".to_owned()))?;
+    let mut image = smask::decode_stencil(ctx, stream, soft).map_err(named)?;
+    image.smask = None;
+    let dict = DictView::new(ctx.doc, &stream.dict);
+    Ok(DecodedImage {
+        source_width: dict
+            .i64(b"Width")
+            .and_then(|w| u32::try_from(w).ok())
+            .unwrap_or(image.width),
+        image,
+        interpolate: dict.bool(b"Interpolate").unwrap_or(false),
+        own_soft_mask: false,
+        partial: None,
+        tints: None,
+        kept_tints: ctx.keep_tints,
+        intent: ctx.target.intent.intent,
+    })
+}
+
 /// [`ImageResolution::DecodeFailed`] for the image `XObject` `name`, with
 /// the reason `what`, logged at warn.
 fn unresolved_image(name: &[u8], what: &str) -> ImageResolution {

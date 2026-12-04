@@ -48,6 +48,9 @@ pub struct RasterSession {
     pub(crate) text_antialias: bool,
     /// Antialias paths ([`crate::SessionConfig::vector_antialias`]).
     pub(crate) vector_antialias: bool,
+    /// Draw layered scans as their text layers alone
+    /// ([`crate::SessionConfig::text_layers_only`]).
+    pub(crate) text_layers_only: bool,
     /// Simulate overprint ([`crate::SessionConfig::overprint`]).
     pub(crate) overprint: bool,
     /// The page boundary box every page is measured and rendered on
@@ -597,6 +600,7 @@ fn open_session_with_doc(
         annotations: config.annotations,
         text_antialias: config.text_antialias,
         vector_antialias: config.vector_antialias,
+        text_layers_only: config.text_layers_only,
         overprint: config.overprint,
         page_box: config.page_box,
         rotation: config.rotation,

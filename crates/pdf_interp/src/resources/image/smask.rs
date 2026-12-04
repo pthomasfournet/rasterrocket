@@ -229,6 +229,41 @@ pub(super) fn decode_explicit_mask(
     soft_mask(&desc, alpha)
 }
 
+/// Decode the one-bit mask `stream` as a stencil: `0x00` where it shows
+/// the image it masks and `0xFF` where it does not.  A stencil `/Mask`
+/// shows the image where its sample decodes to 0 (§8.9.6.3), as a stencil
+/// paints, and a one-bit `/SMask` (`soft`) where its sample decodes to 1,
+/// its alpha (§11.6.5.2), so the decoded stencil of a soft mask is
+/// inverted.  The stream's own `/Decode` applies in both.
+///
+/// # Errors
+/// The reason, when the dimensions are missing or degenerate, or the
+/// stream does not decode to a stencil.
+pub(super) fn decode_stencil(
+    ctx: &mut ImageDecodeCtx<'_>,
+    stream: &Stream,
+    soft: bool,
+) -> Result<ImageDescriptor, String> {
+    let mut desc = decode_mask_stream(ctx, stream, true)?;
+    if desc.color_space != ImageColorSpace::Mask {
+        return Err(format!("decoded as {:?}, not a stencil", desc.color_space));
+    }
+    if soft {
+        match &mut desc.data {
+            ImageData::Bilevel(bits) => bits.relabel(bits.clear(), bits.set()),
+            data => {
+                let bytes = data
+                    .as_cpu_mut()
+                    .ok_or("stencil samples are not host-resident bytes")?;
+                for b in bytes {
+                    *b = !*b;
+                }
+            }
+        }
+    }
+    Ok(desc)
+}
+
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
 /// Decode a mask stream (an `SMask` when `is_mask` is false, an explicit

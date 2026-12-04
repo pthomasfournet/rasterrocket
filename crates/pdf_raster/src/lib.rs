@@ -485,6 +485,11 @@ pub struct RasterOptions {
     /// Default `true`.
     pub vector_antialias: bool,
 
+    /// Whether a layered scan is drawn as its text layers alone, for OCR;
+    /// see [`SessionConfig::text_layers_only`].  Default `false`.  Lossy:
+    /// the scan's colours and background are not drawn.
+    pub text_layers_only: bool,
+
     /// Whether overprint is simulated; see [`SessionConfig::overprint`].
     /// Default `false`.
     pub overprint: bool,
@@ -644,6 +649,7 @@ impl Default for RasterOptions {
             annotations: true,
             text_antialias: true,
             vector_antialias: true,
+            text_layers_only: false,
             overprint: false,
             decrypt_authorized: false,
             password: None,

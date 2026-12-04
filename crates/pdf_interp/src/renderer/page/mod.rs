@@ -97,6 +97,7 @@ mod text;
 mod text_census;
 mod text_context;
 mod text_glyphs;
+mod text_layers;
 mod text_layout;
 mod text_ops;
 mod text_shaping;
@@ -325,6 +326,10 @@ pub struct PageRenderer<'doc> {
     /// Fill, stroke and clip paths with exact-area coverage; `false`
     /// scan-converts them at pixel centres.
     vector_antialias: bool,
+    /// The device boxes of the text layers the page's content stream
+    /// draws, when layered scans are drawn as their text layers alone
+    /// (see [`Self::set_text_layers_only`]); `None` otherwise.
+    text_layers: Option<text_layers::TextLayers>,
     /// The resources, pattern matrix, nesting and marked content of the
     /// content stream being executed.
     stream: StreamContext<'doc>,
@@ -642,6 +647,7 @@ impl<'doc> PageRenderer<'doc> {
             font_cache: FontCache::new(Arc::default(), true),
             text_antialias: true,
             vector_antialias: true,
+            text_layers: None,
             stream: StreamContext::page(doc, page_id, initial_ctm),
             rotate_cw,
             canvas_swaps: 0,
@@ -1265,6 +1271,7 @@ impl<'doc> PageRenderer<'doc> {
     /// resources has its data length computed through them.  The budget and
     /// the deadline of [`Self::execute`] apply.
     pub fn execute_page_content(&mut self, content: &[u8]) {
+        self.find_text_layers(content);
         let resources = self.stream.resources.inherited();
         let components = |name: &[u8]| resources.inline_image_components(name);
         self.execute_stream(Operators::new(content).with_inline_components(Some(&components)));

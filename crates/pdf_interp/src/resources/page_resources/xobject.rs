@@ -88,6 +88,25 @@ impl PageResources<'_> {
         .unwrap_or(false)
     }
 
+    /// The text-layer mask of the image `XObject` resource `name` (see
+    /// [`image::TextLayerMask`]); `None` when the name is not an image
+    /// drawn through a bilevel mask stream.
+    #[must_use]
+    pub(crate) fn xobject_text_layer(&self, name: &[u8]) -> Option<image::TextLayerMask> {
+        self.with_xobject_dict(name, |_, dict| {
+            dict.name_is(b"Subtype", b"Image")
+                .then(|| image::TextLayerMask::of(self.doc, dict.dict()))
+                .flatten()
+        })
+    }
+
+    /// Whether the `XObject` resource `name` is an image.
+    #[must_use]
+    pub(crate) fn xobject_is_image(&self, name: &[u8]) -> bool {
+        self.with_xobject_dict(name, |_, dict| Some(dict.name_is(b"Subtype", b"Image")))
+            .unwrap_or(false)
+    }
+
     /// The object the `XObject` resource `name` refers to, when the entry is
     /// an indirect reference (as `XObject` streams must be).
     #[must_use]
