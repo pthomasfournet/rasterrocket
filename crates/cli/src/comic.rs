@@ -171,6 +171,12 @@ fn write_page(
         pdf_raster::Pixels::U16(samples) => {
             Page::Gray16(Bitmap::<Gray16>::from_packed(width, height, samples))
         }
+        _ => {
+            return Err(pdf_raster::RasterError::InvalidOptions(
+                "the comic page's sample depth has no writer".to_owned(),
+            )
+            .into());
+        }
     };
     render::write_cleaned(luma, config, sink, page_i32, total_pages)
 }

@@ -747,6 +747,7 @@ impl PixelFormat {
 
 /// The samples of a [`RenderedPage`], of its format's depth.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Pixels {
     /// 8-bit samples.
     U8(Vec<u8>),

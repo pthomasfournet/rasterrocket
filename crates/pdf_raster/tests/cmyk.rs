@@ -163,6 +163,7 @@ fn raster_options_yield_cmyk_pages() {
         let first = match &page.pixels {
             Pixels::U8(v) => v[..4].iter().map(|&v| u16::from(v)).collect::<Vec<_>>(),
             Pixels::U16(v) => v[..4].to_vec(),
+            other => panic!("unexpected pixels {other:?}"),
         };
         let solid = u16::MAX >> if depth == SampleDepth::Eight { 8 } else { 0 };
         assert_eq!(

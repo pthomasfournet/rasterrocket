@@ -38,6 +38,7 @@ pub struct Band<'a> {
 /// [`output_profile`](crate::SessionConfig::output_profile), or the
 /// process ink of a page rendered as CMYK.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub enum BandBitmap<'a> {
     /// 8-bit RGB.
     Rgb8(&'a Bitmap<Rgb8>),

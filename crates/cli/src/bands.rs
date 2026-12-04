@@ -258,6 +258,9 @@ fn prepared(
         },
         BandBitmap::Cmyk8(band) => push(RowImage::Cmyk(band)),
         BandBitmap::Cmyk16(band) => push(RowImage::Cmyk16(band)),
+        _ => Err(
+            RasterError::InvalidOptions("the band's pixel format has no writer".to_owned()).into(),
+        ),
     }
 }
 
