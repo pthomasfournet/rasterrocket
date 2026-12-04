@@ -235,6 +235,39 @@ unless the entry says otherwise.
   samples unconverted), `four_components_can_be_taken_as_ycck`,
   `an_input_colorspace_needs_the_headers_and_the_frame_component_count`.
 
+- **`JpegDecoder::set_scale_denominator` (new API): decoding at 1/2, 1/4
+  or 1/8 of the frame's size.** Output changes only for a decoder that
+  calls it. Each block is transformed straight to 4 × 4, 2 × 2 or 1 × 1
+  samples (`src/idct/scaled.rs`): each sample is the mean of the square
+  of samples the full 8 × 8 transform gives, computed from the
+  coefficients in 13-bit fixed point with two fractional bits between the
+  passes (the full transform's), then rounded and clamped once; the
+  kernels read the coefficients only, so the 4×4-IDCT contract that they
+  stay zero past the first 4 × 4 holds. A component sampled at `1/r` of
+  the highest rate is transformed to blocks `r` times larger (at most
+  8 × 8), so every component lands on one grid and nothing is
+  up-sampled; a frame whose components are subsampled by different
+  ratios along the two axes (4:2:2, 4:4:0) or past what the scale
+  leaves room for decodes in full, and `scale_denominator()` reports the
+  denominator in effect (1 then), `scaled_dimensions()` the output size,
+  `ceil(W / d) × ceil(H / d)`. Luma output from a YCbCr frame decodes and
+  checks only the first component, so a 4:2:2 frame reduces for gray.
+  Baseline, progressive, restart-interval and arithmetic-coded frames
+  all reduce; `intact_rows` stays in frame rows. The blocks and the
+  per-component strides carry their block size (`Components::block`,
+  `JpegDecoder::block`); at denominator 1 every path is the one before,
+  byte for byte. Tests: `idct::scaled::tests` (500 blocks from DC-only to
+  dense, each sample within one level of the clamped mean of the
+  floating-point 8 × 8 transform; the padding between rows untouched;
+  flat DC blocks), `tests/scaled.rs` (every test image of `tests/images/`
+  but the cut ones, in each output colour space, at 1/2, 1/4 and 1/8,
+  against the full decode box-averaged: gray within 12 levels, mean 0.5;
+  colour, whose subsampled chroma is not up-sampled first and whose
+  32 × 32 Adobe CMYK image clamps at 81 % of its samples, within 64,
+  mean 6; 4:2:2 and 4:4:0 decoded in full for RGB and reduced for gray;
+  an unsupported denominator decoding in full; a cut stream's intact rows
+  in frame rows at every scale).
+
 ## Upstream review (9706202c..7fd6c70b)
 
 The 139 upstream commits to the crate after the base were read; the fixes
@@ -503,10 +536,10 @@ The 21 upstream commits to the crate after `7fd6c70b` were read on
 - **Reduced-size (scaled IDCT) output**: `2cab1cf77`, `bdbef9073`,
   `4950ae18e`, `8e1139199`, `8ce33f43f`, `1194b07dd`. Built on the
   incremental decoding and raw-plane output left out above, and
-  `1194b07dd` needs an unreleased zune-core. Its scaled IDCT kernels
-  (`idct_scaled_4x4`, `_2x2`, `_1x1`, and the 3/8–7/8 bases of
-  `scaled_basis.rs`) are the piece to lift if reduced-size decoding is
-  taken up again.
+  `1194b07dd` needs an unreleased zune-core. Reduced-size decoding is
+  this fork's own (see "Changes in this fork"): its 4×4, 2×2 and 1×1
+  kernels are written here, from the box-average derivation in
+  `src/idct/scaled.rs`, not lifted; the 3/8–7/8 bases are not taken.
 - **Strict mode only**: `391427486` (scan layouts outside T.81 B.2.3),
   `7fb841600` (scans out of progression). Lenient decoding, which the
   renderer and the comic reader use, is unchanged by both.

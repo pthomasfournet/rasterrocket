@@ -19,9 +19,10 @@ use crate::bitstream::BitStream;
 use crate::components::SampleRatios;
 use crate::decoder::MAX_COMPONENTS;
 use crate::errors::DecodeErrors;
+use crate::idct::scaled;
 use crate::marker::Marker;
 use crate::mcu_prog::get_marker;
-use crate::misc::{calculate_padded_width, setup_component_params};
+use crate::misc::setup_component_params;
 use crate::worker::{color_convert, extend_visible_edges, upsample};
 use crate::JpegDecoder;
 
@@ -82,6 +83,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             mcu_height = (self.info.height as usize).div_ceil(8);
         }
         if self.is_interleaved
+            && self.block == 8
             && self.input_colorspace.num_components() > 1
             && self.options.jpeg_get_out_colorspace().num_components() == 1
             && (self.info.sample_ratio == SampleRatios::V
@@ -108,9 +110,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             mcu_width = self.info.width.div_ceil(8) as usize;
             mcu_height = self.info.height.div_ceil(8) as usize;
         }
-        let width = usize::from(self.info.width);
-
-        let padded_width = calculate_padded_width(width, self.info.sample_ratio);
+        let (width, padded_width) = self.output_row_layout();
 
         let mut stream = B::new();
         stream.set_strict(self.options.strict_mode());
@@ -132,9 +132,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // Special colorspace
             {
                 // allocate enough space to hold a whole MCU width
-                // this means we should take into account sampling ratios
-                // `*8` is because each MCU spans 8 widths.
-                let len = comp.width_stride * comp.vertical_sample * 8;
+                // this means we should take into account sampling ratios:
+                // a row of MCUs has that many rows of blocks.
+                let len = comp.width_stride * comp.vertical_sample * comp.block;
 
                 comp.needed = true;
                 comp.raw_coeff = vec![0; len];
@@ -155,7 +155,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     * component.vertical_sample
                     * component.horizontal_sample
                     * mcu_height
-                    * 64
+                    * component.block
+                    * component.block
             })?
         };
 
@@ -425,8 +426,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 .max()
                 .unwrap_or(0)
             * 8;
-        let width = usize::from(self.info.width);
-        let padded_width = calculate_padded_width(width, self.info.sample_ratio);
+        let (width, padded_width) = self.output_row_layout();
 
         let mut upsampler_scratch_space = vec![0; upsampler_scratch_size];
 
@@ -455,7 +455,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 // The samples of one row of MCUs of this component, the size of its
                 // `raw_coeff`.  The plane holds twice as many rows of MCUs as are drawn
                 // here when a vertically sampled frame is decoded to gray (`coeff` is 2).
-                let step = component.width_stride * component.vertical_sample * 8;
+                let step = component.width_stride * component.vertical_sample * component.block;
 
                 // where we will be reading our pixels from.
                 let slice = block[position]
@@ -702,6 +702,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             // tmp was only written partially, note that len is in ZigZag order.
                             clobber_more_than_4x4 = len > 10;
 
+                            let size = component.block;
                             let idct_position = if PROGRESSIVE {
                                 // The block's place in the component's whole plane.
                                 let (block_row, block_col) = if single_component_scan {
@@ -712,9 +713,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                         j * component.horizontal_sample + h_samp,
                                     )
                                 };
-                                let position = (block_row * component.width_stride + block_col) * 8;
-                                // The transform writes eight rows of eight samples.
-                                if position + 7 * component.width_stride + 8 > channel.len() {
+                                let position =
+                                    (block_row * component.width_stride + block_col) * size;
+                                // The transform writes `size` rows of `size` samples.
+                                if position + (size - 1) * component.width_stride + size
+                                    > channel.len()
+                                {
                                     return Err(DecodeErrors::FormatStatic(
                                         "Block outside the component plane",
                                     ));
@@ -722,15 +726,17 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 position
                             } else {
                                 // derived from stb and rewritten for my tastes
-                                let c2 = v_samp * 8;
-                                let c3 = ((j * component.horizontal_sample) + h_samp) * 8;
+                                let c2 = v_samp * size;
+                                let c3 = ((j * component.horizontal_sample) + h_samp) * size;
 
                                 component.width_stride * c2 + c3
                             };
 
                             let idct_pos = channel.get_mut(idct_position..).unwrap();
 
-                            if len <= 1 {
+                            if size != 8 {
+                                scaled::idct_scaled(size, tmp, idct_pos, component.width_stride);
+                            } else if len <= 1 {
                                 (self.idct_1x1_func)(tmp, idct_pos, component.width_stride);
                             } else if len <= 10 {
                                 (self.idct_4x4_func)(tmp, idct_pos, component.width_stride);
@@ -1012,7 +1018,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let height = usize::from(self.info.height);
         let comps = &mut self.components[..];
 
-        if self.is_interleaved && self.options.jpeg_get_out_colorspace() != ColorSpace::Luma {
+        if self.is_interleaved
+            && self.options.jpeg_get_out_colorspace() != ColorSpace::Luma
+            && self.block == 8
+        {
             for comp in comps.iter_mut() {
                 if matches!(
                     comp.sample_ratio,
@@ -1122,7 +1131,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 .enumerate()
                 .for_each(|(pos, x)| channels_ref[pos] = &x.raw_coeff);
 
-            if let SampleRatios::Generic(_, v) = self.info.sample_ratio {
+            if self.block != 8 {
+                // A row of MCUs at a reduced size, every component on the
+                // same grid.
+                color_conv_function(self.block * self.v_max, channels_ref)?;
+            } else if let SampleRatios::Generic(_, v) = self.info.sample_ratio {
                 color_conv_function(8 * v * self.coeff, channels_ref)?;
             } else {
                 color_conv_function(8 * self.coeff, channels_ref)?;
