@@ -122,6 +122,7 @@ pub(crate) struct SolidRgb8Over {
     tier: Tier,
     /// The source colour of each u16 lane of the three 32-byte thirds of a
     /// block, in `tier`'s lane order; unused by the scalar tier.
+    #[cfg(target_arch = "x86_64")]
     lanes: Lanes,
 }
 
@@ -137,6 +138,7 @@ enum Tier {
 }
 
 /// Three vectors of 32 u16 lanes, one per 32-byte third of a block.
+#[cfg(target_arch = "x86_64")]
 #[repr(align(64))]
 #[derive(Clone, Copy, Debug)]
 struct Lanes([[u16; 32]; 3]);
@@ -155,7 +157,15 @@ impl SolidRgb8Over {
     /// # Safety
     ///
     /// The CPU must have the features of `tier`.
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "only the scalar tier exists off x86-64"
+        )
+    )]
     unsafe fn on_tier(src: [u8; 3], a_input: u8, tier: Tier) -> Self {
+        #[cfg(target_arch = "x86_64")]
         let mut lanes = Lanes([[0; 32]; 3]);
         match tier {
             Tier::Scalar => {}
@@ -170,6 +180,7 @@ impl SolidRgb8Over {
             src,
             a_input,
             tier,
+            #[cfg(target_arch = "x86_64")]
             lanes,
         }
     }

@@ -740,6 +740,10 @@ mod tests {
             .map(|i| u8::try_from(i * 7 % 251).expect("below 251"))
             .collect();
         let mut dst = vec![0u8; w * h];
+        #[cfg_attr(
+            not(target_arch = "x86_64"),
+            expect(unused_mut, reason = "only x86-64 adds vector kernels")
+        )]
         let mut kernels: Vec<(&str, Kernel)> =
             vec![("scalar", convert_row_scalar), ("scalar_split", split)];
         #[cfg(target_arch = "x86_64")]

@@ -168,6 +168,7 @@ const MOVDIR64B_THRESHOLD_PX: usize = 256;
 
 /// The multiple of the last-level cache size that the canvas bytes in
 /// flight exceed before a long solid fill takes the non-temporal stores.
+#[cfg(any(test, target_arch = "x86_64"))]
 const STREAMING_LLC_MULTIPLE: usize = 2;
 
 /// Bytes of the canvases counted by live [`CanvasInFlight`] values, across

@@ -22,6 +22,13 @@ const STREAMS: [&str; 9] = [
 ];
 
 /// Every level this CPU supports, lowest first.
+#[cfg_attr(
+    not(any(target_arch = "x86", target_arch = "x86_64")),
+    expect(
+        clippy::vec_init_then_push,
+        reason = "the lower levels are x86's; elsewhere only the detected one is pushed"
+    )
+)]
 fn levels() -> Vec<Level> {
     let detected = Level::new();
     let mut levels = Vec::new();
