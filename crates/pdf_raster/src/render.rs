@@ -1,5 +1,6 @@
 //! Rendering one page of a [`RasterSession`] to an RGB bitmap.
 
+use std::mem::DropGuard;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -7,7 +8,7 @@ use color::{Rgb8, SampleDepth};
 use pdf_interp::renderer::{CanvasBuffers, FinishedCanvas};
 use raster::Bitmap;
 
-use crate::decoders::{DecoderReclaim, lend_decoders};
+use crate::decoders::{lend_decoders, reclaim_decoders};
 use crate::gray::{rgb_into_gray, rgb16_into_gray16};
 use crate::page::gray_alpha_rendered_page;
 use crate::{
@@ -958,23 +959,19 @@ impl<'a> PageJob<'a> {
         &self,
         renderer: &mut pdf_interp::renderer::PageRenderer<'_>,
     ) -> Result<(), RasterError> {
-        // RAII guard armed BEFORE lend_decoders, not after.  lend_decoders moves
-        // handles out of TLS into the renderer one decoder at a time and is
-        // fallible per step: a `?` early-return from a later `ensure_*` would
-        // otherwise drop the renderer (and any handle already moved in) without
-        // reclaim — a partial-move leak.  Arming the guard first makes lend
-        // transactional: every exit from lend OR the render body — `?`-early-return,
-        // normal return, or panic-unwind — drops the guard and runs reclaim exactly
-        // once.  reclaim is safe after a partial lend: each decoder's
-        // ensure+take+set runs atomically per feature, so earlier features are
-        // fully lent (TLS cell `Ready(None)`, handle in renderer) and reclaim
-        // restores them, while a feature whose `ensure_*` failed left its TLS cell
-        // non-`Ready` and reclaim's `if let Ready` guard skips it (no clobber).
-        let guard = DecoderReclaim(renderer);
-        lend_decoders(self.session, guard.0, self.policy)?;
-        guard.0.execute_page_content(self.content);
+        // The guard is armed before the decoders are lent: lending moves the
+        // thread's decoder handles into the renderer one at a time and may fail
+        // part-way, so every exit (an error from lending, the end of the body,
+        // an unwinding panic) returns the handles lent so far to the thread,
+        // exactly once, and the thread's later pages find them.  Returning after
+        // a partial lend is sound: each decoder is lent whole or not at all, and
+        // one whose preparation failed left its slot unprepared, which
+        // `reclaim_decoders` skips.
+        let mut renderer = DropGuard::new(renderer, |renderer| reclaim_decoders(renderer));
+        lend_decoders(self.session, &mut renderer, self.policy)?;
+        renderer.execute_page_content(self.content);
         if self.session.annotations {
-            guard.0.render_annotations(self.page_id);
+            renderer.render_annotations(self.page_id);
         }
         Ok(())
     }

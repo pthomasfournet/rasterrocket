@@ -190,7 +190,7 @@ pub(crate) fn warn_inert_jpx_threshold(policy: BackendPolicy) {
         reason = "non-const only in GPU-decoder builds"
     )
 )]
-fn reclaim_decoders(renderer: &mut pdf_interp::renderer::PageRenderer) {
+pub(crate) fn reclaim_decoders(renderer: &mut pdf_interp::renderer::PageRenderer) {
     #[cfg(not(any(feature = "nvjpeg", feature = "nvjpeg2k")))]
     let _ = renderer;
     #[cfg(feature = "nvjpeg")]
@@ -220,35 +220,6 @@ fn restore<T>(slot: &mut Option<T>, held: Option<T>) {
 }
 
 // ── RAII guard: return decoder handles to TLS even on unwind ─────────────────
-
-/// RAII guard that calls [`reclaim_decoders`] when dropped.
-///
-/// `lend_decoders` moves per-thread GPU decoder handles out of TLS into the
-/// `PageRenderer`. The guard is armed *before* `lend_decoders` is called so it
-/// covers three exit paths, each running `reclaim_decoders` exactly once:
-///
-/// - **`?`-early-return inside `lend_decoders`**: a later `ensure_*` failing
-///   would otherwise drop the renderer with earlier handles already moved in —
-///   a partial-move leak. The armed guard reclaims them on the way out.
-/// - **panic-unwind in `execute`/`render_annotations`** (`panic=unwind` test
-///   builds or unwind-configured embedders): the stack unwind triggers `Drop`,
-///   returning the handles to TLS rather than dropping them, so subsequent
-///   pages on the same Rayon worker still find their decoder slots populated.
-/// - **normal success**: `drop(guard)` is called explicitly — the `&mut`
-///   borrow is released and `renderer` is accessible directly for the
-///   `budget_status()`/`image_failures()`/`finish()` tail.
-///
-/// Reclaim is sound after a *partial* lend: each decoder's ensure+take+set is
-/// atomic per feature, so earlier features are fully lent and reclaim restores
-/// them, while a feature whose `ensure_*` failed left its TLS cell non-`Ready`
-/// and reclaim's `if let Ready` guard skips it (no clobber).
-pub(crate) struct DecoderReclaim<'r, 'doc>(pub &'r mut pdf_interp::renderer::PageRenderer<'doc>);
-
-impl Drop for DecoderReclaim<'_, '_> {
-    fn drop(&mut self) {
-        reclaim_decoders(self.0);
-    }
-}
 
 #[cfg(all(test, any(feature = "nvjpeg", feature = "nvjpeg2k")))]
 mod cuda_decoder_tests {

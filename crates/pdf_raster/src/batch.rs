@@ -308,8 +308,8 @@ where
 /// mutates neither.  The only interior mutation is in
 /// `lend_decoders`/`reclaim_decoders`, which move GPU decoder handles out of
 /// thread-local storage into a locally-owned `PageRenderer` and back.  An
-/// unwind between those two calls is caught by the [`DecoderReclaim`] RAII
-/// guard, which returns the handles to TLS on `Drop`, so a panicking page does
+/// unwind between those two calls drops the drop guard that wraps the
+/// renderer, which returns the handles to TLS, so a panicking page does
 /// not even degrade the next page's decoder backend.  No state shared with
 /// other pages is mutated, and the panicking page's local `PageRenderer` is
 /// discarded rather than reused — we resume from the next page number.

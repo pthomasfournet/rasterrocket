@@ -1,6 +1,7 @@
 //! The scheduler's tests, generic over the API whose devices render the
 //! GPU pages; [`super`] runs each on every API compiled in.
 
+use std::mem::DropGuard;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -208,7 +209,9 @@ fn render_concurrently<B: Api>(session: &crate::RasterSession, pages: u32, want:
         let workers: Vec<_> = (1..=pages)
             .map(|page| scope.spawn(move || render(session, page, &RenderParams::new(2.0))))
             .collect();
-        let watching = DoneOnDrop(done);
+        // Sets the flag on unwind too, so the polling thread ends and the
+        // scope can join it.
+        let watching = DropGuard::new(done, |done| done.store(true, Ordering::Release));
         for w in workers {
             let (page, outcome) = w.join().expect("worker").expect("render");
             assert!(
@@ -220,16 +223,6 @@ fn render_concurrently<B: Api>(session: &crate::RasterSession, pages: u32, want:
         drop(watching);
         watcher.join().expect("every count agrees with its devices");
     });
-}
-
-/// Sets its flag when dropped, on unwind too, so a scoped thread polling
-/// it ends and the scope can join it.
-struct DoneOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
-
-impl Drop for DoneOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
 }
 
 /// Pages rendered at once by several threads all render on the device,
