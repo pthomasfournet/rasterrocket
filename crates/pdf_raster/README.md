@@ -27,7 +27,7 @@ for (page_num, result) in raster_pdf(Path::new("scan.pdf"), &opts) {
 - `open_session` + `render_page_rgb_with` / `render_page_gray`: one open
   document, per-page renders from any thread, with `RenderParams` for
   per-axis scale, a `RenderRegion` window and a `CancelToken`.
-- `PageBuffer::render_gray_into` / `render_gray_alpha_into` /
+- `PageBuffer::render_gray_into` / `render_gray16_into` / `render_gray_alpha_into` /
   `render_rgb_into` / `render_rgba_into`: pages written into a buffer the
   caller owns and reuses, at its stride, with the page canvas kept between
   renders, failed ones included; `RasterSession::page_size_px`

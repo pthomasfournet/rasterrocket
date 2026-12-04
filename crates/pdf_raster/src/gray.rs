@@ -56,6 +56,21 @@ pub(crate) fn rgb_rows_to_gray(src: &Bitmap<Rgb8>, out: &mut [u8], stride: usize
     }
 }
 
+/// [`rgb16_to_gray16`] writing gray row `y` to
+/// `out[y * stride..y * stride + width]`, in samples.
+///
+/// `out` must hold `(height - 1) * stride + width` samples and
+/// `stride ≥ width`.
+pub(crate) fn rgb16_rows_to_gray16(src: &Bitmap<Rgb16>, out: &mut [u16], stride: usize) {
+    let w = src.width as usize;
+    for y in 0..src.height {
+        convert_row16(
+            &src.row_samples(y)[..w * 3],
+            &mut out[y as usize * stride..][..w],
+        );
+    }
+}
+
 /// [`rgb_to_gray`] in the RGB bitmap's own allocation.
 ///
 /// The packed gray rows are written over the front of the colour buffer,

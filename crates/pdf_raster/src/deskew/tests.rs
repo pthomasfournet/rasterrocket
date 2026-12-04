@@ -141,6 +141,39 @@ fn a_16_bit_page_deskews_like_its_8_bit_levels() {
     assert!(apply(&mut big, BackendPolicy::CpuOnly).is_err());
 }
 
+/// The rows `apply_into` writes at a padded stride are those `apply`
+/// leaves in the page, at 8 and at 16 bits, for a page it rotates and for
+/// one it leaves as it is; the padding samples are left as they are.
+#[test]
+fn apply_into_writes_the_rows_of_apply_at_either_depth() {
+    fn check<P: DeskewPixel>(page: &Bitmap<P>, pad: P::Sample) -> Option<Skew> {
+        let (w, h) = (page.width as usize, page.height as usize);
+        let stride = w + 5;
+        let mut out = vec![pad; stride * h];
+        let skew = apply_into(page, &mut out, stride, BackendPolicy::CpuOnly).expect("in bounds");
+        let mut owned = Bitmap::<P>::from_packed(page.width, page.height, page.data().to_vec());
+        assert_eq!(
+            apply(&mut owned, BackendPolicy::CpuOnly).expect("in bounds"),
+            skew
+        );
+        for (y, row) in out.chunks(stride).enumerate() {
+            let y = u32::try_from(y).expect("a short page");
+            assert!(row[..w] == owned.row_samples(y)[..w], "row {y}");
+            assert!(row[w..].iter().all(|&s| s == pad), "row {y}: padding");
+        }
+        skew
+    }
+    for (deg, rotated) in [(2.5, true), (0.0, false)] {
+        let eight = tilted_text(deg);
+        let wide: Vec<u16> = eight.data().iter().map(|&v| u16::from_u8(v)).collect();
+        let sixteen = Bitmap::<Gray16>::from_packed(eight.width, eight.height, wide);
+        let skew = check(&eight, 0xA5);
+        assert_eq!(check(&sixteen, 0xA5A5), skew);
+        let corrected = skew.is_some_and(|s| s.angle_deg.abs() >= MIN_CORRECT_DEG);
+        assert_eq!(corrected, rotated, "{deg}°: {skew:?}");
+    }
+}
+
 /// On a page `W` px wide the measured angle is within the documented
 /// `2 / W` radians of the true one, with a tolerance of a quarter of that
 /// for the quantisation of the synthetic page, over a grid of angles
