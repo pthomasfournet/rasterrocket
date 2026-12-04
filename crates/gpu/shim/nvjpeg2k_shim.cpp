@@ -64,17 +64,37 @@ nvjpeg2k_shim_stream_parse(nvjpeg2kHandle_t      handle,
     }
 }
 
+// Decode the parsed image into one interleaved buffer: `output` holds the
+// buffer in `pixel_data[0]` and its row pitch in `pitch_in_bytes[0]`.  The
+// parameters live for the call only; the decode is enqueued on `cuda_stream`
+// and reads none of them afterwards.
 nvjpeg2kStatus_t
-nvjpeg2k_shim_decode(nvjpeg2kHandle_t       handle,
-                     nvjpeg2kDecodeState_t  decode_state,
-                     nvjpeg2kStream_t       j2k_stream,
-                     nvjpeg2kImage_t       *output,
-                     cudaStream_t           cuda_stream)
+nvjpeg2k_shim_decode_interleaved(nvjpeg2kHandle_t       handle,
+                                 nvjpeg2kDecodeState_t  decode_state,
+                                 nvjpeg2kStream_t       j2k_stream,
+                                 nvjpeg2kImage_t       *output,
+                                 cudaStream_t           cuda_stream)
 {
+    nvjpeg2kDecodeParams_t params = nullptr;
     try {
-        return nvjpeg2kDecode(handle, decode_state, j2k_stream,
-                              output, cuda_stream);
+        nvjpeg2kStatus_t status = nvjpeg2kDecodeParamsCreate(&params);
+        if (status != NVJPEG2K_STATUS_SUCCESS) {
+            return status;
+        }
+        status = nvjpeg2kDecodeParamsSetOutputFormat(params, NVJPEG2K_FORMAT_INTERLEAVED);
+        if (status == NVJPEG2K_STATUS_SUCCESS) {
+            status = nvjpeg2kDecodeImage(handle, decode_state, j2k_stream,
+                                         params, output, cuda_stream);
+        }
+        nvjpeg2kDecodeParamsDestroy(params);
+        return status;
     } catch (...) {
+        if (params != nullptr) {
+            try {
+                nvjpeg2kDecodeParamsDestroy(params);
+            } catch (...) {
+            }
+        }
         return NVJPEG2K_STATUS_IMPLEMENTATION_NOT_SUPPORTED;
     }
 }

@@ -78,12 +78,12 @@ pub(super) struct Nvjpeg2kImageComponentInfo {
     pub(super) sgn: u8,
 }
 
-/// Output descriptor passed to `nvjpeg2kDecode`.
+/// Output descriptor passed to the decode.
 ///
-/// `pixel_data[i]` is a **device** pointer for component `i`.
-/// `pitch_in_bytes[i]` is the row stride in bytes for component `i`.
-/// `pixel_type` selects the output element type: [`NVJPEG2K_UINT8`] or
-/// [`NVJPEG2K_UINT16`].
+/// `pixel_data[i]` is a **device** pointer and `pitch_in_bytes[i]` its row
+/// stride in bytes; under interleaved output only entry 0 is read, the
+/// buffer of every component.  `pixel_type` selects the output element
+/// type: [`NVJPEG2K_UINT8`] or [`NVJPEG2K_UINT16`].
 #[repr(C)]
 pub(super) struct Nvjpeg2kImage {
     pub(super) pixel_data: *mut *mut c_void,
@@ -164,11 +164,13 @@ unsafe extern "C" {
         stream: nvjpeg2kStream_t,
     ) -> nvjpeg2kStatus_t;
 
-    /// Exception-safe wrapper for `nvjpeg2kDecode`.
+    /// Exception-safe wrapper for `nvjpeg2kDecodeImage` with
+    /// `NVJPEG2K_FORMAT_INTERLEAVED` output: the components of each pixel
+    /// adjacent in the one buffer `output.pixel_data[0]`, of row pitch
+    /// `output.pitch_in_bytes[0]`.
     ///
-    /// The caller must synchronise `cuda_stream` before reading the device
-    /// buffers pointed to by `output.pixel_data`.
-    pub(super) fn nvjpeg2k_shim_decode(
+    /// The caller must synchronise `cuda_stream` before reading that buffer.
+    pub(super) fn nvjpeg2k_shim_decode_interleaved(
         handle: nvjpeg2kHandle_t,
         decode_state: nvjpeg2kDecodeState_t,
         j2k_stream: nvjpeg2kStream_t,
