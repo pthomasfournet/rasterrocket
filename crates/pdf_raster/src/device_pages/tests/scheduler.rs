@@ -274,54 +274,79 @@ pub(super) fn a_wide_page_renders_on_the_cpu_and_warns_once<B: Api>() {
     );
 }
 
-/// A page drawn in several bands renders on the CPU, as a CPU session
-/// draws it, without asking for a device; it is counted and reported as
-/// ineligible, and the first such page warns.
-pub(super) fn a_banded_page_renders_on_the_cpu_and_is_counted<B: Api>() {
-    let doc = pdf(&[DEVICE, DEVICE]);
-    let mut session = session_with(
-        doc.clone(),
-        DevicePages::<B>::new(vec![Device::never_opening()]),
-    );
-    // 200 px rows of 3 bytes: four bands of 50 rows.
-    session.band_bytes = 200 * 3 * 50;
-    let mut cpu_session =
+/// Page `page` of `session` drawn by [`crate::render_page_bands`] at 2×:
+/// its rows, the bands handed to the sink and how the device was used.
+fn banded(session: &crate::RasterSession, page: u32) -> (Vec<u8>, usize, DevicePage) {
+    let (mut rows, mut bands) = (Vec::new(), 0);
+    let diag = crate::render_page_bands(session, page, &RenderParams::new(2.0), |band| {
+        let crate::BandBitmap::Rgb8(bitmap) = band.bitmap else {
+            panic!("an RGB band");
+        };
+        rows.extend_from_slice(bitmap.data());
+        bands += 1;
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .expect("banded render");
+    (rows, bands, diag.device_page)
+}
+
+/// A CPU session over `doc` whose pages are drawn in bands of 50 rows
+/// of 200 pixels.
+fn cpu_banded_session(doc: Vec<u8>) -> crate::RasterSession {
+    let mut session =
         crate::open_session_from_bytes(doc, &SessionConfig::with_policy(BackendPolicy::CpuOnly))
             .expect("CPU session");
-    cpu_session.band_bytes = session.band_bytes;
-    let params = RenderParams::new(2.0);
-    let banded = |session: &crate::RasterSession, page| {
-        let mut rows = Vec::new();
-        let diag = crate::render_page_bands(session, page, &params, |band| {
-            let crate::BandBitmap::Rgb8(bitmap) = band.bitmap else {
-                panic!("an RGB band");
-            };
-            rows.extend_from_slice(bitmap.data());
-            Ok::<(), std::convert::Infallible>(())
-        })
-        .expect("banded render");
-        (rows, diag.device_page)
+    session.band_bytes = 200 * 3 * 50;
+    session
+}
+
+/// A page larger than one band is offered to the device whole: the device
+/// renders it, handed to the sink as one band, with the bytes of the CPU's
+/// bands.  A page the device declines is drawn in bands on the CPU,
+/// counted under the device's reason.
+pub(super) fn a_banded_page_is_offered_to_the_device<B: Api>() {
+    let doc = pdf(&[DEVICE, REFUSED]);
+    let Some(mut session) = gpu_session::<B>(doc.clone()) else {
+        return;
     };
+    let cpu_session = cpu_banded_session(doc);
+    session.band_bytes = cpu_session.band_bytes;
+    let (want, cpu_bands, _) = banded(&cpu_session, 1);
+    assert_eq!(cpu_bands, 4, "200 rows in bands of 50");
+    let (rows, bands, outcome) = banded(&session, 1);
+    assert!(
+        matches!(outcome, DevicePage::Rendered { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(bands, 1, "the device's page is handed whole");
+    assert_eq!(rows, want, "page 1");
+    let (rows, bands, outcome) = banded(&session, 2);
+    assert_eq!(outcome, DevicePage::Ineligible("translucent hairline"));
+    assert_eq!(bands, 4, "a declined page is drawn in bands");
+    assert_eq!(rows, banded(&cpu_session, 2).0, "page 2");
+    let counts = device_pages::<B>(&session).counts();
+    assert_eq!(counts.ineligible, [("translucent hairline", 1)]);
+    assert_eq!((counts.rendered, counts.cpu()), (1, 1));
+}
+
+/// A page larger than one band that no device takes is drawn in bands on
+/// the CPU, as a CPU session draws it, and counted where it went.
+pub(super) fn a_banded_page_no_device_takes_renders_in_bands<B: Api>() {
+    let doc = pdf(&[DEVICE]);
+    let mut pages = DevicePages::<B>::new(vec![Device::never_opening()]);
+    pages.open_wait = Duration::ZERO;
+    let mut session = session_with(doc.clone(), pages);
+    let cpu_session = cpu_banded_session(doc);
+    session.band_bytes = cpu_session.band_bytes;
     let warnings = warnings_of(|| {
-        for page in 1..=2 {
-            let (rows, outcome) = banded(&session, page);
-            assert_eq!(outcome, DevicePage::Ineligible("larger than one band"));
-            assert_eq!(rows, banded(&cpu_session, page).0, "page {page}");
-        }
+        let (rows, bands, outcome) = banded(&session, 1);
+        assert_eq!(outcome, DevicePage::NotOffered);
+        assert_eq!(bands, 4);
+        assert_eq!(rows, banded(&cpu_session, 1).0);
     });
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(
-        warnings[0].starts_with("page 1 is larger than one band of 1 MiB"),
-        "{}",
-        warnings[0]
-    );
     let counts = device_pages::<B>(&session).counts();
-    assert_eq!(counts.ineligible, [("larger than one band", 2)]);
-    assert_eq!((counts.rendered, counts.cpu(), counts.opening), (0, 2, 0));
-    assert_eq!(
-        counts.to_string(),
-        "0 on the device, 2 on the CPU (larger than one band: 2)"
-    );
+    assert_eq!((counts.rendered, counts.cpu(), counts.opening), (0, 1, 1));
 }
 
 /// GPU pages are refused at open without vector antialiasing, which

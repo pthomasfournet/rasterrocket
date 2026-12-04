@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use color::{Rgb8, SampleDepth};
-use pdf_interp::renderer::{CanvasBuffers, FinishedCanvas};
+use pdf_interp::renderer::{CanvasBuffers, DevicePage, FinishedCanvas};
 use raster::Bitmap;
 
 use crate::decoders::{lend_decoders, reclaim_decoders};
@@ -623,17 +623,56 @@ fn render_job(
     page: PageFindings,
     buffers: &mut CanvasBuffers,
 ) -> Result<(FinishedCanvas, pdf_interp::renderer::PageDiagnostics), RasterError> {
+    #[cfg(device_pages)]
+    let (renderer, device_page) = crate::device_pages::render(job, buffers)?;
+    #[cfg(not(device_pages))]
+    let (renderer, device_page) = (job.run(buffers)?, DevicePage::NotOffered);
+    finish_job(job, page, renderer, device_page, buffers)
+}
+
+/// Render `job`, with what [`with_page_job`] found about its page, on one
+/// of the session's GPU page devices ([`crate::device_pages::offer`]):
+/// the page as [`render_page_canvas_with_geom`] returns it, or, when no
+/// device renders it, how the device was used, nothing having been
+/// rendered.
+///
+/// # Errors
+///
+/// As [`render_page_canvas_with_geom`].
+#[cfg(device_pages)]
+pub(crate) fn render_job_on_device(
+    job: &PageJob<'_>,
+    page: PageFindings,
+    buffers: &mut CanvasBuffers,
+) -> Result<Result<(FinishedCanvas, pdf_interp::renderer::PageDiagnostics), DevicePage>, RasterError>
+{
+    match crate::device_pages::offer(job, buffers)? {
+        crate::device_pages::Offer::Done(renderer, device_page) => {
+            finish_job(job, page, renderer, device_page, buffers).map(Ok)
+        }
+        crate::device_pages::Offer::Declined(cpu, device_page) => {
+            *buffers = cpu.into_buffers();
+            Ok(Err(device_page))
+        }
+    }
+}
+
+/// The page `renderer` executed for `job`, with what [`with_page_job`]
+/// found about it and how the device was used, `device_page`, checked,
+/// finished and converted as [`render_page_canvas_with_geom`] returns it.
+fn finish_job(
+    job: &PageJob<'_>,
+    page: PageFindings,
+    renderer: pdf_interp::renderer::PageRenderer<'_>,
+    device_page: DevicePage,
+    buffers: &mut CanvasBuffers,
+) -> Result<(FinishedCanvas, pdf_interp::renderer::PageDiagnostics), RasterError> {
     let PageFindings {
         unsupported_features,
         content_failures,
     } = page;
     let (session, params) = (job.session, job.params);
     let (page_num, page_id) = (job.page_num, job.page_id);
-    #[cfg(device_pages)]
-    let (renderer, device_page) = crate::device_pages::render(job, buffers)?;
-    #[cfg(not(device_pages))]
-    let renderer = job.run(buffers)?;
-
     let renderer = checked(renderer, buffers, |renderer| {
         // A budget breach takes precedence over image failures: the page may
         // not have finished rendering at all.
@@ -663,10 +702,7 @@ fn render_job(
     diag.output_intent = output_intent;
     diag.form_type = session.form_type;
     diag.unsupported_features = unsupported_features;
-    #[cfg(device_pages)]
-    {
-        diag.device_page = device_page;
-    }
+    diag.device_page = device_page;
     Ok((bitmap, diag))
 }
 

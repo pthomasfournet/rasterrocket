@@ -584,7 +584,9 @@ pub(crate) struct Args {
     /// holds one band per worker thread, not the page; PPM, PNG, TIFF and
     /// --print output stream.  JPEG output, --fax, --invert auto, --deskew,
     /// --clean-borders, --clean-background, --threshold sauvola and the
-    /// camera stages need the whole page and render it in one band.
+    /// camera stages need the whole page and render it in one band.  Under
+    /// --gpu-pages such a page is offered to the device whole first, and
+    /// one the device renders is held whole.
     #[arg(long = "band-mib", value_name = "MIB", value_parser = clap::value_parser!(u64).range(1..=MAX_BAND_MIB))]
     pub band_mib: Option<u64>,
 
@@ -663,8 +665,9 @@ pub(crate) struct Args {
     /// transparency-group form, a blend mode other than Normal, a pattern
     /// or shading, a Type 3 glyph that runs its `CharProc`, overprint
     /// simulation, the wide working space (--working-space wide), or more
-    /// than 128 MiB of device commands renders on the CPU, as does a page
-    /// rendered in bands (larger than --band-mib).
+    /// than 128 MiB of device commands renders on the CPU.  A page larger
+    /// than --band-mib is offered to the device whole, and drawn in bands
+    /// on the CPU only when the device declines it.
     /// Needs a build with the `vulkan` feature and --backend auto or
     /// vulkan, or a Windows build with the `d3d12` feature and --backend
     /// d3d12; and --aaVector yes.

@@ -311,9 +311,10 @@ pub struct SessionConfig {
     /// warning then; while no device is open afterwards, pages render on
     /// the CPU), records the page and waits for the device, which renders one page at a time
     /// while up to two others stage their inputs or read their pixels
-    /// back.  Every other page, and every band of
-    /// [`render_page_bands`](crate::render_page_bands), renders on the
-    /// CPU, with the same bytes.
+    /// back.  Every other page renders on the CPU, with the same bytes.
+    /// [`render_page_bands`](crate::render_page_bands) offers a page of
+    /// several bands to the device whole, and draws it in bands on the CPU
+    /// only when the device declines it.
     /// [`PageDiagnostics::device_page`](crate::PageDiagnostics::device_page)
     /// reports where each page rendered and why.  A device that does not
     /// open is logged at `error` and leaves every page on the CPU.

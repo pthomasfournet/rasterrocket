@@ -112,32 +112,81 @@ impl SessionDevicePages {
         }
     }
 
-    /// Count page `page_num`, drawn in bands of `band_bytes` bytes, as
-    /// rendered on the CPU for [`BANDED`] ([`DevicePages::decline_banded`]).
-    pub(crate) fn decline_banded(&self, page_num: u32, band_bytes: u64) {
-        match self {
-            #[cfg(feature = "vulkan")]
-            Self::Vulkan(pages) => pages.decline_banded(page_num, band_bytes),
-            #[cfg(all(windows, feature = "d3d12"))]
-            Self::D3d12(pages) => pages.decline_banded(page_num, band_bytes),
-        }
-    }
-
-    /// Render `job`'s page as [`DevicePages::render`] does.
+    /// Offer `job`'s page as [`DevicePages::offer`] does.
     ///
     /// # Errors
     ///
     /// As [`PageJob::run`].
-    fn render<'a>(
+    fn offer<'a>(
         &self,
         job: &PageJob<'a>,
         buffers: &mut CanvasBuffers,
-    ) -> Result<(PageRenderer<'a>, DevicePage), RasterError> {
+    ) -> Result<Offer<'a>, RasterError> {
         match self {
             #[cfg(feature = "vulkan")]
-            Self::Vulkan(pages) => pages.render(job, buffers),
+            Self::Vulkan(pages) => pages.offer(job, buffers),
             #[cfg(all(windows, feature = "d3d12"))]
-            Self::D3d12(pages) => pages.render(job, buffers),
+            Self::D3d12(pages) => pages.offer(job, buffers),
+        }
+    }
+}
+
+/// A page offered to the GPU page devices ([`offer`]).
+pub(crate) enum Offer<'a> {
+    /// The page is executed: on a device, or, for a recording stopped by
+    /// the page's budget, deadline or cancellation, as far as it ran; the
+    /// renderer and how the device was used.
+    Done(PageRenderer<'a>, DevicePage),
+    /// No device rendered the page: how the CPU renders it whole, and how
+    /// the device was used.
+    Declined(CpuPass<'a>, DevicePage),
+}
+
+/// How the CPU renders a page no device rendered.
+pub(crate) enum CpuPass<'a> {
+    /// The page was not recorded: a renderer of its own executes it.
+    Fresh,
+    /// The recording was refused before the page executed: the renderer,
+    /// painted paper white, executes it.
+    Unstarted(PageRenderer<'a>),
+    /// The page was recorded and not rendered: a renderer in the storage
+    /// of this one executes it again, continuing from its budget, warnings
+    /// and memos.
+    Resume(PageRenderer<'a>),
+}
+
+impl<'a> CpuPass<'a> {
+    /// The renderer that has executed `job`'s page on the CPU, built in
+    /// the storage of `buffers` or of the declined pass.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageJob::run`].
+    pub(crate) fn run(
+        self,
+        job: &PageJob<'a>,
+        buffers: &mut CanvasBuffers,
+    ) -> Result<PageRenderer<'a>, RasterError> {
+        match self {
+            Self::Fresh => job.run(buffers),
+            Self::Unstarted(mut renderer) => {
+                renderer.paint_paper();
+                job.executed(renderer, buffers)
+            }
+            Self::Resume(mut renderer) => {
+                let fallback = renderer.take_device_fallback();
+                let mut cpu = job.renderer(renderer.into_buffers())?;
+                cpu.resume_after_device(fallback);
+                job.executed(cpu, buffers)
+            }
+        }
+    }
+
+    /// The canvas storage the declined pass holds.
+    pub(crate) fn into_buffers(self) -> CanvasBuffers {
+        match self {
+            Self::Fresh => CanvasBuffers::default(),
+            Self::Unstarted(renderer) | Self::Resume(renderer) => renderer.into_buffers(),
         }
     }
 }
@@ -158,9 +207,6 @@ pub(crate) struct DevicePages<B: PageDevice> {
     /// Set once a page of the wide working space has been rendered on the
     /// CPU in its place.
     wide_declined: AtomicBool,
-    /// Set once a page drawn in several bands has been rendered on the CPU
-    /// in its place.
-    banded_declined: AtomicBool,
     /// Where the pages offered went, but for [`DevicePageCounts::by_device`].
     counts: Mutex<DevicePageCounts>,
     /// Test hooks.
@@ -367,7 +413,6 @@ impl<B: PageDevice> DevicePages<B> {
             open_deadline: OnceLock::new(),
             open_timed_out: AtomicBool::new(false),
             wide_declined: AtomicBool::new(false),
-            banded_declined: AtomicBool::new(false),
             counts: Mutex::new(DevicePageCounts::default()),
             #[cfg(test)]
             faults: TestFaults::default(),
@@ -435,22 +480,6 @@ impl<B: PageDevice> DevicePages<B> {
         counts
     }
 
-    /// Count page `page_num`, which [`crate::render_page_bands`] draws in
-    /// several bands of `band_bytes` bytes on the CPU, under [`BANDED`];
-    /// the first such page of the session is logged at `warn`.
-    fn decline_banded(&self, page_num: u32, band_bytes: u64) {
-        log::debug!("page {page_num}: rendered on the CPU: {BANDED}");
-        self.count(Outcome::Ineligible(BANDED));
-        if !self.banded_declined.swap(true, Ordering::Relaxed) {
-            log::warn!(
-                "page {page_num} is larger than one band of {} MiB, so it renders in bands on \
-                 the CPU, as does every later page past that size; a larger band budget \
-                 (SessionConfig::band_bytes, rrocket --band-mib) keeps such pages on the GPU",
-                band_bytes.div_ceil(1 << 20)
-            );
-        }
-    }
-
     /// The warning of page `page_num` of the wide working space rendered
     /// on the CPU, the first such page of the session.
     fn wide_declined(&self, page_num: u32) -> Option<String> {
@@ -497,10 +526,6 @@ impl<B: PageDevice> Drop for DevicePages<B> {
 
 /// The reason a page of the wide working space is rendered on the CPU.
 const WIDE: &str = "the wide working space";
-
-/// The reason a page that [`crate::render_page_bands`] draws in several
-/// bands is rendered on the CPU.
-pub(crate) const BANDED: &str = "larger than one band";
 
 /// Why `job`'s page cannot be recorded, known before interpretation.
 fn ruled_out(job: &PageJob<'_>) -> Option<&'static str> {
@@ -564,25 +589,44 @@ pub(crate) fn render<'a>(
     job: &PageJob<'a>,
     buffers: &mut CanvasBuffers,
 ) -> Result<(PageRenderer<'a>, DevicePage), RasterError> {
-    match job.session.device_pages.as_ref() {
-        Some(pages) => pages.render(job, buffers),
-        None => Ok((job.run(buffers)?, DevicePage::NotOffered)),
+    match offer(job, buffers)? {
+        Offer::Done(renderer, outcome) => Ok((renderer, outcome)),
+        Offer::Declined(cpu, outcome) => Ok((cpu.run(job, buffers)?, outcome)),
     }
 }
 
+/// Offer `job`'s page to one of the session's GPU page devices when it
+/// qualifies and a device is open and in service: [`Offer::Done`] when
+/// the device rendered it, or when its recording stopped, as [`render`]
+/// describes; otherwise [`Offer::Declined`], counted for the session as
+/// [`render`] counts it, with how the CPU renders the page whole, which
+/// has not run.  A session without GPU pages declines every page as
+/// [`DevicePage::NotOffered`].
+///
+/// # Errors
+///
+/// As [`PageJob::run`].
+pub(crate) fn offer<'a>(
+    job: &PageJob<'a>,
+    buffers: &mut CanvasBuffers,
+) -> Result<Offer<'a>, RasterError> {
+    job.session.device_pages.as_ref().map_or_else(
+        || Ok(Offer::Declined(CpuPass::Fresh, DevicePage::NotOffered)),
+        |pages| pages.offer(job, buffers),
+    )
+}
+
 impl<B: SessionDevice> DevicePages<B> {
-    /// Render `job`'s page on one of these devices when it qualifies and a
-    /// device is open and in service, and on the CPU otherwise, as
-    /// [`render`] describes.
+    /// Offer `job`'s page to one of these devices, as [`offer`] describes.
     ///
     /// # Errors
     ///
     /// As [`PageJob::run`].
-    fn render<'a>(
+    fn offer<'a>(
         &self,
         job: &PageJob<'a>,
         buffers: &mut CanvasBuffers,
-    ) -> Result<(PageRenderer<'a>, DevicePage), RasterError> {
+    ) -> Result<Offer<'a>, RasterError> {
         if let Some(reason) = ruled_out(job) {
             log::debug!("page {}: rendered on the CPU: {reason}", job.page_num);
             self.count(Outcome::Ineligible(reason));
@@ -592,7 +636,10 @@ impl<B: SessionDevice> DevicePages<B> {
             {
                 log::warn!("{warning}");
             }
-            return Ok((job.run(buffers)?, DevicePage::Ineligible(reason)));
+            return Ok(Offer::Declined(
+                CpuPass::Fresh,
+                DevicePage::Ineligible(reason),
+            ));
         }
         let claim = match self.claim(job.params.cancel.as_ref()) {
             Ok(claim) => claim,
@@ -603,7 +650,7 @@ impl<B: SessionDevice> DevicePages<B> {
                     miss.describe()
                 );
                 self.count(Outcome::Missed(miss));
-                return Ok((job.run(buffers)?, DevicePage::NotOffered));
+                return Ok(Offer::Declined(CpuPass::Fresh, DevicePage::NotOffered));
             }
         };
         // The device paints every sample of the canvas; a page it does not
@@ -613,9 +660,10 @@ impl<B: SessionDevice> DevicePages<B> {
             drop(claim);
             log::debug!("page {}: rendered on the CPU: {reason}", job.page_num);
             self.count(Outcome::Ineligible(reason));
-            renderer.paint_paper();
-            let renderer = job.executed(renderer, buffers)?;
-            return Ok((renderer, DevicePage::Ineligible(reason)));
+            return Ok(Offer::Declined(
+                CpuPass::Unstarted(renderer),
+                DevicePage::Ineligible(reason),
+            ));
         }
         #[cfg(test)]
         if let Some(token) = TestFaults::take(&self.faults.cancel_recording) {
@@ -626,7 +674,7 @@ impl<B: SessionDevice> DevicePages<B> {
         if renderer.budget_status().is_some() {
             self.count(Outcome::Stopped);
             renderer.paint_paper();
-            return Ok((renderer, DevicePage::NotOffered));
+            return Ok(Offer::Done(renderer, DevicePage::NotOffered));
         }
         let outcome = match recording {
             Some(DeviceRecording::Recorded(page)) => {
@@ -643,7 +691,7 @@ impl<B: SessionDevice> DevicePages<B> {
                             job.page_num
                         );
                         self.count_rendered(&claim);
-                        return Ok((renderer, DevicePage::Rendered { commands }));
+                        return Ok(Offer::Done(renderer, DevicePage::Rendered { commands }));
                     }
                     Err(e) if claim.device.fail(job.page_num, &e) => {
                         self.count(Outcome::Failed);
@@ -665,10 +713,7 @@ impl<B: SessionDevice> DevicePages<B> {
         drop(claim);
         #[cfg(test)]
         let _ = self.faults.cpu_reruns.fetch_add(1, Ordering::Relaxed);
-        let fallback = renderer.take_device_fallback();
-        let mut cpu = job.renderer(renderer.into_buffers())?;
-        cpu.resume_after_device(fallback);
-        Ok((job.executed(cpu, buffers)?, outcome))
+        Ok(Offer::Declined(CpuPass::Resume(renderer), outcome))
     }
 }
 

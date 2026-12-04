@@ -31,9 +31,9 @@ use common::{
     stream_object, with_page_tree,
 };
 use rasterrocket::{
-    BackendPolicy, DevicePage, FinishedCanvas, PageDiagnostics, RasterError, RasterSession,
-    RenderParams, SampleDepth, SessionConfig, dev, open_session, open_session_from_bytes,
-    render_page_canvas_with_diagnostics,
+    BackendPolicy, BandBitmap, DevicePage, FinishedCanvas, PageDiagnostics, RasterError,
+    RasterSession, RenderParams, SampleDepth, SessionConfig, dev, open_session,
+    open_session_from_bytes, render_page_bands, render_page_canvas_with_diagnostics,
 };
 
 /// A config rendering GPU pages under `policy` on the device the
@@ -378,4 +378,64 @@ fn corpus_pages_render_identically_with(cpu_render: Render, gpu_render: Diagnose
         found < FIXTURES.len() || on_device == 41,
         "{on_device} fixture pages rendered on the device"
     );
+}
+
+/// Page `page` of `session` drawn by `render_page_bands` at [`SCALE`] and
+/// `depth`: its samples as little-endian bytes, the bands handed to the
+/// sink, and the diagnostics.
+fn render_banded(
+    session: &RasterSession,
+    page: u32,
+    depth: SampleDepth,
+) -> (Vec<u8>, usize, PageDiagnostics) {
+    let params = RenderParams::new(SCALE).with_depth(depth);
+    let (mut bytes, mut bands) = (Vec::new(), 0);
+    let diag = render_page_bands(session, page, &params, |band| {
+        match band.bitmap {
+            BandBitmap::Rgb8(b) => bytes.extend_from_slice(b.data()),
+            BandBitmap::Rgb16(b) => bytes.extend(b.data().iter().flat_map(|v| v.to_le_bytes())),
+            _ => panic!("an RGB band"),
+        }
+        bands += 1;
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .expect("banded render");
+    (bytes, bands, diag)
+}
+
+/// A fixture page larger than one band of 1 MiB (`--band-mib 1`) is
+/// offered to the device whole and renders there, counted on the device,
+/// with the bytes of the CPU's bands, at 8 and 16 bits.
+#[test]
+fn a_page_larger_than_one_band_renders_on_the_device() {
+    const BAND_BYTES: u64 = 1 << 20;
+    let Some(path) = corpus_fixture("corpus-04-ebook-mixed.pdf") else {
+        return;
+    };
+    let mut cpu_config = SessionConfig::with_policy(BackendPolicy::CpuOnly);
+    cpu_config.band_bytes = BAND_BYTES;
+    let cpu = open_session(&path, &cpu_config).expect("CPU session");
+    let policy = gpu_page_policy();
+    let mut config = gpu_config(policy);
+    config.band_bytes = BAND_BYTES;
+    let Some(gpu) = gpu_pages_or_skip(policy, open_session(&path, &config)) else {
+        return;
+    };
+    for depth in [SampleDepth::Eight, SampleDepth::Sixteen] {
+        let (want, cpu_bands, _) = render_banded(&cpu, 1, depth);
+        assert!(cpu_bands > 1, "{depth:?}: {cpu_bands} CPU band");
+        let (got, bands, diag) = render_banded(&gpu, 1, depth);
+        assert!(
+            matches!(diag.device_page, DevicePage::Rendered { .. }),
+            "{depth:?}: {:?}",
+            diag.device_page
+        );
+        assert_eq!(bands, 1, "{depth:?}: the device's page is handed whole");
+        assert!(
+            want == got,
+            "{depth:?}: the device's page differs from the CPU's bands"
+        );
+    }
+    let counts = gpu.device_page_counts().expect("a GPU-page session");
+    assert_eq!((counts.rendered, counts.cpu()), (2, 0), "{counts}");
 }

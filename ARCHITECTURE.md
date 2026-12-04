@@ -1484,10 +1484,11 @@ with its own operator budget. A device error retires that device for the
 session (later pages go to the session's other devices, or to the CPU once
 none is in service); a page beyond the device's limits, or the memory it
 has left, renders on the CPU and leaves it in service (`DevicePage::DeviceLimit`,
-counted apart from failures). `render_page_bands`
-renders on the CPU, so a page the CLI renders in bands (larger than
-`--band-mib`) does not reach a device; it is counted as ineligible,
-`"larger than one band"`, and the first such page warns. Pages are returned by index, so
+counted apart from failures). `render_page_bands` offers a page larger
+than one band (`--band-mib`) to the device whole (`device_pages::offer`),
+the device banding it to its own limits, and hands a page the device
+renders to its sink as one band; only a page the device declines is drawn
+in CPU bands, under the device's outcome. Pages are returned by index, so
 output order does not depend on where a page rendered;
 `PageDiagnostics::device_page` (`DevicePage`) records each page's outcome,
 and `RasterSession::device_page_counts` (`DevicePageCounts`) where every
