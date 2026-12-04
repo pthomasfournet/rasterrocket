@@ -180,6 +180,17 @@ pub mod dev {
         })
     }
 
+    /// Run `f` with this thread's device pages drawn in bounded bands.
+    ///
+    /// The device pages rendered on this thread are drawn in horizontal
+    /// bands of at most `tile_rows` rows of 16-pixel tiles; the result of
+    /// `f` is returned with the bands drawn.  A `tile_rows` of 0 sets no
+    /// bound, a page then being banded only past the device's limits.
+    #[cfg(device_pages)]
+    pub fn with_device_page_bands<R>(tile_rows: u32, f: impl FnOnce() -> R) -> (R, u64) {
+        gpu::backend::page_device::with_page_bands(tile_rows, f)
+    }
+
     /// The path and file version of the `d3d10warp.dll` loaded in the
     /// process, or `None` when none is loaded.
     #[cfg(all(windows, feature = "d3d12"))]

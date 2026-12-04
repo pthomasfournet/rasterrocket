@@ -251,11 +251,14 @@ impl PageDevice for VulkanBackend {
 
     /// Up to three calls stage their inputs and read their pixels at once,
     /// each with a buffer set of its own, the others waiting for one;
-    /// other kernels' pages may run on the device between them.  An input
-    /// or the page past the device's `maxStorageBufferRange` is a
-    /// [`BackendError::DeviceLimit`]; when the page's buffers do not fit,
-    /// the idle buffer sets of other pages are freed and the allocation is
-    /// retried once before [`BackendError::OutOfMemory`].
+    /// other kernels' pages may run on the device between them.  An input,
+    /// or one tile row of the page, past the device's
+    /// `maxStorageBufferRange` is a [`BackendError::DeviceLimit`]; a page
+    /// past it renders in bands of the most whole tile rows within it.
+    /// When the page's buffers do not fit, the idle buffer sets of other
+    /// pages are freed and the allocation is retried once, then retried
+    /// with the band's rows halved down to one tile row before
+    /// [`BackendError::OutOfMemory`].
     ///
     /// [`BackendError::DeviceLimit`]: crate::backend::BackendError::DeviceLimit
     /// [`BackendError::OutOfMemory`]: crate::backend::BackendError::OutOfMemory

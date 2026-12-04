@@ -32,7 +32,7 @@ use common::{
 };
 use rasterrocket::{
     BackendPolicy, DevicePage, FinishedCanvas, PageDiagnostics, RasterError, RasterSession,
-    RenderParams, SampleDepth, SessionConfig, open_session, open_session_from_bytes,
+    RenderParams, SampleDepth, SessionConfig, dev, open_session, open_session_from_bytes,
     render_page_canvas_with_diagnostics,
 };
 
@@ -262,18 +262,63 @@ fn gpu_pages_need_a_gpu_page_policy() {
 /// fixtures' GPU coverage.
 #[test]
 fn corpus_pages_render_identically() {
-    corpus_pages_render_identically_with(render, render_diagnosed);
+    corpus_pages_render_identically_with(render, render_diagnosed, 0);
 }
 
 /// [`corpus_pages_render_identically`] at 16 bits per sample.
 #[test]
 fn corpus_pages_render_identically_at_16_bits() {
-    corpus_pages_render_identically_with(render16, render16_diagnosed);
+    corpus_pages_render_identically_with(render16, render16_diagnosed, 0);
+}
+
+/// [`corpus_pages_render_identically`] with the device pages drawn in
+/// bands of three tile rows, which divide no fixture page's height.
+#[test]
+fn corpus_pages_render_identically_in_bands() {
+    corpus_pages_render_identically_with(render, render_diagnosed, 3);
+}
+
+/// [`corpus_pages_render_identically_in_bands`] at 16 bits per sample, in
+/// bands of one tile row.
+#[test]
+fn corpus_pages_render_identically_in_bands_at_16_bits() {
+    corpus_pages_render_identically_with(render16, render16_diagnosed, 1);
+}
+
+/// The page of [`DEVICE_CONTENT`] renders on the device in bands of one
+/// and of three tile rows, identically to the CPU, at 8 and 16 bits.
+#[test]
+fn device_page_renders_identically_in_bands() {
+    let pdf = page_pdf(DEVICE_CONTENT);
+    let Some(gpu) = gpu_session(pdf.clone()) else {
+        return;
+    };
+    let cpu_session = session(pdf, BackendPolicy::CpuOnly);
+    for (depth, cpu, gpu_render) in DEPTHS {
+        let want = cpu(&cpu_session, 1);
+        for tile_rows in [1, 3] {
+            let ((page, diag), bands) =
+                dev::with_device_page_bands(tile_rows, || gpu_render(&gpu, 1));
+            assert!(
+                matches!(diag.device_page, DevicePage::Rendered { .. }),
+                "{depth}: {:?}",
+                diag.device_page
+            );
+            assert_eq!(bands, u64::from(page.1.div_ceil(tile_rows * 16)), "{depth}");
+            assert_identical(
+                &want,
+                &page,
+                &format!("{depth} in bands of {tile_rows} tile rows"),
+            );
+        }
+    }
 }
 
 /// Every corpus fixture's first pages render identically on the CPU and
-/// with GPU pages, as `cpu_render` and `gpu_render` render them.
-fn corpus_pages_render_identically_with(cpu_render: Render, gpu_render: Diagnosed) {
+/// with GPU pages, as `cpu_render` and `gpu_render` render them, the device
+/// pages in bands of at most `tile_rows` tile rows (0: no bound of the
+/// test's own).
+fn corpus_pages_render_identically_with(cpu_render: Render, gpu_render: Diagnosed, tile_rows: u32) {
     const FIXTURES: &[&str] = &[
         "corpus-01-native-text-small.pdf",
         "corpus-02-native-vector-text.pdf",
@@ -300,8 +345,9 @@ fn corpus_pages_render_identically_with(cpu_render: Render, gpu_render: Diagnose
             return;
         };
         for page in 1..=cpu.total_pages().min(4) {
-            let what = format!("{fixture} page {page}");
-            let (got, diag) = gpu_render(&gpu, page);
+            let what = format!("{fixture} page {page}, bands of {tile_rows} tile rows");
+            let ((got, diag), bands) =
+                dev::with_device_page_bands(tile_rows, || gpu_render(&gpu, page));
             assert_ne!(
                 diag.device_page,
                 DevicePage::Failed,
@@ -313,7 +359,17 @@ fn corpus_pages_render_identically_with(cpu_render: Render, gpu_render: Diagnose
                 "{what}: not offered"
             );
             eprintln!("{what}: {:?}", diag.device_page);
-            on_device += usize::from(matches!(diag.device_page, DevicePage::Rendered { .. }));
+            if matches!(diag.device_page, DevicePage::Rendered { .. }) {
+                on_device += 1;
+                let rows = if tile_rows == 0 {
+                    got.1
+                } else {
+                    tile_rows * 16
+                };
+                assert_eq!(bands, u64::from(got.1.div_ceil(rows)), "{what}: bands");
+            } else {
+                assert_eq!(bands, 0, "{what}: bands of a page not on the device");
+            }
             assert_identical(&cpu_render(&cpu, page), &got, &what);
         }
     }

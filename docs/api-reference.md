@@ -722,7 +722,7 @@ pub enum DevicePage {
                                  // also a recording stopped by the work budget or cancellation
     Rendered { commands: u32 },  // rendered on the device from this many paint commands
     Ineligible(&'static str),    // paints with what the GPU raster does not render (named); rendered on the CPU
-    DeviceLimit,                 // the page exceeds the device's limits or the memory it has left; rendered on the CPU, device kept
+    DeviceLimit,                 // the page's commands, or one tile row of it, exceed the device's limits or the memory it has left (a larger page renders on the device in bands); rendered on the CPU, device kept
     Failed,                      // the device failed on the page and is retired; rendered on the CPU
 }
 ```

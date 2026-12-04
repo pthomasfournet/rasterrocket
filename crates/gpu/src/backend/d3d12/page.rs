@@ -1,12 +1,15 @@
 //! Whole-page raster from a [`PageCommands`] list, and the backend's
 //! [`PageDevice`] implementation: one command list, one submission and one
-//! fence wait per page.
+//! fence wait per band of the page, a page whose device page fits a view
+//! and the memory left being one band.
 //!
 //! The host bins the commands into tiles ([`PageCommands::bin`]) and stages
 //! the five input arrays into persistently mapped UPLOAD buffers
-//! ([`crate::backend::staged`]).  The page's command list copies them into
-//! device buffers, runs the raster, one thread group per tile, and copies
-//! the page into a persistently mapped READBACK buffer.  The inputs are
+//! ([`crate::backend::staged`]).  The first band's command list copies them
+//! into device buffers; each band's runs the raster, one thread group per
+//! tile of its tile rows, and copies its rows into a persistently mapped
+//! READBACK buffer sized for one band
+//! ([`crate::backend::page_job::Band`]).  The inputs are
 //! bound as structured SRVs (`t0..t4`): the commands in elements of
 //! `size_of::<PageCmd>()` bytes, the other inputs in 32-bit words; the page
 //! (`u0`) and, for a page with outlines, the status words (`u1`) as
@@ -15,28 +18,34 @@
 //! is kept between pages and grown on demand, one set per page between
 //! staging and the end of its read-back.
 //!
-//! A view holds at most 2^27 elements: an input or a page past that is a
-//! [`BackendError::DeviceLimit`] before anything is allocated.
+//! A view holds at most 2^27 elements: an input, or one tile row of the
+//! page, past that is a [`BackendError::DeviceLimit`] before anything is
+//! allocated; a page past it renders in bands of the most whole tile rows
+//! within it.
 //!
-//! A page with outlines zeroes its status words before the raster and reads
-//! them back with the pixels; a fault they record fails the page with
-//! [`BackendError::KernelFault`] before any pixel is copied.
+//! Each band of a page with outlines zeroes its status words before the
+//! raster and reads them back with the pixels; a fault they record fails
+//! the page with [`BackendError::KernelFault`] before any pixel of the band
+//! is copied, the rows of the bands before it holding their pixels.
 //!
 //! A timed page ([`PageDevice::render_page_timed`]) also reads the host
 //! clock between its host stages, writes timestamp queries between its
-//! device stages and resolves them into a READBACK buffer at its end; an
-//! untimed page does neither.
+//! device stages and resolves them into a READBACK buffer at the end of
+//! each band, each stage's time summed over the bands; an untimed page
+//! does neither.
 
 use std::time::Duration;
 
 use super::D3d12Backend;
-use super::memory::check_view_elements;
+use super::memory::{VIEW_LIMIT, check_view_elements, view_bytes};
 use super::pipeline::KernelId;
 use super::recorder::Binding;
 use super::timestamps::StageClock;
 use crate::backend::kernel_status::{STATUS_BYTES, status_words};
 use crate::backend::page_device::{PageDevice, PageTimes};
-use crate::backend::page_job::{InputParts, Laps, PageJob};
+use crate::backend::page_job::{
+    BindingLimit, InputParts, Laps, PageJob, count_band, reserve_bands,
+};
 use crate::backend::select::DeviceSelector;
 use crate::backend::staged::{
     Direction, Staged, ensure, host_view, record_download, record_upload, stage_parts,
@@ -87,11 +96,11 @@ fn view_len(len: usize, stride: u32) -> u64 {
     (len as u64).max(1).next_multiple_of(u64::from(stride))
 }
 
-/// The views of `inputs` in their order, checked with the page's view of
-/// `page_len` bytes against the elements a view may hold.
+/// The views of `inputs` in their order, checked with the view of a band
+/// of the page of `page_len` bytes against the elements a view may hold.
 ///
 /// # Errors
-/// [`BackendError::DeviceLimit`] naming the first input, or the page, whose
+/// [`BackendError::DeviceLimit`] naming the first input, or the band, whose
 /// view holds more.
 fn check_views(inputs: &[InputParts<'_>; 5], page_len: usize) -> Result<[u64; 5]> {
     let lens: [u64; 5] = std::array::from_fn(|i| view_len(inputs[i].len(), INPUT_STRIDES[i]));
@@ -126,16 +135,12 @@ impl D3d12Backend {
         } else {
             KernelId::PageRaster
         };
-        let page_len = job.device_page_len;
         let inputs = job.inputs();
-        let view_lens = check_views(&inputs, page_len)?;
-        let push: Vec<u32> = job
-            .push
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|w| u32::from_ne_bytes(*w))
-            .collect();
+        let rows = job.band_rows(BindingLimit {
+            limit: VIEW_LIMIT,
+            max: view_bytes(WORD),
+        })?;
+        let view_lens = check_views(&inputs, job.band_len(rows))?;
 
         // A lost recorder refuses the page before a buffer set is lent:
         // a set staged now may still be referenced by the stranded page.
@@ -157,28 +162,25 @@ impl D3d12Backend {
             }
         };
         let prepare = laps.lap();
-        // Every buffer of the page is grown before any is written; when
-        // memory runs out, the idle buffer sets are freed and the growth is
-        // retried once.  Staging then allocates nothing.
-        let reserve = |slots: &mut [Option<Staged<Self>>; 5],
-                       target: &mut Option<Staged<Self>>,
-                       status: &mut Option<Staged<Self>>| {
-            for (slot, &len) in slots.iter_mut().zip(&view_lens) {
-                let len = usize::try_from(len).map_err(BackendError::new)?;
-                ensure(self, slot, len, Direction::ToDevice).map(drop)?;
-            }
-            ensure(self, target, page_len, Direction::ToHost).map(drop)?;
-            if with_status {
-                ensure(self, status, STATUS_BYTES, Direction::ToHost).map(drop)?;
-            }
-            Ok(())
-        };
-        match reserve(slots, target, status) {
-            Err(BackendError::OutOfMemory { .. }) if self.page_scratch.free_idle() > 0 => {
-                reserve(slots, target, status)?;
-            }
-            reserved => reserved?,
-        }
+        // Every buffer of the page is grown before any is written, the page
+        // for a band of `rows` rows; when memory runs out, `reserve_bands`
+        // frees the idle buffer sets, then narrows the band.  Staging then
+        // allocates nothing.
+        let rows = reserve_bands(
+            rows,
+            || self.page_scratch.free_idle(),
+            |rows| {
+                for (slot, &len) in slots.iter_mut().zip(&view_lens) {
+                    let len = usize::try_from(len).map_err(BackendError::new)?;
+                    ensure(self, slot, len, Direction::ToDevice).map(drop)?;
+                }
+                ensure(self, target, job.band_len(rows), Direction::ToHost).map(drop)?;
+                if with_status {
+                    ensure(self, status, STATUS_BYTES, Direction::ToHost).map(drop)?;
+                }
+                Ok(())
+            },
+        )?;
         let mut staged = Vec::with_capacity(slots.len());
         for (slot, input) in slots.iter_mut().zip(&inputs) {
             let len = input.len();
@@ -192,7 +194,7 @@ impl D3d12Backend {
             };
             staged.push((staged_slot, len));
         }
-        let target = ensure(self, target, page_len, Direction::ToHost)?;
+        let target = ensure(self, target, job.band_len(rows), Direction::ToHost)?;
         let mut status = if with_status {
             Some(ensure(self, status, STATUS_BYTES, Direction::ToHost)?)
         } else {
@@ -200,7 +202,7 @@ impl D3d12Backend {
         };
         let write = laps.lap();
 
-        // Query `i` of a timed page is written once every command before it
+        // Query `i` of a timed band is written once every command before it
         // has completed: 0 before the uploads, 1 after them and the zeroing
         // of the status words, 2 after the raster, 3 after the downloads.
         let stamp = |backend: &Self, query: u32| {
@@ -208,89 +210,112 @@ impl D3d12Backend {
                 backend.recorder.record_timestamp(c.heap(), query)
             })
         };
-        let mut record = Duration::ZERO;
-        let (run, held) = crate::backend::run_page_held(self, &self.page, |backend| {
-            stamp(backend, 0)?;
-            for (input, len) in &mut staged {
-                // SAFETY: the scratch is lent to this call alone for its
-                // whole duration, and `run_page_held` returns only once the page
-                // has completed or, on failure, been waited on or stranded
-                // with its references held.
-                unsafe { record_upload(backend, input, *len) }?;
-            }
-            if let Some(status) = status.as_deref() {
-                backend
-                    .recorder
-                    .record_zero_buffer(&status.device, STATUS_BYTES)?;
-            }
-            stamp(backend, 1)?;
-            {
-                let srvs: Vec<Binding<'_>> = staged
-                    .iter()
-                    .zip(view_lens.iter().zip(INPUT_STRIDES))
-                    .map(|((input, _), (&len, stride))| (&input.device, stride, len))
-                    .collect();
-                let mut uavs = Vec::with_capacity(2);
-                uavs.push((&mut target.device, WORD, page_len as u64));
-                if let Some(status) = status.as_deref_mut() {
-                    uavs.push((&mut status.device, WORD, STATUS_BYTES as u64));
-                }
-                backend.recorder.dispatch_ranges(
-                    kernel,
-                    &srvs,
-                    &uavs,
-                    &push,
-                    (job.bins.tiles_x, job.bins.tiles_y, 1),
-                )?;
-            }
-            stamp(backend, 2)?;
-            // SAFETY: as for the uploads.
-            unsafe { record_download(backend, target, page_len) }?;
-            if let Some(status) = status.as_deref_mut() {
-                // SAFETY: as for the uploads.
-                unsafe { record_download(backend, status, STATUS_BYTES) }?;
-            }
-            stamp(backend, 3)?;
-            if let Some(c) = clock {
-                backend.recorder.record_resolve_timestamps(
-                    c.heap(),
-                    StageClock::COUNT,
-                    c.results(),
-                )?;
-            }
-            record = laps.lap();
-            Ok(())
-        });
-        run?;
-        let submit_wait = laps.lap();
-
-        // A fault means some pixel is wrong: no pixel reaches `out`.
-        let words = match status.as_deref() {
-            Some(status) => Some(status_words(
-                // SAFETY: the page that wrote the buffer has completed.
-                unsafe { host_view(self, status) }?
-                    .first_chunk::<STATUS_BYTES>()
-                    .ok_or_else(|| BackendError::msg("render_page: the status buffer is short"))?,
-            )),
-            None => None,
+        let mut times_sum = PageTimes {
+            prepare,
+            write,
+            ..PageTimes::default()
         };
-        // SAFETY: the page that wrote the buffer has completed.
-        let pixels = unsafe { host_view(self, target) }?;
-        job.finish(pixels, words.as_ref(), out, stride)?;
-        self.page_clock.record(held);
-        let read = laps.lap();
-        if let (Some(times), Some(clock)) = (times, clock) {
-            let [device_upload, device_raster, device_download] = clock.intervals();
-            *times = PageTimes {
-                prepare,
-                write,
-                record,
-                submit_wait,
-                read,
-                device_upload,
-                device_raster,
-                device_download,
+        let mut held_sum = Duration::ZERO;
+        // Each band is one submission: the first uploads the inputs, which
+        // stay on the device for the others; every band zeroes the status
+        // words, runs the raster over its tile rows and reads back its rows.
+        for (k, band) in job.bands(rows).enumerate() {
+            let band_len = job.band_len(band.rows);
+            let push: Vec<u32> = job
+                .push(band)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_ne_bytes(*w))
+                .collect();
+            let mut record = Duration::ZERO;
+            let (run, held) = crate::backend::run_page_held(self, &self.page, |backend| {
+                stamp(backend, 0)?;
+                if k == 0 {
+                    for (input, len) in &mut staged {
+                        // SAFETY: the scratch is lent to this call alone for
+                        // its whole duration, and `run_page_held` returns only
+                        // once the page has completed or, on failure, been
+                        // waited on or stranded with its references held.
+                        unsafe { record_upload(backend, input, *len) }?;
+                    }
+                }
+                if let Some(status) = status.as_deref() {
+                    backend
+                        .recorder
+                        .record_zero_buffer(&status.device, STATUS_BYTES)?;
+                }
+                stamp(backend, 1)?;
+                {
+                    let srvs: Vec<Binding<'_>> = staged
+                        .iter()
+                        .zip(view_lens.iter().zip(INPUT_STRIDES))
+                        .map(|((input, _), (&len, stride))| (&input.device, stride, len))
+                        .collect();
+                    let mut uavs = Vec::with_capacity(2);
+                    uavs.push((&mut target.device, WORD, band_len as u64));
+                    if let Some(status) = status.as_deref_mut() {
+                        uavs.push((&mut status.device, WORD, STATUS_BYTES as u64));
+                    }
+                    backend.recorder.dispatch_ranges(
+                        kernel,
+                        &srvs,
+                        &uavs,
+                        &push,
+                        job.groups(band),
+                    )?;
+                }
+                stamp(backend, 2)?;
+                // SAFETY: as for the uploads.
+                unsafe { record_download(backend, target, band_len) }?;
+                if let Some(status) = status.as_deref_mut() {
+                    // SAFETY: as for the uploads.
+                    unsafe { record_download(backend, status, STATUS_BYTES) }?;
+                }
+                stamp(backend, 3)?;
+                if let Some(c) = clock {
+                    backend.recorder.record_resolve_timestamps(
+                        c.heap(),
+                        StageClock::COUNT,
+                        c.results(),
+                    )?;
+                }
+                record = laps.lap();
+                Ok(())
+            });
+            run?;
+            count_band();
+            times_sum.record += record;
+            times_sum.submit_wait += laps.lap();
+
+            // A fault means some pixel of the band is wrong: none of its
+            // pixels reaches `out`.
+            let words = match status.as_deref() {
+                Some(status) => Some(status_words(
+                    // SAFETY: the page that wrote the buffer has completed.
+                    unsafe { host_view(self, status) }?
+                        .first_chunk::<STATUS_BYTES>()
+                        .ok_or_else(|| {
+                            BackendError::msg("render_page: the status buffer is short")
+                        })?,
+                )),
+                None => None,
             };
+            // SAFETY: the page that wrote the buffer has completed.
+            let pixels = unsafe { host_view(self, target) }?;
+            job.finish(pixels, words.as_ref(), out, stride, band)?;
+            held_sum += held;
+            times_sum.read += laps.lap();
+            if let Some(clock) = clock {
+                let [device_upload, device_raster, device_download] = clock.intervals();
+                times_sum.device_upload += device_upload;
+                times_sum.device_raster += device_raster;
+                times_sum.device_download += device_download;
+            }
+        }
+        self.page_clock.record(held_sum);
+        if let Some(times) = times {
+            *times = times_sum;
         }
         drop(scratch);
         Ok(())
@@ -354,11 +379,13 @@ impl PageDevice for D3d12Backend {
 
     /// Up to three calls stage their inputs and read their pixels at once,
     /// each with a buffer set of its own, the others waiting for one;
-    /// other kernels' pages may run on the device between them.  An input
-    /// or the page past the 2^27 elements of a view is a
-    /// [`BackendError::DeviceLimit`]; when the page's buffers do not fit,
-    /// the idle buffer sets of other pages are freed and the allocation is
-    /// retried once before [`BackendError::OutOfMemory`].  A device removed
+    /// other kernels' pages may run on the device between them.  An input,
+    /// or one tile row of the page, past the 2^27 elements of a view is a
+    /// [`BackendError::DeviceLimit`]; a page past it renders in bands of
+    /// the most whole tile rows within it.  When the page's buffers do not
+    /// fit, the idle buffer sets of other pages are freed and the
+    /// allocation is retried once, then retried with the band's rows
+    /// halved down to one tile row before [`BackendError::OutOfMemory`].  A device removed
     /// during the page is an error naming the removal's reason, which
     /// retires the device.
     fn render_page<S: PageSample>(
@@ -470,10 +497,10 @@ mod tests {
         assert!(super::check_view_elements("table", (MAX * 4 + 4) as u64, 4).is_err());
     }
 
-    /// A page past the view limit is a limit, not a fault of the device:
-    /// it is refused before anything is staged, and keeps the device.
+    /// A page past the view limit renders in bands within it, every pixel
+    /// painted.
     #[test]
-    fn an_oversized_page_is_a_device_limit() {
+    fn an_oversized_page_renders_in_bands() {
         let Some(backend) = test_backend() else {
             return;
         };
@@ -481,8 +508,35 @@ mod tests {
         assert!((side as usize).pow(2) > MAX);
         let page = PageCommands::new(side, side, SampleDepth::Eight, [1, 2, 3]);
         let mut out = vec![0u8; (side as usize).pow(2) * 3];
+        let ((), bands) = crate::backend::page_device::with_page_bands(0, || {
+            backend
+                .render_page(&page, &mut out, side as usize * 3)
+                .expect("the page renders in bands");
+        });
+        assert!(bands >= 2, "{bands} bands");
+        assert!(
+            out.as_chunks::<3>().0.iter().all(|&p| p == [1, 2, 3]),
+            "every pixel is painted"
+        );
+        assert!(
+            backend.page_sets_within_bound(),
+            "more buffer sets than the bound"
+        );
+    }
+
+    /// A page whose one row is past the view limit is a limit, not a fault
+    /// of the device: it is refused before anything is staged, and keeps
+    /// the device.
+    #[test]
+    fn a_row_past_the_view_is_a_device_limit() {
+        let Some(backend) = test_backend() else {
+            return;
+        };
+        let width = u32::try_from(MAX + 1).expect("fits u32");
+        let page = PageCommands::new(width, 1, SampleDepth::Eight, [1, 2, 3]);
+        let mut out = vec![0u8; (MAX + 1) * 3];
         let err = backend
-            .render_page(&page, &mut out, side as usize * 3)
+            .render_page(&page, &mut out, (MAX + 1) * 3)
             .expect_err("past the view limit");
         assert!(
             matches!(

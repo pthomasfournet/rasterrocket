@@ -24,13 +24,18 @@ pub(super) const VIEW_LIMIT: &str =
 /// The most elements one buffer view may hold.
 const MAX_VIEW_ELEMENTS: u64 = 1 << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
 
+/// The most bytes a view in elements of `stride` bytes may cover.
+pub(super) fn view_bytes(stride: u32) -> u64 {
+    MAX_VIEW_ELEMENTS.saturating_mul(u64::from(stride))
+}
+
 /// Fail when a view of `bytes` bytes in elements of `stride` bytes, over a
 /// buffer holding `what`, holds more elements than a buffer view may.
 ///
 /// # Errors
 /// [`BackendError::DeviceLimit`] then, with the limit in bytes.
 pub(super) fn check_view_elements(what: &'static str, bytes: u64, stride: u32) -> Result<()> {
-    let max = MAX_VIEW_ELEMENTS.saturating_mul(u64::from(stride));
+    let max = view_bytes(stride);
     if bytes > max {
         return Err(BackendError::DeviceLimit {
             what,

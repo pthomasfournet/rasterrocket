@@ -36,14 +36,20 @@
 //                 otherwise it indexes the backdrops, NO_BACKDROP standing
 //                 for zero.
 // Output:
-//   page          one device pixel per pixel, row-major, width pixels
-//                 per row: at 8 bits one word r | g << 8 | b << 16, at
-//                 16 bits two words r | g << 16 and b; the bits past
-//                 the third sample are zero.
+//   page          the band of page rows band_y0 .. band_y1, one device
+//                 pixel per pixel, row-major, width pixels per row, page
+//                 row y at band row y - band_y0: at 8 bits one word
+//                 r | g << 8 | b << 16, at 16 bits two words r | g << 16
+//                 and b; the bits past the third sample are zero.
 //   status        with PAGE_PATHS only, binding 6: floor_div's status
 //                 words (floor_div.slang), zero before the dispatch; a
 //                 set fault code means some pixel of the page is not
 //                 the CPU's.
+//
+// A dispatch covers the tile rows of one band: workgroup (x, y) runs the
+// tile (x, y + band_y0 / TILE), band_y0 being a multiple of TILE.  Every
+// coordinate, coverage, table and mask lookup is in page pixels, so a
+// pixel's value does not depend on the band that holds it.
 //
 // An image command samples an image per pixel and composites the sampled
 // colour (page_image.slang); every other command paints one colour with
@@ -132,6 +138,8 @@ struct Params {
     uint backdrops_base;
     uint images_base;
     uint mods_base;
+    uint band_y0;   // the band's first page row, a multiple of TILE
+    uint band_y1;   // the page row past the band's last
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> pc;
@@ -150,7 +158,7 @@ uint div_max(uint x, uint bits)
     return min((t + (t >> bits)) >> bits, (1u << bits) - 1);
 }
 
-// Pixel p of the page, p = y * width + x, of samples r, g, b.
+// Pixel p of the band, p = (y - band_y0) * width + x, of samples r, g, b.
 void store_pixel(uint p, uint r, uint g, uint b)
 {
     if (pc.bits == 16) {
@@ -497,12 +505,13 @@ uint path_coverage(Cmd c, uint4 item, uint slot, uint lx, uint ly)
 
 void raster(uint3 lid, uint3 wid)
 {
+    uint ty = wid.y + pc.band_y0 / TILE;
     uint px = wid.x * TILE + lid.x;
-    uint py = wid.y * TILE + lid.y;
+    uint py = ty * TILE + lid.y;
     // Every thread runs every item: outlines synchronise the workgroup.
-    bool on_page = px < pc.width && py < pc.height;
+    bool on_page = px < pc.width && py < pc.height && py < pc.band_y1;
 
-    uint tile = wid.y * pc.tiles_x + wid.x;
+    uint tile = ty * pc.tiles_x + wid.x;
     uint begin = tile_offsets[tile];
     uint end = tile_offsets[tile + 1];
     int x = int(px);
@@ -523,7 +532,7 @@ void raster(uint3 lid, uint3 wid)
         GroupMemoryBarrierWithGroupSync();
         clear_batch(k0, n, li);
         GroupMemoryBarrierWithGroupSync();
-        deposit_batch(k0, n, li, wid.x, wid.y);
+        deposit_batch(k0, n, li, wid.x, ty);
         GroupMemoryBarrierWithGroupSync();
         scan_batch(n, li);
         GroupMemoryBarrierWithGroupSync();
@@ -565,7 +574,7 @@ void raster(uint3 lid, uint3 wid)
     switch_object(0, x, y, open, pr, pg, pb, r, g, b);
 
     if (!on_page) return;
-    store_pixel(py * pc.width + px, r, g, b);
+    store_pixel((py - pc.band_y0) * pc.width + px, r, g, b);
 }
 
 [shader("compute")]

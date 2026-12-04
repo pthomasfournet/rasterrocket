@@ -104,9 +104,9 @@ pub(crate) const KERNEL_REGISTERS: &[(&str, &[Register])] = &[
 pub(crate) const KERNEL_CONSTANT_WORDS: &[(&str, u32)] = &[
     ("icc_clut", 3),
     ("blit_image", 10),
-    ("page_raster", 14),
-    ("page_raster_paths", 14),
-    ("page_raster_paths_poisoned", 14),
+    ("page_raster", 16),
+    ("page_raster_paths", 16),
+    ("page_raster_paths_poisoned", 16),
     ("floor_div_probe", 2),
     ("floor_div_probe_poisoned", 2),
 ];

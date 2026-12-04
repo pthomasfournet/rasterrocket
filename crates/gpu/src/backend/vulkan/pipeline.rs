@@ -261,10 +261,10 @@ impl KernelId {
             Self::IccClut => 12,
             // src_w, src_h, src_layout, dst_w, dst_h, bbox[4], filter
             Self::BlitImage => 40,
-            // the 14 words of `Params` in page_raster.slang
-            Self::PageRaster | Self::PageRasterPaths => 56,
+            // the 16 words of `Params` in page_raster.slang
+            Self::PageRaster | Self::PageRasterPaths => 64,
             #[cfg(test)]
-            Self::PageRasterPathsPoisoned => 56,
+            Self::PageRasterPathsPoisoned => 64,
             // n, max_steps
             #[cfg(test)]
             Self::FloorDivProbe | Self::FloorDivProbePoisoned => 8,

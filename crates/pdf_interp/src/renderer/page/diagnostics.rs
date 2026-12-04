@@ -290,8 +290,10 @@ pub enum DevicePage {
     /// The page paints with something the GPU raster does not render,
     /// named here; it was rendered on the CPU.
     Ineligible(&'static str),
-    /// The page exceeds the device's limits or the memory it has left; it
-    /// was rendered on the CPU, and the device stays in service.
+    /// The page's commands, or one tile row of its pixels, exceed the
+    /// device's limits or the memory it has left (a page past them in
+    /// whole tile rows renders on the device in bands); it was rendered on
+    /// the CPU, and the device stays in service.
     DeviceLimit,
     /// The device failed on the page, which retired it; the page was
     /// rendered on the CPU.
