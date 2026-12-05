@@ -51,7 +51,7 @@
 /// cannot overflow and no clamp is needed (the result is ≤ 255 on this
 /// range).
 #[inline]
-const fn div255_u16(v: u16) -> u16 {
+pub(super) const fn div255_u16(v: u16) -> u16 {
     let t = v + 0x80;
     (t + (t >> 8)) >> 8
 }

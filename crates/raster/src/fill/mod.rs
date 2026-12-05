@@ -22,10 +22,10 @@ use crate::bitmap::Bitmap;
 use crate::clip::{Clip, ClipResult};
 use crate::coverage::{AreaOutline, AreaRaster, BLOCK, run_len, scale, uniform};
 use crate::path::{Path, PathBuilder, collinear};
+use crate::pipe::OpaquePaint;
 use crate::pipe::{self, PipeSrc, PipeState};
 use crate::scanner::XPathScanner;
 use crate::scanner::iter::ScanIterator;
-use crate::simd::{self, SolidRgb8Over};
 use crate::stroke::{StrokeParams, stroke_outline};
 use crate::types::{LineCap, LineJoin, floor_i32};
 use crate::xpath::{PixelModel, XPath, XPathFlags};
@@ -243,7 +243,7 @@ fn area_fill<P: Pixel>(
     weight: u8,
 ) {
     let clipped = !clip.is_rect();
-    let paint = pipe::opaque_rgb8_paint(bitmap, pipe, src);
+    let paint = pipe::opaque_paint(bitmap, pipe, src);
     area_rows(
         xpath,
         clip,
@@ -427,13 +427,13 @@ fn add_line(lines: &mut PathBuilder, from: (f64, f64), to: (f64, f64), centre: b
 /// composited with their coverage as the shape.
 ///
 /// `paint`, when given, is the pipe's paint of `src` as
-/// [`pipe::opaque_rgb8_paint`] finds it: each run is then composited
+/// [`pipe::opaque_paint`] finds it: each run is then composited
 /// directly into the row, as the pipe would composite it.
 fn draw_coverage_row<P: Pixel>(
     bitmap: &mut Bitmap<P>,
     pipe: &PipeState<'_, P::Sample>,
     src: &PipeSrc<'_, P::Sample>,
-    paint: Option<&SolidRgb8Over>,
+    paint: Option<&OpaquePaint>,
     coverage: &[u8],
     x0: i32,
     row: i32,
@@ -443,7 +443,7 @@ fn draw_coverage_row<P: Pixel>(
         if from < to {
             let shape = (!solid).then(|| &coverage[from..to]);
             if let Some(paint) = paint
-                && draw_opaque_rgb8(bitmap, paint, shape, column(from), to - from, row)
+                && draw_opaque(bitmap, paint, shape, column(from), to - from, row)
             {
                 return;
             }
@@ -481,18 +481,15 @@ fn draw_coverage_row<P: Pixel>(
     draw(bitmap, shaped_from, coverage.len(), false);
 }
 
-/// A shape of full coverage, in pieces of up to this many pixels.
-const FULL_COVERAGE: [u8; 256] = [u8::MAX; 256];
-
 /// Composite `paint` over the `n` pixels from `(x, row)` of `bitmap`
 /// with the coverage `shape`, `None` for full coverage, as the pipe
-/// composites a paint [`pipe::opaque_rgb8_paint`] accepts: with a shape
+/// composites a paint [`pipe::opaque_paint`] accepts: with a shape
 /// and below full opacity through the paint, otherwise as a solid fill.
 /// `false`, with nothing drawn, for a span outside the bitmap or pixels
 /// without an 8-bit view.
-fn draw_opaque_rgb8<P: Pixel>(
+fn draw_opaque<P: Pixel>(
     bitmap: &mut Bitmap<P>,
-    paint: &SolidRgb8Over,
+    paint: &OpaquePaint,
     shape: Option<&[u8]>,
     x: i32,
     n: usize,
@@ -505,17 +502,14 @@ fn draw_opaque_rgb8<P: Pixel>(
         return false;
     }
     let (pixels, _, _) = bitmap.row_planes_mut(row);
-    let Some(dst) = P::Sample::as_u8_mut(pixels).and_then(|p| p.get_mut(x * 3..(x + n) * 3)) else {
+    let nc = paint.ncomps();
+    let Some(dst) = P::Sample::as_u8_mut(pixels).and_then(|p| p.get_mut(x * nc..(x + n) * nc))
+    else {
         return false;
     };
     match shape {
         Some(shape) => paint.composite(dst, shape),
-        None if paint.opacity() == u8::MAX => simd::blend_solid_rgb8(dst, paint.colour(), n),
-        None => {
-            for piece in dst.chunks_mut(3 * FULL_COVERAGE.len()) {
-                paint.composite(piece, &FULL_COVERAGE[..piece.len() / 3]);
-            }
-        }
+        None => paint.cover(dst, n),
     }
     true
 }
@@ -609,7 +603,7 @@ mod tests {
             let src = PipeSrc::Solid(&colour);
             let mut whole: Bitmap<Rgb8> = Bitmap::new(n + 8, 1, 1, false);
             backdrop(&mut whole);
-            let paint = pipe::opaque_rgb8_paint(&whole, &pipe, &src);
+            let paint = pipe::opaque_paint(&whole, &pipe, &src);
             assert!(paint.is_some(), "alpha {alpha}: the paint is direct");
             let x1 = x0 + i32::try_from(n).unwrap() - 1;
             pipe::render_bitmap_span::<Rgb8>(&mut whole, &pipe, &src, Some(&coverage), x0, x1, 0);

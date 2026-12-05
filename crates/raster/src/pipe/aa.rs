@@ -10,7 +10,9 @@
 
 use crate::bitmap::Bitmap;
 use crate::pipe::{PipeSrc, PipeState, Scratch};
-use crate::simd::{SolidRgb8Over, composite_aa_rgb8_opaque};
+use crate::simd::{
+    SolidGray8Over, SolidRgb8Over, blend_solid_gray8, blend_solid_rgb8, composite_aa_rgb8_opaque,
+};
 use crate::types::BlendMode;
 use color::{Pixel, Sample, Wide};
 
@@ -62,16 +64,21 @@ pub(crate) fn render_span_aa<P: Pixel>(
         PipeSrc::Solid(color) => {
             debug_assert_eq!(color.len(), ncomps);
 
-            // Fast path: solid 8-bit RGB source, no alpha plane.
-            if dst_alpha.is_none() && ncomps == 3 {
+            // Fast path: solid 8-bit RGB or gray source, no alpha plane.
+            if dst_alpha.is_none() && (ncomps == 3 || ncomps == 1) {
                 let shape8 = P::Sample::as_u8(shape);
                 let color8 = P::Sample::as_u8(color);
                 let a8 = P::Sample::as_u8(std::slice::from_ref(&pipe.a_input));
-                if let (Some(dst), Some(shape), Some(&[r, g, b]), Some(&[a])) =
-                    (P::Sample::as_u8_mut(dst_pixels), shape8, color8, a8)
-                {
-                    composite_aa_rgb8_opaque(dst, [r, g, b], a, shape);
-                    return;
+                match (P::Sample::as_u8_mut(dst_pixels), shape8, color8, a8) {
+                    (Some(dst), Some(shape), Some(&[red, green, blue]), Some(&[alpha])) => {
+                        composite_aa_rgb8_opaque(dst, [red, green, blue], alpha, shape);
+                        return;
+                    }
+                    (Some(dst), Some(shape), Some(&[gray]), Some(&[alpha])) => {
+                        SolidGray8Over::new(gray, alpha).composite(dst, shape);
+                        return;
+                    }
+                    _ => {}
                 }
             }
 
@@ -106,19 +113,76 @@ pub(crate) fn render_span_aa<P: Pixel>(
     }
 }
 
-/// The paint the pipe composites onto `bitmap` through [`SolidRgb8Over`]
+/// A solid paint over opaque 8-bit pixels of three samples or of one,
+/// composited directly into a row as the pipe composites it.
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    expect(
+        clippy::large_enum_variant,
+        reason = "one paint lives on the stack for the length of a fill or glyph; boxing the RGB lanes would allocate per paint"
+    )
+)]
+pub(crate) enum OpaquePaint {
+    /// Over RGB pixels.
+    Rgb(SolidRgb8Over),
+    /// Over gray pixels.
+    Gray(SolidGray8Over),
+}
+
+impl OpaquePaint {
+    /// Samples per pixel.
+    pub(crate) const fn ncomps(&self) -> usize {
+        match self {
+            Self::Rgb(_) => 3,
+            Self::Gray(_) => 1,
+        }
+    }
+
+    /// Composite the paint over the pixels `dst` with the per-pixel
+    /// coverage `shape`.
+    pub(crate) fn composite(&self, dst: &mut [u8], shape: &[u8]) {
+        match self {
+            Self::Rgb(paint) => paint.composite(dst, shape),
+            Self::Gray(paint) => paint.composite(dst, shape),
+        }
+    }
+
+    /// Composite the paint over the `n` pixels `dst` at full coverage: a
+    /// solid fill at full opacity.
+    pub(crate) fn cover(&self, dst: &mut [u8], n: usize) {
+        /// A shape of full coverage, in pieces of up to this many pixels.
+        const FULL_COVERAGE: [u8; 256] = [u8::MAX; 256];
+        match self {
+            Self::Rgb(paint) if paint.opacity() == u8::MAX => {
+                blend_solid_rgb8(dst, paint.colour(), n);
+            }
+            Self::Gray(paint) if paint.opacity() == u8::MAX => {
+                blend_solid_gray8(dst, paint.colour(), n);
+            }
+            _ => {
+                let nc = self.ncomps();
+                for piece in dst.chunks_mut(nc * FULL_COVERAGE.len()) {
+                    self.composite(piece, &FULL_COVERAGE[..piece.len() / nc]);
+                }
+            }
+        }
+    }
+}
+
+/// The paint the pipe composites onto `bitmap` through an [`OpaquePaint`]
 /// for every span with a
-/// shape: 8-bit pixels of three samples (a solid colour holds one sample
-/// per channel) without an alpha plane or a painted-channels plane, a solid
-/// source, the AA path's `Normal` blend without a group backdrop, and every
-/// channel painted.  The same paint without a shape takes the `simple` pipe
-/// at full opacity and `SolidRgb8Over` at a shape of 255 below it.  `None`
-/// for any other paint.
-pub(crate) fn opaque_rgb8_paint<P: Pixel>(
+/// shape: 8-bit pixels of three samples or of one (a solid colour holds
+/// one sample per channel) without an alpha plane or a painted-channels
+/// plane, a solid source, the AA path's `Normal` blend without a group
+/// backdrop, and every channel painted.  The same paint without a shape
+/// takes the `simple` pipe at full opacity and the paint at a shape of
+/// 255 below it.  `None` for any other paint.
+pub(crate) fn opaque_paint<P: Pixel>(
     bitmap: &Bitmap<P>,
     pipe: &PipeState<'_, P::Sample>,
     src: &PipeSrc<'_, P::Sample>,
-) -> Option<SolidRgb8Over> {
+) -> Option<OpaquePaint> {
     let PipeSrc::Solid(colour) = src else {
         return None;
     };
@@ -131,13 +195,14 @@ pub(crate) fn opaque_rgb8_paint<P: Pixel>(
     {
         return None;
     }
-    let &[r, g, b] = P::Sample::as_u8(colour)? else {
-        return None;
-    };
     let &[a] = P::Sample::as_u8(std::slice::from_ref(&pipe.a_input))? else {
         return None;
     };
-    Some(SolidRgb8Over::new([r, g, b], a))
+    match *P::Sample::as_u8(colour)? {
+        [r, g, b] => Some(OpaquePaint::Rgb(SolidRgb8Over::new([r, g, b], a))),
+        [v] => Some(OpaquePaint::Gray(SolidGray8Over::new(v, a))),
+        _ => None,
+    }
 }
 
 /// Inner AA compositing loop.

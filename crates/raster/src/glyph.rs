@@ -193,7 +193,7 @@ fn blit_aa<P: Pixel>(
     );
     // Hoisted above the row loop to avoid per-row heap allocation.
     let mut run_shape: Vec<u8> = Vec::new();
-    let row_paint = pipe::opaque_rgb8_paint(bitmap, pipe, src);
+    let row_paint = pipe::opaque_paint(bitmap, pipe, src);
 
     for yy in 0..yy_limit {
         #[expect(
@@ -221,7 +221,8 @@ fn blit_aa<P: Pixel>(
             let (x0, row) = (x_start as usize, y as u32);
             let (pixels, _, _) = bitmap.row_planes_mut(row);
             if let Some(pixels) = P::Sample::as_u8_mut(pixels) {
-                paint.composite(&mut pixels[x0 * 3..(x0 + xx_limit) * 3], shape);
+                let nc = paint.ncomps();
+                paint.composite(&mut pixels[x0 * nc..(x0 + xx_limit) * nc], shape);
                 continue;
             }
         }
