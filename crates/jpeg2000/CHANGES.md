@@ -236,6 +236,17 @@ bitplane passes are about half the instructions).
   `decode_u8` of the 1 152 codestreams once: 444.0 G → 314.0 G user cycles
   (−29.3 %), 770 G → 567 G instructions; checksum unchanged.
 
+## 9-7 scaling fused into the row copy
+
+- `j2c/idwt.rs` (`HorizontalFilter::filter_row`): the 9-7I filter's steps 1
+  and 2 (scaling by K and 1/K) are applied as each band row is copied into
+  the filter's padded buffers, instead of copying it and then scaling it in
+  place. The multiplications are the same, so the output is unchanged. With
+  the vertical filter now its own pipeline, the horizontal filter was the
+  `Lifting` trait's only implementation; the trait and `filter_1d` are folded
+  into `filter_row`. Same bench: 313.8 G → 304.4 G user cycles (−3.0 %),
+  checksum unchanged.
+
 ## Truncation report
 
 - `j2c/tile.rs`, `j2c/decode.rs`: `DecoderContext::completeness` reports,

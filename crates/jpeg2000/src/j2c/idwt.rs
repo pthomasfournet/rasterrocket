@@ -266,7 +266,8 @@ impl HorizontalFilter {
         }
     }
 
-    /// Filters row `v` of the bands `low_band` and `high_band` into `row`.
+    /// Filters row `v` of the bands `low_band` and `high_band` into `row` with the `1D_SR`
+    /// procedure from F.3.6.
     #[inline(always)]
     fn filter_row<S: Simd>(
         &mut self,
@@ -276,11 +277,43 @@ impl HorizontalFilter {
         v: usize,
         row: &mut [f32],
     ) {
-        self.low[1..=self.num_low].copy_from_slice(&low_band[v * self.num_low..][..self.num_low]);
-        self.high[1..=self.num_high]
-            .copy_from_slice(&high_band[v * self.num_high..][..self.num_high]);
+        let low_band = &low_band[v * self.num_low..][..self.num_low];
+        let high_band = &high_band[v * self.num_high..][..self.num_high];
+        let low = &mut self.low[1..=self.num_low];
+        let high = &mut self.high[1..=self.num_high];
 
-        filter_1d(simd, self.transform, self);
+        if self.num_low + self.num_high == 1 {
+            // F.3.7: a single sample at an odd position is halved.
+            low.copy_from_slice(low_band);
+            scale_into(simd, high, high_band, 0.5);
+        } else {
+            match self.transform {
+                // The 1D FILTER 5-3R procedure from F.3.8.1.
+                WaveletTransform::Reversible53 => {
+                    low.copy_from_slice(low_band);
+                    high.copy_from_slice(high_band);
+                    let (f_simd, f_scalar) = lift_53_low();
+                    self.lift_low(simd, f_simd, f_scalar);
+                    let (f_simd, f_scalar) = lift_53_high();
+                    self.lift_high(simd, f_simd, f_scalar);
+                }
+                // The 1D Filter 9-7I procedure from F.3.8.2; steps 1 and 2 scale the samples as
+                // they are copied.
+                WaveletTransform::Irreversible97 => {
+                    scale_into(simd, low, low_band, KAPPA);
+                    scale_into(simd, high, high_band, INV_KAPPA);
+                    // Steps 3 to 6; the even ones lift the low-pass samples.
+                    for (step, factor) in LIFT_97.into_iter().enumerate() {
+                        let (f_simd, f_scalar) = lift_97(simd, factor);
+                        if step.is_multiple_of(2) {
+                            self.lift_low(simd, f_simd, f_scalar);
+                        } else {
+                            self.lift_high(simd, f_simd, f_scalar);
+                        }
+                    }
+                }
+            }
+        }
 
         let low = &self.low[1..=self.num_low];
         let high = &self.high[1..=self.num_high];
@@ -291,31 +324,11 @@ impl HorizontalFilter {
             interleave_row(simd, high, low, row);
         }
     }
-}
 
-impl<S: Simd> Lifting<S> for HorizontalFilter {
+    /// Replaces each low-pass sample `s` with `f(s, left, right)`, where `left` and `right` are
+    /// its neighboring high-pass samples.
     #[inline(always)]
-    fn num_samples(&self) -> usize {
-        self.num_low + self.num_high
-    }
-
-    #[inline(always)]
-    fn scale_low(&mut self, simd: S, factor: f32) {
-        scale(simd, &mut self.low[1..=self.num_low], factor);
-    }
-
-    #[inline(always)]
-    fn scale_high(&mut self, simd: S, factor: f32) {
-        scale(simd, &mut self.high[1..=self.num_high], factor);
-    }
-
-    #[inline(always)]
-    fn lift_low(
-        &mut self,
-        simd: S,
-        f_simd: impl Fn(f32x8<S>, f32x8<S>, f32x8<S>) -> f32x8<S>,
-        f_scalar: impl Fn(f32, f32, f32) -> f32,
-    ) {
+    fn lift_low<S: Simd>(&mut self, simd: S, f_simd: impl SimdLift<S>, f_scalar: impl ScalarLift) {
         let offset = usize::from(self.low_first);
         lift_band(
             simd,
@@ -327,13 +340,10 @@ impl<S: Simd> Lifting<S> for HorizontalFilter {
         );
     }
 
+    /// Replaces each high-pass sample `s` with `f(s, left, right)`, where `left` and `right` are
+    /// its neighboring low-pass samples.
     #[inline(always)]
-    fn lift_high(
-        &mut self,
-        simd: S,
-        f_simd: impl Fn(f32x8<S>, f32x8<S>, f32x8<S>) -> f32x8<S>,
-        f_scalar: impl Fn(f32, f32, f32) -> f32,
-    ) {
+    fn lift_high<S: Simd>(&mut self, simd: S, f_simd: impl SimdLift<S>, f_scalar: impl ScalarLift) {
         let offset = usize::from(!self.low_first);
         lift_band(
             simd,
@@ -534,47 +544,6 @@ fn lift_step<S: Simd>(
     }
 }
 
-/// A signal with low-pass samples at even and high-pass samples at odd positions.
-trait Lifting<S: Simd> {
-    fn num_samples(&self) -> usize;
-
-    fn scale_low(&mut self, simd: S, factor: f32);
-
-    fn scale_high(&mut self, simd: S, factor: f32);
-
-    /// Replaces each low-pass sample `s` with `f(s, left, right)`, where `left` and `right` are
-    /// its neighboring high-pass samples.
-    fn lift_low(
-        &mut self,
-        simd: S,
-        f_simd: impl Fn(f32x8<S>, f32x8<S>, f32x8<S>) -> f32x8<S>,
-        f_scalar: impl Fn(f32, f32, f32) -> f32,
-    );
-
-    /// Replaces each high-pass sample `s` with `f(s, left, right)`, where `left` and `right` are
-    /// its neighboring low-pass samples.
-    fn lift_high(
-        &mut self,
-        simd: S,
-        f_simd: impl Fn(f32x8<S>, f32x8<S>, f32x8<S>) -> f32x8<S>,
-        f_scalar: impl Fn(f32, f32, f32) -> f32,
-    );
-}
-
-/// The `1D_SR` procedure from F.3.6.
-#[inline(always)]
-fn filter_1d<S: Simd>(simd: S, transform: WaveletTransform, signal: &mut impl Lifting<S>) {
-    if signal.num_samples() == 1 {
-        signal.scale_high(simd, 0.5);
-        return;
-    }
-
-    match transform {
-        WaveletTransform::Reversible53 => filter_53r(simd, signal),
-        WaveletTransform::Irreversible97 => filter_97i(simd, signal),
-    }
-}
-
 /// A lifting step on eight samples and their neighbors: `f(s, left, right)`.
 trait SimdLift<S: Simd>: Fn(f32x8<S>, f32x8<S>, f32x8<S>) -> f32x8<S> {}
 
@@ -630,33 +599,6 @@ fn lift_97<S: Simd>(simd: S, factor: f32) -> (impl SimdLift<S>, impl ScalarLift)
     )
 }
 
-/// The 1D FILTER 5-3R procedure from F.3.8.1.
-#[inline(always)]
-fn filter_53r<S: Simd>(simd: S, signal: &mut impl Lifting<S>) {
-    let (f_simd, f_scalar) = lift_53_low();
-    signal.lift_low(simd, f_simd, f_scalar);
-    let (f_simd, f_scalar) = lift_53_high();
-    signal.lift_high(simd, f_simd, f_scalar);
-}
-
-/// The 1D Filter 9-7I procedure from F.3.8.2.
-#[inline(always)]
-fn filter_97i<S: Simd>(simd: S, signal: &mut impl Lifting<S>) {
-    // Step 1 and 2.
-    signal.scale_low(simd, KAPPA);
-    signal.scale_high(simd, INV_KAPPA);
-
-    // Steps 3 to 6; the even ones lift the low-pass samples.
-    for (step, factor) in LIFT_97.into_iter().enumerate() {
-        let (f_simd, f_scalar) = lift_97(simd, factor);
-        if step.is_multiple_of(2) {
-            signal.lift_low(simd, f_simd, f_scalar);
-        } else {
-            signal.lift_high(simd, f_simd, f_scalar);
-        }
-    }
-}
-
 #[inline(always)]
 fn lift_samples<S: Simd>(
     simd: S,
@@ -693,5 +635,21 @@ fn scale<S: Simd>(simd: S, samples: &mut [f32], factor: f32) {
 
     for sample in rest {
         *sample *= factor;
+    }
+}
+
+/// Stores `source` multiplied by `factor` in `target`.
+#[inline(always)]
+fn scale_into<S: Simd>(simd: S, target: &mut [f32], source: &[f32], factor: f32) {
+    let factor_simd = f32x8::splat(simd, factor);
+    let (target_chunks, target_rest) = target.as_chunks_mut::<SIMD_WIDTH>();
+    let (source_chunks, source_rest) = source.as_chunks::<SIMD_WIDTH>();
+
+    for (t, s) in target_chunks.iter_mut().zip(source_chunks) {
+        (f32x8::from_slice(simd, s) * factor_simd).store(t);
+    }
+
+    for (t, s) in target_rest.iter_mut().zip(source_rest) {
+        *t = *s * factor;
     }
 }
