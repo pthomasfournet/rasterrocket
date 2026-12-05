@@ -247,6 +247,16 @@ bitplane passes are about half the instructions).
   into `filter_row`. Same bench: 313.8 G → 304.4 G user cycles (−3.0 %),
   checksum unchanged.
 
+## Dequantization at the CPU's SIMD width
+
+- `j2c/decode.rs` (`Reconstruction::store`, `store_ht`): the loop that
+  dequantizes a code block's coefficients into its sub-band (without a
+  region of interest) runs inside the SIMD level dispatch, so it is compiled
+  for the CPU's level and vectorizes 8 or 16 lanes wide instead of the
+  baseline's 4. The arithmetic is unchanged, so the output is too. Same
+  bench: 304.5 G → 281.9 G user cycles (−7.4 %), 561 G → 475 G
+  instructions; checksum unchanged.
+
 ## Truncation report
 
 - `j2c/tile.rs`, `j2c/decode.rs`: `DecoderContext::completeness` reports,
