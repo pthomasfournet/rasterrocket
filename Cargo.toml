@@ -132,3 +132,17 @@ strip      = "none"
 [profile.dev.package.rasterrocket-color]
 opt-level = 3
 
+
+# The image decoders run in the debug suites of every crate that renders
+# images; the suites' time is spent in them.
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.hayro-jpeg2000]
+opt-level = 3
+
+[profile.dev.package.hayro-jbig2]
+opt-level = 3
+
+[profile.dev.package.hayro-ccitt]
+opt-level = 3
