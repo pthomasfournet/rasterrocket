@@ -207,6 +207,9 @@ impl PageRenderer<'_> {
         }
         let fill = self.gstate.current().painted_fill_color();
         let paint = self.solid_paint(false, &fill, u8::MAX, BlendMode::Normal);
+        if !self.admit_solid(&fill, &paint) {
+            return true;
+        }
         let clip = self.gstate.current().clip.clone_shared();
         #[expect(
             clippy::cast_possible_wrap,
@@ -254,7 +257,10 @@ impl PageRenderer<'_> {
         // The coverage is the alpha plane of the child's 8-bit RGB canvas.
         let data = match child.finish_canvas() {
             PageCanvas::Rgb(bitmap) => bitmap.alpha_plane().map_or_default(<[u8]>::to_vec),
-            PageCanvas::Rgb16(_) | PageCanvas::Ink(_) | PageCanvas::Ink16(_) => {
+            PageCanvas::Gray(_)
+            | PageCanvas::Rgb16(_)
+            | PageCanvas::Ink(_)
+            | PageCanvas::Ink16(_) => {
                 debug_assert!(false, "a Type 3 coverage canvas is 8-bit RGB");
                 Vec::new()
             }

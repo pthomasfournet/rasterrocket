@@ -313,7 +313,7 @@ fn draw_bands<E>(
     while y < view.height {
         let height = plan.rows.min(view.height - y);
         let band_view = view.window(view.x, view.y + y, view.width, height);
-        let job = PageJob::new(
+        let mut job = PageJob::new(
             session,
             page_num,
             page_id,
@@ -322,6 +322,9 @@ fn draw_bands<E>(
             params,
             plan.policy,
         )?;
+        // Each band continues the page state of the band above it, of the
+        // canvas the page is painted on.
+        job.gray_canvas = false;
         let mut renderer = job.renderer(std::mem::take(&mut buffers))?;
         match state.take() {
             Some(state) => renderer.adopt_page_state(state),

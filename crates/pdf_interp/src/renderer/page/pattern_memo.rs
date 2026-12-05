@@ -371,7 +371,7 @@ impl PageRenderer<'_> {
         region: Option<PixelRect>,
     ) -> Result<Rc<ShadingPattern>, Unresolved> {
         let canvas = self.shading_canvas(region);
-        let kind = self.target.canvas.kind();
+        let kind = self.target.canvas.kind().painted();
         let pattern_ctm = self.stream.pattern_ctm;
         let separator = self.separator(false);
         let key = PlacedKey::new(
@@ -419,7 +419,7 @@ impl PageRenderer<'_> {
         region: Option<PixelRect>,
     ) -> Result<Rc<ResolvedShading>, Unresolved> {
         let canvas = self.shading_canvas(region);
-        let kind = self.target.canvas.kind();
+        let kind = self.target.canvas.kind().painted();
         let separator = self.separator(false);
         let key = PlacedKey::new(
             self.stream

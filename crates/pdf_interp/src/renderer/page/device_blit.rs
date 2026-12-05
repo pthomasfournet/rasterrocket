@@ -112,6 +112,9 @@ impl PageRenderer<'_> {
         (overprint, separator): (Option<ChannelMask>, &Separator),
     ) -> Result<Option<crate::resources::ImageDescriptor>, String> {
         debug_assert!(img.smask.is_none(), "device-resident images carry no mask");
+        if !self.promote_to_rgb() {
+            return Ok(None);
+        }
         if self.target.canvas.kind().depth() == color::SampleDepth::Sixteen {
             return self
                 .host_copy(img, "a 16-bit canvas")

@@ -188,6 +188,9 @@ impl PageRenderer<'_> {
         grid_clip: &mut GridClip<'_>,
         (overprint, separator): (Option<ChannelMask>, &Separator),
     ) {
+        if !self.promote_to_rgb() {
+            return;
+        }
         let bpp = img.color_space.bytes_per_pixel();
         let painted_fill = self.gstate.current().painted_fill_color();
         let fill_color = painted_fill.bytes().map(T::from_u8);
@@ -226,7 +229,7 @@ impl PageRenderer<'_> {
         // a 16-bit canvas as its 16-bit colour; there the samples map
         // through the 16-bit tables once widened.
         match kind {
-            CanvasKind::Rgb => {}
+            CanvasKind::Gray | CanvasKind::Rgb => {}
             CanvasKind::Rgb16 => {
                 if stencil {
                     compositor.solid = Some(&painted_fill);

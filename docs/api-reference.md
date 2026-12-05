@@ -205,6 +205,7 @@ pub struct RenderParams {
     pub preserve_black: Option<PreserveBlack>, // None = colorimetric CMYK → CMYK
     pub color: ColorModel,               // Rgb (default) or Cmyk
     pub jpeg_draft: JpegDraft,           // Exact (default) or Scaled
+    pub gray: bool,                      // false; true = the page is wanted as gray
 }
 #[non_exhaustive]
 pub enum ColorModel { Rgb, Cmyk }
@@ -224,6 +225,7 @@ impl RenderParams {
     pub const fn with_cmyk(self) -> Self
     pub const fn with_jpeg_draft(self, draft: JpegDraft) -> Self
     pub const fn with_band_rows(self, rows: NonZeroU32) -> Self
+    pub const fn with_gray(self) -> Self
     pub const fn canvas_layout(&self) -> CanvasLayout  // a page without group or overprint preview
 }
 
@@ -246,6 +248,7 @@ Renders page `page_num` as `params` describes:
 - **`scale_x` / `scale_y`** are device pixels per point along the bitmap's axes, applied after `/Rotate`. Unequal scales give non-square pixels (300 × 150 dpi is `new_xy(300.0 / 72.0, 150.0 / 72.0)`); the page is `PageGeometry::size_px(scale_x, scale_y)` pixels.
 - **`region`** draws only a window of the page, in device pixels counted from the page's top-left corner at those scales. The bitmap is the region's size, and it holds exactly the pixels the whole-page render places there, so regions that tile a page stitch into the whole-page bitmap byte for byte. The byte budget (`SessionConfig::max_page_bytes`) applies to the region, so a page too large to render whole (a map or poster at high DPI) can be rendered in tiles; see also `render_page_bands`. An empty region, or one extending past the page, is `RasterError::InvalidOptions`.
 - **`policy`** overrides the session's backend policy for this page's image decoders; pass `BackendPolicy::CpuOnly` for a page `prescan_session` reports without images to skip GPU decoder setup.
+- **`gray`** (`render_page_canvas`, `render_page_gray`): an opaque 8-bit sRGB page rendered whole, in a session without an output profile or GPU pages, starts on a canvas of one sample a pixel and stays on it while every paint is a solid neutral colour (equal red, green and blue) under the `Normal` blend mode: fills, strokes and glyphs at any opacity. The first other paint (an image, a shading or pattern, a group, a soft mask, a coloured or blended solid) turns the canvas into the RGB canvas of the same pixels. `render_page_canvas` then returns `FinishedCanvas::Gray8`, the gray of the RGB page, for a page that stayed gray, and `FinishedCanvas::Rgb8` otherwise; the gray output paths give the same bytes either way.
 - **`cancel`**: after `CancelToken::cancel()` on any clone, the render stops before its next content-stream operator (form, Type 3 glyph and pattern-cell content included) and returns `RasterError::Cancelled`; a render started after cancellation returns it without drawing. An operator already running (one image decode, one fill) completes first.
 
 ```rust

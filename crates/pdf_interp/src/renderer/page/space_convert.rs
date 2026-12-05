@@ -465,6 +465,7 @@ impl CanvasGroup {
             PageCanvas::Rgb16(b) => Self::Rgb16(group(b, saved_clip, params)),
             PageCanvas::Ink(b) => Self::Ink(group(b, saved_clip, params)),
             PageCanvas::Ink16(b) => Self::Ink16(group(b, saved_clip, params)),
+            PageCanvas::Gray(_) => unreachable!("a group's canvas is never gray"),
         };
         (rehomed, cleared)
     }

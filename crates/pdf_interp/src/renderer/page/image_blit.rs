@@ -44,6 +44,21 @@ impl PageRenderer<'_> {
         }
     }
 
+    /// Whether `img` paints nothing in the current state.
+    fn image_paints_nothing(&self, img: &ImageDescriptor) -> bool {
+        let state = self.gstate.current();
+        if img.color_space == ImageColorSpace::Mask {
+            // A stencil mask paints the fill colour, which may paint nothing.
+            state.fill_paints_nothing()
+        } else {
+            // A shape-only (`d1`) glyph description is a stencil in the text
+            // fill colour (PDF §9.6.5): an image mask paints in that colour,
+            // and an image carrying its own colours, which the description
+            // may not contain, paints nothing.
+            state.colour_locked
+        }
+    }
+
     /// Count the drawn image in the page diagnostics (presence, filter) and
     /// raise the source-resolution hint to that of its `source_width`
     /// samples across the page, or of its mask's where the mask is wider
@@ -92,15 +107,8 @@ impl PageRenderer<'_> {
         if img.width == 0 || img.height == 0 {
             return;
         }
-        // A shape-only (`d1`) glyph description is a stencil in the text
-        // fill colour (PDF §9.6.5): an image mask paints in that colour, and
-        // an image carrying its own colours, which the description may not
-        // contain, paints nothing.
-        if self.gstate.current().colour_locked && img.color_space != ImageColorSpace::Mask {
-            return;
-        }
-        // A stencil mask paints the fill colour, which may paint nothing.
-        if img.color_space == ImageColorSpace::Mask && self.gstate.current().fill_paints_nothing() {
+        // An image that paints is painted on an RGB canvas.
+        if self.image_paints_nothing(img) || !self.promote_to_rgb() {
             return;
         }
         // PDF §8.9.6: stencil masks (/ImageMask true → ImageColorSpace::Mask)

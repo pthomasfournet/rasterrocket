@@ -1,7 +1,12 @@
-//! The page canvas: the bitmap a page is painted on, of RGB or ink pixels.
+//! The page canvas: the bitmap a page is painted on, of gray, RGB or ink
+//! pixels.
 //!
 //! An RGB canvas holds sRGB samples of 8 or 16 bits, full intensity being
-//! paper white.  An ink canvas holds [`DeviceN8`] or [`DeviceN16`] pixels,
+//! paper white.  A gray canvas holds one 8-bit sample a pixel, the common
+//! value of the three equal sRGB samples an RGB canvas would hold there; it
+//! is the page canvas of an opaque page wanted as gray, and it becomes RGB
+//! before the first paint that could make its three samples differ (see
+//! [`super::gray_canvas`]).  An ink canvas holds [`DeviceN8`] or [`DeviceN16`] pixels,
 //! the amounts `[C, M, Y, K, S0, S1, S2, S3]` of four process and four
 //! spot inks, `0` being no ink, so that paper white is all zeros; it is
 //! converted to RGB or CMYK of its depth when the page is finished (see
@@ -19,7 +24,7 @@
 //! the function acts on the colours an object paints and never on the
 //! backdrop.
 
-use color::{DeviceN8, DeviceN16, Pixel, PixelMode, Rgb8, Rgb16, Sample, SampleDepth};
+use color::{DeviceN8, DeviceN16, Gray8, Pixel, PixelMode, Rgb8, Rgb16, Sample, SampleDepth};
 use raster::clip::Clip;
 use raster::pipe::{ChannelMask, Pattern, PipeSrc, RowPattern, render_bitmap_span};
 use raster::shading::gouraud::{GouraudVertex, gouraud_triangle_spans};
@@ -36,12 +41,14 @@ use crate::separation::{CanvasSamples, Separator};
 
 /// Run `$body` with `$b` bound to the bitmap of `$canvas`, of any pixel
 /// type: `with_canvas!(&mut self.target.canvas, |b| fill(b, ..))` binds `b` as
-/// `&mut Bitmap<Rgb8>`, `&mut Bitmap<Rgb16>`, `&mut Bitmap<DeviceN8>` and
-/// `&mut Bitmap<DeviceN16>` in turn, so `$body` is written once over the
-/// pixel type.
+/// `&mut Bitmap<Gray8>`, `&mut Bitmap<Rgb8>`, `&mut Bitmap<Rgb16>`,
+/// `&mut Bitmap<DeviceN8>` and `&mut Bitmap<DeviceN16>` in turn, so `$body`
+/// is written once over the pixel type.  A paint a gray canvas does not
+/// admit (see [`super::gray_canvas`]) makes the canvas RGB first.
 macro_rules! with_canvas {
     ($canvas:expr, |$b:ident| $body:expr) => {
         match $canvas {
+            $crate::renderer::page::canvas::PageCanvas::Gray($b) => $body,
             $crate::renderer::page::canvas::PageCanvas::Rgb($b) => $body,
             $crate::renderer::page::canvas::PageCanvas::Rgb16($b) => $body,
             $crate::renderer::page::canvas::PageCanvas::Ink($b) => $body,
@@ -54,6 +61,9 @@ pub(super) use with_canvas;
 /// The pixel type of a [`PageCanvas`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum CanvasKind {
+    /// Neutral sRGB, one byte per pixel: the value of each of the three
+    /// equal samples.
+    Gray,
     /// sRGB, three bytes per pixel.
     Rgb,
     /// sRGB, three 16-bit samples per pixel.
@@ -68,6 +78,7 @@ impl CanvasKind {
     /// The pixel mode of the canvas.
     pub(super) const fn mode(self) -> PixelMode {
         match self {
+            Self::Gray => PixelMode::Mono8,
             Self::Rgb => PixelMode::Rgb8,
             Self::Rgb16 => PixelMode::Rgb16,
             Self::Ink => PixelMode::DeviceN8,
@@ -75,7 +86,8 @@ impl CanvasKind {
         }
     }
 
-    /// The canvas of `samples` of `depth`.
+    /// The canvas of `samples` of `depth`; never [`Self::Gray`], which
+    /// only a page canvas starts as.
     pub(super) const fn of(samples: CanvasSamples, depth: SampleDepth) -> Self {
         match (samples, depth) {
             (CanvasSamples::Rgb, SampleDepth::Eight) => Self::Rgb,
@@ -85,10 +97,11 @@ impl CanvasKind {
         }
     }
 
-    /// The samples of the canvas's pixels.
+    /// The samples of the canvas's pixels; those of a gray canvas are sRGB,
+    /// stored once for the three equal channels.
     pub(super) const fn samples(self) -> CanvasSamples {
         match self {
-            Self::Rgb | Self::Rgb16 => CanvasSamples::Rgb,
+            Self::Gray | Self::Rgb | Self::Rgb16 => CanvasSamples::Rgb,
             Self::Ink | Self::Ink16 => CanvasSamples::Ink,
         }
     }
@@ -98,10 +111,20 @@ impl CanvasKind {
         matches!(self.samples(), CanvasSamples::Ink)
     }
 
+    /// The kind of a canvas painted for content drawn on this one: a
+    /// group's, a soft mask's, a pattern cell's or a glyph's.  A gray
+    /// canvas's content is painted in RGB.
+    pub(super) const fn painted(self) -> Self {
+        match self {
+            Self::Gray => Self::Rgb,
+            kind => kind,
+        }
+    }
+
     /// The depth of the canvas's samples.
     pub(super) const fn depth(self) -> SampleDepth {
         match self {
-            Self::Rgb | Self::Ink => SampleDepth::Eight,
+            Self::Gray | Self::Rgb | Self::Ink => SampleDepth::Eight,
             Self::Rgb16 | Self::Ink16 => SampleDepth::Sixteen,
         }
     }
@@ -109,6 +132,8 @@ impl CanvasKind {
 
 /// The bitmap a page, a transparency group or a soft mask is painted on.
 pub(super) enum PageCanvas {
+    /// Neutral sRGB pixels, one sample for the three equal channels.
+    Gray(Bitmap<Gray8>),
     /// sRGB pixels.
     Rgb(Bitmap<Rgb8>),
     /// sRGB pixels of 16-bit samples.
@@ -203,6 +228,7 @@ impl PageCanvas {
             Bitmap::try_new_filled_in(held.take_for(alpha), width, height, 1, alpha, fill)
         }
         Ok(match kind {
+            CanvasKind::Gray => Self::Gray(bitmap(&mut buffers.gray, width, height, alpha)?),
             CanvasKind::Rgb => Self::Rgb(bitmap(&mut buffers.rgb, width, height, alpha)?),
             CanvasKind::Rgb16 => Self::Rgb16(bitmap(&mut buffers.rgb16, width, height, alpha)?),
             CanvasKind::Ink => Self::Ink(bitmap(&mut buffers.ink, width, height, alpha)?),
@@ -228,6 +254,7 @@ impl PageCanvas {
             Bitmap::try_new_unpainted_in(held.take_for(false), width, height, 1)
         }
         Ok(match kind {
+            CanvasKind::Gray => Self::Gray(bitmap(&mut buffers.gray, width, height)?),
             CanvasKind::Rgb => Self::Rgb(bitmap(&mut buffers.rgb, width, height)?),
             CanvasKind::Rgb16 => Self::Rgb16(bitmap(&mut buffers.rgb16, width, height)?),
             CanvasKind::Ink => Self::Ink(bitmap(&mut buffers.ink, width, height)?),
@@ -239,6 +266,7 @@ impl PageCanvas {
     /// kind.
     pub(super) fn reclaim_into(self, buffers: &mut CanvasBuffers) {
         match self {
+            Self::Gray(b) => buffers.gray.reclaim(b),
             Self::Rgb(b) => buffers.rgb.reclaim(b),
             Self::Rgb16(b) => buffers.rgb16.reclaim(b),
             Self::Ink(b) => buffers.ink.reclaim(b),
@@ -257,6 +285,7 @@ impl PageCanvas {
     /// The pixel type of the canvas.
     pub(super) const fn kind(&self) -> CanvasKind {
         match self {
+            Self::Gray(_) => CanvasKind::Gray,
             Self::Rgb(_) => CanvasKind::Rgb,
             Self::Rgb16(_) => CanvasKind::Rgb16,
             Self::Ink(_) => CanvasKind::Ink,
@@ -284,6 +313,11 @@ impl PageCanvas {
     /// removed into the buffers of `buffers` for its kind.
     pub(super) fn composite_onto_white(&mut self, buffers: &mut CanvasBuffers) {
         match self {
+            Self::Gray(b) => {
+                if let Some(alpha) = composite_onto_white(b) {
+                    buffers.gray.alpha = alpha;
+                }
+            }
             Self::Rgb(b) => {
                 if let Some(alpha) = composite_onto_white(b) {
                     buffers.rgb.alpha = alpha;
@@ -344,6 +378,7 @@ impl PageCanvas {
             Self::Ink16(b) => gouraud_spans(b, origin, clip, pipe, tri, |row, paint| {
                 paint(&Widened::new(&InkPattern::new(row, transfer, separator)));
             }),
+            Self::Gray(_) => debug_assert!(false, "a shading on a gray canvas"),
         }
     }
 
@@ -367,7 +402,7 @@ impl PageCanvas {
             Self::Ink16(b) => gouraud_spans(b, origin, clip, pipe, tri, |row, paint| {
                 paint(&InkPattern::new(row, transfer, separator));
             }),
-            Self::Rgb(_) | Self::Ink(_) => {
+            Self::Gray(_) | Self::Rgb(_) | Self::Ink(_) => {
                 debug_assert!(false, "a 16-bit triangle on an 8-bit canvas");
             }
         }
@@ -393,7 +428,7 @@ impl PageCanvas {
             Self::Ink16(b) => gouraud_spans(b, origin, clip, pipe, tri, |row, paint| {
                 paint(&TransferredInk::new(&Widened::new(row), transfer, channels));
             }),
-            Self::Rgb(_) | Self::Rgb16(_) => {
+            Self::Gray(_) | Self::Rgb(_) | Self::Rgb16(_) => {
                 debug_assert!(false, "an ink triangle on an RGB canvas");
             }
         }
@@ -749,7 +784,10 @@ impl PageRenderer<'_> {
     pub(super) fn rgb_canvas(&self) -> &Bitmap<Rgb8> {
         match &self.target.canvas {
             PageCanvas::Rgb(b) => b,
-            PageCanvas::Rgb16(_) | PageCanvas::Ink(_) | PageCanvas::Ink16(_) => {
+            PageCanvas::Gray(_)
+            | PageCanvas::Rgb16(_)
+            | PageCanvas::Ink(_)
+            | PageCanvas::Ink16(_) => {
                 panic!("rgb_canvas: the canvas is not 8-bit RGB")
             }
         }
@@ -995,7 +1033,7 @@ impl<'a> CanvasPattern<'a> {
         (transfer, separator): (Option<&'a Transfer>, &'a Separator),
     ) -> Self {
         match kind {
-            CanvasKind::Rgb | CanvasKind::Rgb16 => Self::Rgb(pattern, transfer),
+            CanvasKind::Gray | CanvasKind::Rgb | CanvasKind::Rgb16 => Self::Rgb(pattern, transfer),
             CanvasKind::Ink | CanvasKind::Ink16 => {
                 Self::Ink(InkPattern::new(pattern, transfer, separator))
             }
@@ -1069,7 +1107,7 @@ pub(super) enum CanvasSource<'a> {
 impl CanvasSource<'_> {
     /// Run `paint` on `bitmap` with the source as the pipe takes it on a
     /// canvas of pixels `P`; nothing runs for a pattern the canvas cannot
-    /// take (see [`CanvasPattern::at`]).
+    /// take (see [`CanvasPattern::at`]), a gray canvas taking none.
     pub(super) fn paint<P: Pixel>(
         self,
         bitmap: &mut Bitmap<P>,
@@ -1081,6 +1119,9 @@ impl CanvasSource<'_> {
             Self::Solid(colour, separator) => {
                 let samples = P::Sample::solid(colour, P::MODE, separator);
                 paint(bitmap, &PipeSrc::Solid(samples));
+            }
+            Self::Pattern(_) if P::MODE == PixelMode::Mono8 => {
+                debug_assert!(false, "a pattern on a gray canvas");
             }
             Self::Pattern(pattern) => {
                 if let Some(source) = pattern.at::<P::Sample>() {

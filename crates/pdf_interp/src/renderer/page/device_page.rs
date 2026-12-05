@@ -362,7 +362,7 @@ impl PageRenderer<'_> {
                 let stride = bitmap.stride;
                 backend.render_page(page, bitmap.data_mut(), stride)
             }
-            PageCanvas::Ink(_) | PageCanvas::Ink16(_) => {
+            PageCanvas::Gray(_) | PageCanvas::Ink(_) | PageCanvas::Ink16(_) => {
                 Err(BackendError::msg("a device page paints an RGB canvas"))
             }
         }

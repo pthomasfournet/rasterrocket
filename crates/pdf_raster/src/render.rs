@@ -211,7 +211,9 @@ pub fn render_page_gray(
     let dpi = opts.dpi;
     let page_id = session.resolve_page(page_num)?;
     let geom = session.geometry_by_id(page_id)?;
-    let mut params = RenderParams::new(f64::from(dpi) / 72.0).with_depth(opts.depth);
+    let mut params = RenderParams::new(f64::from(dpi) / 72.0)
+        .with_depth(opts.depth)
+        .with_gray();
     params.cancel.clone_from(&opts.cancel);
     params.intent = opts.intent;
     params.black_point_compensation = opts.black_point_compensation;
@@ -842,6 +844,42 @@ pub(crate) fn page_content(
     Ok(content)
 }
 
+/// Whether a page rendered under `params` in `session` on the canvas
+/// `canvas` of `depth`, painted as a page group when `grouped`, starts on
+/// a gray canvas
+/// ([`PageRenderer::try_gray_in`](pdf_interp::renderer::PageRenderer::try_gray_in)):
+/// a page wanted as gray, of opaque 8-bit sRGB samples, without a page
+/// group, in a session without an output profile, soft proof or GPU pages,
+/// unless `PDF_RASTER_RGB_CANVAS` is set.  A page whose samples an output
+/// profile converts, or that a GPU device paints, starts on the RGB canvas.
+fn gray_canvas(
+    session: &RasterSession,
+    params: &RenderParams,
+    (canvas, depth, grouped): (&pdf_interp::CanvasRequest, SampleDepth, bool),
+) -> bool {
+    #[cfg(device_pages)]
+    let device_pages = session.device_pages.is_some();
+    #[cfg(not(device_pages))]
+    let device_pages = false;
+    params.gray
+        && depth == SampleDepth::Eight
+        && !params.transparent_background
+        && *canvas == pdf_interp::CanvasRequest::Rgb
+        && !grouped
+        && session.output_profile.is_none()
+        && session.proof.is_none()
+        && !device_pages
+        && !rgb_canvas_forced()
+}
+
+/// Whether `PDF_RASTER_RGB_CANVAS` is set: every page then starts on the
+/// canvas of its colour model, a page wanted as gray included, so that its
+/// output can be compared with that of the gray canvas.
+fn rgb_canvas_forced() -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| std::env::var_os("PDF_RASTER_RGB_CANVAS").is_some())
+}
+
 /// A page to render: its content, the view it is drawn in and how.
 pub(crate) struct PageJob<'a> {
     pub(crate) session: &'a RasterSession,
@@ -860,6 +898,9 @@ pub(crate) struct PageJob<'a> {
     /// Whether the page's transparency group composites in gray, on an
     /// RGB canvas, its finished colour reduced to gray.
     pub(crate) gray: bool,
+    /// Whether the page starts on a gray canvas (see
+    /// [`RenderParams::gray`] and [`gray_canvas`]).
+    pub(crate) gray_canvas: bool,
     pub(crate) params: &'a RenderParams,
     /// The backend policy for GPU decoder selection.
     policy: crate::BackendPolicy,
@@ -890,16 +931,19 @@ impl<'a> PageJob<'a> {
         let gray = !canvas.is_ink()
             && pdf_interp::page_group_space(doc, page_id)
                 == Some(pdf_interp::resources::GroupSpace::Gray);
+        let group = page_group(doc, page_id, params.transparent_background);
+        let gray_canvas = gray_canvas(session, params, (&canvas, depth, group.is_some()));
         Ok(Self {
             session,
             page_num,
             page_id,
             view,
             content,
-            group: page_group(doc, page_id, params.transparent_background),
+            group,
             canvas,
             depth,
             gray,
+            gray_canvas,
             params,
             policy,
         })
@@ -925,15 +969,24 @@ impl<'a> PageJob<'a> {
         &self,
         buffers: CanvasBuffers,
     ) -> Result<pdf_interp::renderer::PageRenderer<'a>, RasterError> {
-        let renderer = pdf_interp::renderer::PageRenderer::try_with_page_group_in(
-            self.view,
-            &self.session.doc,
-            self.page_id,
-            self.group,
-            &self.canvas,
-            self.depth,
-            buffers,
-        )
+        let renderer = if self.gray_canvas {
+            pdf_interp::renderer::PageRenderer::try_gray_in(
+                self.view,
+                &self.session.doc,
+                self.page_id,
+                buffers,
+            )
+        } else {
+            pdf_interp::renderer::PageRenderer::try_with_page_group_in(
+                self.view,
+                &self.session.doc,
+                self.page_id,
+                self.group,
+                &self.canvas,
+                self.depth,
+                buffers,
+            )
+        }
         .map_err(allocation_failed)?;
         Ok(self.configure(renderer))
     }

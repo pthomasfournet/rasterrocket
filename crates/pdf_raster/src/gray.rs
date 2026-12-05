@@ -56,6 +56,18 @@ pub(crate) fn rgb_rows_to_gray(src: &Bitmap<Rgb8>, out: &mut [u8], stride: usize
     }
 }
 
+/// The rows of `src` written to `out`, row `y` at
+/// `out[y * stride..y * stride + width]`.
+///
+/// `out` must hold `(height - 1) * stride + width` bytes and
+/// `stride ≥ width`.
+pub(crate) fn gray_rows_copy(src: &Bitmap<Gray8>, out: &mut [u8], stride: usize) {
+    let w = src.width as usize;
+    for y in 0..src.height {
+        out[y as usize * stride..][..w].copy_from_slice(&src.row_bytes(y)[..w]);
+    }
+}
+
 /// [`rgb16_to_gray16`] writing gray row `y` to
 /// `out[y * stride..y * stride + width]`, in samples.
 ///
@@ -607,6 +619,40 @@ mod tests {
         let gray = rgb_to_gray(&bmp);
         for (v, &px) in (0..=255u8).zip(&gray.row_bytes(0)[..256]) {
             assert_eq!(px, v, "gray input {v} must map to itself");
+        }
+    }
+
+    /// Each tier on its own maps every neutral pixel `(v, v, v)` to `v`,
+    /// the value a gray canvas holds where an RGB canvas holds that pixel.
+    #[test]
+    fn every_tier_maps_neutral_pixels_to_their_value() {
+        let src: Vec<u8> = (0..=255u8).flat_map(|v| [v; 3]).collect();
+        let want: Vec<u8> = (0..=255u8).collect();
+        let mut out = vec![0u8; 256];
+        convert_row_scalar(&src, &mut out);
+        assert_eq!(out, want, "scalar");
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("ssse3")
+                && std::arch::is_x86_feature_detected!("sse4.1")
+            {
+                out.fill(0);
+                // SAFETY: SSSE3 and SSE4.1 presence checked above.
+                #[expect(unsafe_code, reason = "runtime-detected SIMD under test")]
+                unsafe {
+                    convert_row_sse41(&src, &mut out);
+                }
+                assert_eq!(out, want, "SSE4.1");
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                out.fill(0);
+                // SAFETY: AVX2 presence checked above.
+                #[expect(unsafe_code, reason = "runtime-detected SIMD under test")]
+                unsafe {
+                    convert_row_avx2(&src, &mut out);
+                }
+                assert_eq!(out, want, "AVX2");
+            }
         }
     }
 

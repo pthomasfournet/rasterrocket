@@ -73,6 +73,7 @@ mod diagnostics;
 mod fill_stroke;
 mod finished;
 mod form_memo;
+mod gray_canvas;
 mod group_space;
 mod image_blit;
 mod image_compositor;
@@ -525,6 +526,37 @@ impl<'doc> PageRenderer<'doc> {
         Self::try_build_in(view, doc, page_id, group, canvas, depth, buffers, true)
     }
 
+    /// A renderer of the opaque 8-bit sRGB page `view` shows, without a
+    /// page group, built in `buffers`, for a page wanted as gray: it paints
+    /// on a gray canvas, of one sample a pixel, until a paint could make a
+    /// pixel's three sRGB samples differ, and on the RGB canvas of the same
+    /// pixels from then on.  [`Self::try_finish_keeping`] gives
+    /// [`FinishedCanvas::Gray8`] for a page that stayed gray, whose samples
+    /// are those of the gray of the page [`Self::try_with_page_group_in`]
+    /// paints for [`CanvasRequest::Rgb`], and that page otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`raster::BitmapAllocError`] when the canvas cannot be allocated.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::with_view`].
+    pub fn try_gray_in(
+        view: &PageView,
+        doc: &'doc Document,
+        page_id: ObjectId,
+        buffers: CanvasBuffers,
+    ) -> Result<Self, raster::BitmapAllocError> {
+        let mut spare = buffers;
+        let (ink, working, _) = CanvasRequest::Rgb.ink_setup_in(doc);
+        let canvas =
+            PageCanvas::try_new_in(CanvasKind::Gray, view.width, view.height, false, &mut spare)?;
+        let mut renderer = Self::with_canvas(view, doc, page_id, canvas, None, ink, working);
+        renderer.buffers = spare;
+        Ok(renderer)
+    }
+
     /// [`Self::try_with_page_group_in`] without a page group, for a page
     /// whose every canvas sample a device page paints
     /// (`Self::paint_device_page`): the canvas's samples are unspecified
@@ -795,7 +827,7 @@ impl<'doc> PageRenderer<'doc> {
     ) -> Result<(), raster::BitmapAllocError> {
         self.require_unstarted("set_page_group");
         if group.is_some() != self.page_group.is_some() {
-            let kind = self.target.canvas.kind();
+            let kind = self.target.canvas.kind().painted();
             self.target.canvas =
                 PageCanvas::try_new(kind, self.width, self.height, group.is_some())?;
         }
@@ -812,7 +844,8 @@ impl<'doc> PageRenderer<'doc> {
         if self.refuses_test_canvas(width, height) {
             return None;
         }
-        PageCanvas::try_new(kind, width, height, true)
+        debug_assert_ne!(kind, CanvasKind::Gray, "a transparent canvas is never gray");
+        PageCanvas::try_new(kind.painted(), width, height, true)
             .map_err(|e| self.abort_allocation(e))
             .ok()
     }
@@ -827,6 +860,16 @@ impl<'doc> PageRenderer<'doc> {
             self.abort_allocation(raster::BitmapAllocError { width, height });
         }
         refused
+    }
+
+    /// Count the canvas's bytes as in flight in place of those counted
+    /// before.
+    #[expect(
+        clippy::used_underscore_binding,
+        reason = "the counter is held for its drop and never read"
+    )]
+    fn count_canvas_in_flight(&mut self) {
+        self._in_flight = raster::CanvasInFlight::new(self.target.canvas.heap_bytes());
     }
 
     /// Stop the render with [`RenderAbort::AllocationFailed`] for the

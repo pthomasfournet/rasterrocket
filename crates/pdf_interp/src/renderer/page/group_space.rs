@@ -166,6 +166,10 @@ impl<'doc> PageRenderer<'doc> {
         bbox: Option<[f64; 4]>,
     ) -> (Option<CanvasGroup>, GroupTarget) {
         let target = self.group_target(tg.space);
+        // A group is opened over an RGB canvas, never a gray one.
+        if !self.promote_to_rgb() {
+            return (None, target);
+        }
         let group = self.group_params(bbox, tg).and_then(|params| {
             let clip = self.gstate.current().clip.clone_shared();
             if target.space != self.canvas_space() {

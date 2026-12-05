@@ -166,7 +166,7 @@ impl PageRenderer<'_> {
                     let ink = match self.target.canvas.kind() {
                         CanvasKind::Ink => Inks::process(map.ink_reproducing(rgb.bytes, cmyk)),
                         CanvasKind::Ink16 => Inks::process(map.ink_reproducing(rgb.wide, cmyk)),
-                        CanvasKind::Rgb | CanvasKind::Rgb16 => {
+                        CanvasKind::Gray | CanvasKind::Rgb | CanvasKind::Rgb16 => {
                             return RasterColor::with_process_inks(rgb, cmyk);
                         }
                     };
@@ -484,6 +484,11 @@ impl PageRenderer<'_> {
         let pat_name = gs.fill_pattern.clone();
         let solid_color = gs.painted_fill_color();
         let extent = self.page_extent(path.pts.iter().map(|p| (p.x, p.y)), 1.0);
+        // A pattern paints on an RGB canvas, which its cells are rendered
+        // for.
+        if pat_name.is_some() && !self.promote_to_rgb() {
+            return;
+        }
 
         // A pattern colour that does not resolve, or whose object lies
         // outside the clip, paints nothing: the fill colour is not a
@@ -516,6 +521,9 @@ impl PageRenderer<'_> {
                 )
             },
         );
+        if tiled.is_none() && !self.admit_solid(&solid_color, &paint) {
+            return;
+        }
         let separator = self.fill_separator();
         let source = PaintSource::new(
             self.target.canvas.kind(),
@@ -673,6 +681,9 @@ impl PageRenderer<'_> {
         let shape = self.stroke_shape(path, line_width);
         let (path, matrix, device_flatness) = (&shape.path, &shape.matrix, shape.device_flatness);
         let params = shape.params();
+        if pat_name.is_some() && !self.promote_to_rgb() {
+            return;
+        }
 
         // Resolve the stroke source — pattern or solid colour.  A pattern
         // colour that does not resolve paints nothing.
@@ -709,6 +720,9 @@ impl PageRenderer<'_> {
                 )
             },
         );
+        if tiled.is_none() && !self.admit_solid(&solid_color, &paint) {
+            return;
+        }
         let separator = self.stroke_separator();
         let source = PaintSource::new(
             self.target.canvas.kind(),

@@ -1,6 +1,6 @@
-//! Per-stage timing of the OCR output path: one page rendered to an RGB
-//! canvas, reduced to gray, and encoded as PGM and as gray PNG, each stage
-//! timed on its own, on the calling thread.
+//! Per-stage timing of the OCR output path: one page rendered for gray
+//! output, reduced to gray when it was rendered as RGB, and encoded as PGM
+//! and as gray PNG, each stage timed on its own, on the calling thread.
 //!
 //! Usage: `ocr_stages [--dpi D] [--reps N] [--case text|scan|all]
 //! [--until open|render|gray|pgm|png]` (defaults 300, 15, `all`, `png`).
@@ -28,8 +28,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use pdf_raster::{
-    BackendPolicy, RENDER_STACK_BYTES, SessionConfig, open_session_from_bytes, render_page_rgb,
-    rgb_into_gray,
+    BackendPolicy, FinishedCanvas, RENDER_STACK_BYTES, RenderParams, SessionConfig,
+    open_session_from_bytes, render_page_canvas, render_page_rgb, rgb_into_gray,
 };
 
 /// Parsed command line.
@@ -300,13 +300,18 @@ fn rep(pdf: &[u8], dpi: f64, config: &SessionConfig, until: u8) -> Result<Times,
         return Ok(times);
     }
     let t = Instant::now();
-    let rgb = render_page_rgb(&session, 1, dpi / 72.0).map_err(|e| format!("render: {e}"))?;
+    let params = RenderParams::new(dpi / 72.0).with_gray();
+    let page = render_page_canvas(&session, 1, &params).map_err(|e| format!("render: {e}"))?;
     times.render = ms(t);
     if until < 2 {
         return Ok(times);
     }
     let t = Instant::now();
-    let gray = rgb_into_gray(rgb);
+    let gray = match page {
+        FinishedCanvas::Gray8(gray) => gray,
+        FinishedCanvas::Rgb8(rgb) => rgb_into_gray(rgb),
+        _ => return Err("render: a page of 8-bit gray or RGB".to_owned()),
+    };
     times.gray = ms(t);
     if until < 3 {
         return Ok(times);

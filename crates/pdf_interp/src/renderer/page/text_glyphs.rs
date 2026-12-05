@@ -347,6 +347,9 @@ impl PageRenderer<'_> {
             self.record_device_glyphs(glyphs, stroking, paint.alpha);
             return;
         }
+        if !self.admit_solid(colour, paint) {
+            return;
+        }
         let separator = if stroking {
             self.stroke_separator()
         } else {

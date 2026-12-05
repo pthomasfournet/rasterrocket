@@ -218,7 +218,10 @@ impl CellPixel for Rgb8 {
     fn bitmap(canvas: PageCanvas) -> Option<Bitmap<Self>> {
         match canvas {
             PageCanvas::Rgb(b) => Some(b),
-            PageCanvas::Rgb16(_) | PageCanvas::Ink(_) | PageCanvas::Ink16(_) => None,
+            PageCanvas::Gray(_)
+            | PageCanvas::Rgb16(_)
+            | PageCanvas::Ink(_)
+            | PageCanvas::Ink16(_) => None,
         }
     }
 
@@ -253,7 +256,10 @@ impl CellPixel for Rgb16 {
     fn bitmap(canvas: PageCanvas) -> Option<Bitmap<Self>> {
         match canvas {
             PageCanvas::Rgb16(b) => Some(b),
-            PageCanvas::Rgb(_) | PageCanvas::Ink(_) | PageCanvas::Ink16(_) => None,
+            PageCanvas::Gray(_)
+            | PageCanvas::Rgb(_)
+            | PageCanvas::Ink(_)
+            | PageCanvas::Ink16(_) => None,
         }
     }
 
@@ -288,7 +294,10 @@ impl CellPixel for DeviceN8 {
     fn bitmap(canvas: PageCanvas) -> Option<Bitmap<Self>> {
         match canvas {
             PageCanvas::Ink(b) => Some(b),
-            PageCanvas::Rgb(_) | PageCanvas::Rgb16(_) | PageCanvas::Ink16(_) => None,
+            PageCanvas::Gray(_)
+            | PageCanvas::Rgb(_)
+            | PageCanvas::Rgb16(_)
+            | PageCanvas::Ink16(_) => None,
         }
     }
 
@@ -323,7 +332,10 @@ impl CellPixel for DeviceN16 {
     fn bitmap(canvas: PageCanvas) -> Option<Bitmap<Self>> {
         match canvas {
             PageCanvas::Ink16(b) => Some(b),
-            PageCanvas::Rgb(_) | PageCanvas::Rgb16(_) | PageCanvas::Ink(_) => None,
+            PageCanvas::Gray(_)
+            | PageCanvas::Rgb(_)
+            | PageCanvas::Rgb16(_)
+            | PageCanvas::Ink(_) => None,
         }
     }
 
@@ -474,9 +486,12 @@ impl PageRenderer<'_> {
             return;
         };
         if tiling.intents.get().is_none() {
-            let Some(mut child) =
-                self.try_child(self.target.canvas.kind(), 1, 1, tiling.desc.stream_id)
-            else {
+            let Some(mut child) = self.try_child(
+                self.target.canvas.kind().painted(),
+                1,
+                1,
+                tiling.desc.stream_id,
+            ) else {
                 return;
             };
             child.stream.pattern_depth = self.stream.pattern_depth.saturating_add(1);
@@ -600,7 +615,7 @@ impl PageRenderer<'_> {
             intents: &tiling.intents,
             tint: tint.as_ref(),
         };
-        let kind = self.target.canvas.kind();
+        let kind = self.target.canvas.kind().painted();
         let key = RasterKey::new(
             desc.stream_id,
             &device,
@@ -609,7 +624,7 @@ impl PageRenderer<'_> {
             (kind, self.target.space, &self.target.ink),
         );
         match kind {
-            CanvasKind::Rgb => self
+            CanvasKind::Gray | CanvasKind::Rgb => self
                 .tile::<Rgb8>(name, &cell, &geometry, (region, extent), key)
                 .map(|(pattern, _)| Tile::Rgb(pattern)),
             CanvasKind::Rgb16 => self

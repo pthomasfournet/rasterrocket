@@ -159,6 +159,7 @@ impl PageRenderer<'_> {
         let spots = map.luts();
         let function = function.as_deref();
         let values = match canvas {
+            PageCanvas::Gray(b) => mask_values(&b, reduce, &spots, function),
             PageCanvas::Rgb(b) => mask_values(&b, reduce, &spots, function),
             PageCanvas::Rgb16(b) => mask_values(&b, reduce, &spots, function),
             PageCanvas::Ink(b) => mask_values(&b, reduce, &spots, function),
@@ -232,6 +233,11 @@ impl PageRenderer<'_> {
             paint(self);
             return;
         };
+        // The snapshot is taken of the canvas the masked object paints.
+        if !self.promote_to_rgb() {
+            self.gstate.current_mut().soft_mask = Some(mask);
+            return;
+        }
         #[cfg(device_pages)]
         if self.device_recording() {
             self.record_through_soft_mask(&mask, region, paint);
@@ -252,6 +258,9 @@ impl PageRenderer<'_> {
         region: Option<PixelRect>,
         paint: impl FnOnce(&mut Self),
     ) {
+        if !self.promote_to_rgb() {
+            return;
+        }
         let region = region
             .filter(|_| mask.width == self.width && mask.height == self.height)
             .and_then(|r| self.within_clip(r));
@@ -287,6 +296,9 @@ impl PageRenderer<'_> {
             rect.area(),
             "one coverage value per pixel of the rectangle"
         );
+        if !self.promote_to_rgb() {
+            return;
+        }
         let region = self.within_clip(rect);
         let Some(region) = region else {
             paint(self);
@@ -325,6 +337,9 @@ impl PageRenderer<'_> {
             rect.area(),
             "one coverage value per pixel of the rectangle"
         );
+        if !self.promote_to_rgb() {
+            return;
+        }
         let region = self.within_clip(rect);
         let Some(region) = region else {
             under(self);

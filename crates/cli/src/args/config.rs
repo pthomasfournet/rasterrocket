@@ -238,6 +238,9 @@ impl Config {
         if flags.draft_jpeg {
             params = params.with_jpeg_draft(pdf_raster::JpegDraft::Scaled);
         }
+        if flags.gray {
+            params = params.with_gray();
+        }
         params
     }
 

@@ -461,14 +461,26 @@ impl RasterColor {
     }
 
     /// The colour's bytes for a pixel of `mode`: the ink amounts for
-    /// [`PixelMode::DeviceN8`], a derived ink by `separator`, the RGB
-    /// bytes for every other mode.
+    /// [`PixelMode::DeviceN8`], a derived ink by `separator`; for
+    /// [`PixelMode::Mono8`], the first RGB byte, the value of a neutral
+    /// colour's three equal bytes; the RGB bytes for every other mode.
     #[must_use]
     pub(crate) fn bytes_for(&self, mode: PixelMode, separator: &Separator) -> &[u8] {
         match mode {
             PixelMode::DeviceN8 => self.ink(separator),
+            PixelMode::Mono8 => {
+                debug_assert!(self.is_neutral(), "a colour that is not neutral as gray");
+                &self.bytes[..1]
+            }
             _ => &self.bytes,
         }
+    }
+
+    /// Whether the colour's three RGB bytes are equal.
+    #[must_use]
+    pub(crate) const fn is_neutral(&self) -> bool {
+        let [r, g, b] = self.bytes;
+        r == g && g == b
     }
 
     /// The colour mapped through the transfer function `transfer`: its

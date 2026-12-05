@@ -43,6 +43,9 @@ impl PageRenderer<'_> {
             paint(self);
             return;
         };
+        if !self.promote_to_rgb() {
+            return;
+        }
         let Some(prior) = self.take_region(region) else {
             return;
         };

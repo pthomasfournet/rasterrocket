@@ -179,6 +179,9 @@ impl PageRenderer<'_> {
         region: Option<PixelRect>,
         paint: impl FnOnce(&mut Self, &PaintParams, &ResolvedShading),
     ) {
+        if !self.promote_to_rgb() {
+            return;
+        }
         let ShadingPattern {
             shading,
             ext_gstate,
@@ -207,6 +210,9 @@ impl PageRenderer<'_> {
     /// current clip region.  The shading's `Background` does not apply.
     pub(super) fn do_shading(&mut self, name: &[u8]) {
         self.trace_shading(name);
+        if !self.promote_to_rgb() {
+            return;
+        }
         let gs = self.gstate.current();
         let ctm = gs.ctm;
         let flatness = gs.device_flatness();
@@ -294,6 +300,9 @@ impl PageRenderer<'_> {
         flatness: f64,
         shading: &ResolvedShading,
     ) {
+        if !self.promote_to_rgb() {
+            return;
+        }
         let antialias = self.vector_antialias;
         let kind = self.target.canvas.kind();
         let transfer = self.gstate.current().transfer.clone();
@@ -336,6 +345,9 @@ impl PageRenderer<'_> {
         pipe: &PaintParams,
         transfer: Option<&Transfer>,
     ) {
+        if !self.promote_to_rgb() {
+            return;
+        }
         let origin = self.page_origin();
         let separator = self.separator(shading.gray);
         match &shading.result {
@@ -411,6 +423,9 @@ impl PageRenderer<'_> {
         flatness: f64,
         shading: &ResolvedShading,
     ) {
+        if !self.promote_to_rgb() {
+            return;
+        }
         let kind = self.target.canvas.kind();
         let transfer = self.gstate.current().transfer.clone();
         let separator = self.separator(shading.gray);

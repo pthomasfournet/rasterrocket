@@ -7,7 +7,7 @@ use raster::Bitmap;
 
 use crate::CanvasLayout;
 use crate::gray::{
-    rgb_into_gray, rgb_rows_to_gray, rgb_rows_to_gray_alpha, rgb16_into_gray16,
+    gray_rows_copy, rgb_into_gray, rgb_rows_to_gray, rgb_rows_to_gray_alpha, rgb16_into_gray16,
     rgb16_rows_to_gray16,
 };
 use crate::page::{rgb_rows_copy, rgb_rows_to_rgba};
@@ -125,7 +125,28 @@ impl PageBuffer {
         let format = PixelFormat::Gray8;
         let (canvas, diagnostics) =
             self.render_canvas(session, page_num, opts, format, out.len(), stride)?;
-        let rgb = rgb8(canvas)?;
+        let rgb = match canvas {
+            FinishedCanvas::Gray8(gray) => {
+                let (width, height) = (gray.width, gray.height);
+                let skew = if opts.deskew {
+                    crate::deskew::apply_into(&gray, out, stride, session.policy)
+                } else {
+                    gray_rows_copy(&gray, out, stride);
+                    Ok(None)
+                };
+                self.canvas.gray.reclaim(gray);
+                return Ok(PageInfo {
+                    page_num,
+                    width,
+                    height,
+                    format,
+                    dpi: opts.dpi,
+                    diagnostics,
+                    skew: skew?,
+                });
+            }
+            canvas => rgb8(canvas)?,
+        };
         let (width, height) = (rgb.width, rgb.height);
         let skew = if opts.deskew {
             let gray = rgb_into_gray(rgb);
@@ -394,6 +415,7 @@ impl PageBuffer {
         params.black_point_compensation = opts.black_point_compensation;
         params.preserve_black = opts.preserve_black;
         params.jpeg_draft = crate::render::jpeg_draft(opts);
+        params.gray = format == PixelFormat::Gray8;
         render_page_canvas_with_geom(session, page_num, page_id, geom, &params, &mut self.canvas)
     }
 }

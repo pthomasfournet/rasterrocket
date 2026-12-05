@@ -81,6 +81,9 @@ impl PageRenderer<'_> {
         grid: &SampleGrid,
         grid_clip: &mut GridClip<'_>,
     ) {
+        if !self.promote_to_rgb() {
+            return;
+        }
         let (fill_alpha, blend_mode, transfer) = {
             let gs = self.gstate.current();
             (gs.fill_alpha, gs.blend_mode, gs.transfer.clone())

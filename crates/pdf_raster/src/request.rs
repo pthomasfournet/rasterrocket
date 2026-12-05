@@ -158,6 +158,16 @@ pub struct RenderParams {
     /// at 1/2, 1/4 or 1/8 of its size or less at that size, which changes
     /// pixels.
     pub jpeg_draft: JpegDraft,
+    /// Whether the page is wanted as gray.  An opaque page of 8-bit sRGB
+    /// samples, rendered whole by [`render_page_canvas`](crate::render_page_canvas)
+    /// in a session without an output profile or GPU pages, is then painted
+    /// on a canvas of one sample a pixel while every pixel's three sRGB
+    /// samples are equal, and returned as
+    /// [`FinishedCanvas::Gray8`](crate::FinishedCanvas::Gray8), the
+    /// gray ([`rgb_to_gray`](crate::rgb_to_gray)) of the RGB page it would
+    /// otherwise return, when they stay equal; as that RGB page when they
+    /// do not.  Other renders ignore it.
+    pub gray: bool,
 }
 
 /// The colour model a page is rendered in.
@@ -207,6 +217,7 @@ impl RenderParams {
             preserve_black: None,
             color: ColorModel::Rgb,
             jpeg_draft: JpegDraft::Exact,
+            gray: false,
         }
     }
 
@@ -284,6 +295,13 @@ impl RenderParams {
             ColorModel::Rgb => crate::CanvasSamples::Rgb,
         };
         crate::CanvasLayout::new(samples, self.depth, self.transparent_background)
+    }
+
+    /// Want the page as gray (see [`gray`](Self::gray)).
+    #[must_use]
+    pub const fn with_gray(mut self) -> Self {
+        self.gray = true;
+        self
     }
 
     /// Decode JPEG images under `draft` (see [`jpeg_draft`](Self::jpeg_draft)).
