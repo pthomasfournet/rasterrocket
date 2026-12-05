@@ -185,6 +185,10 @@ fn filter_2d(
     }
 }
 
+/// The `2D_INTERLEAVE` procedure described in F.3.3, combined with the `HOR_SR` procedure from
+/// F.3.4 and the `VER_SR` procedure from F.3.5. Rows are interleaved and filtered horizontally
+/// from top to bottom, and the vertical lifting steps follow a few rows behind
+/// ([`VerticalFilter`]).
 #[inline(always)]
 fn filter_2d_inner<S: Simd>(
     simd: S,
@@ -198,8 +202,7 @@ fn filter_2d_inner<S: Simd>(
     let height = decomposition.rect.height() as usize;
 
     // The buffer is sized before the IDWT starts. Its stale contents are
-    // never read: interleaving and the border extension overwrite every
-    // sample of the level.
+    // never read: interleaving overwrites every sample of the level.
     if coefficients.len() < width * height {
         coefficients.resize(width * height, 0.0);
     }
@@ -209,28 +212,12 @@ fn filter_2d_inner<S: Simd>(
         return;
     }
 
-    interleave_and_filter_horizontal(simd, input, coefficients, decomposition, transform, storage);
-    filter_vertical(simd, coefficients, decomposition.rect, transform);
-}
-
-/// The `2D_INTERLEAVE` procedure described in F.3.3, combined with the `HOR_SR` procedure from
-/// F.3.4.
-#[inline(always)]
-fn interleave_and_filter_horizontal<S: Simd>(
-    simd: S,
-    input: IDWTInput<'_>,
-    coefficients: &mut [f32],
-    decomposition: &Decomposition,
-    transform: WaveletTransform,
-    storage: &DecompositionStorage<'_>,
-) {
     let IntRect {
         x0: u0,
         x1: u1,
         y0: v0,
         ..
     } = decomposition.rect;
-    let width = decomposition.rect.width() as usize;
 
     let ll = input.coefficients;
     let [hl, lh, hh] = decomposition
@@ -240,27 +227,20 @@ fn interleave_and_filter_horizontal<S: Simd>(
     // See Figure F.8.
     let num_low = (u1.div_ceil(2) - u0.div_ceil(2)) as usize;
     let num_high = (u1 / 2 - u0 / 2) as usize;
-    let mut filter = HorizontalFilter::new(transform, u0.is_multiple_of(2), num_low, num_high);
+    let mut horizontal = HorizontalFilter::new(transform, u0.is_multiple_of(2), num_low, num_high);
+    let mut vertical = VerticalFilter::new(transform, width, height, v0.is_multiple_of(2));
 
-    let (first_low_row, first_high_row) = if v0.is_multiple_of(2) { (0, 1) } else { (1, 0) };
-    filter.filter_rows(
-        simd,
-        ll,
-        hl,
-        coefficients
-            .chunks_exact_mut(width)
-            .skip(first_low_row)
-            .step_by(2),
-    );
-    filter.filter_rows(
-        simd,
-        lh,
-        hh,
-        coefficients
-            .chunks_exact_mut(width)
-            .skip(first_high_row)
-            .step_by(2),
-    );
+    for y in 0..height {
+        // Row `y` holds row `y / 2` of the vertically low-pass sub bands (LL and HL) or of the
+        // vertically high-pass ones (LH and HH).
+        let row = &mut coefficients[y * width..][..width];
+        if vertical.is_low(y) {
+            horizontal.filter_row(simd, ll, hl, y / 2, row);
+        } else {
+            horizontal.filter_row(simd, lh, hh, y / 2, row);
+        }
+        vertical.push_row(simd, coefficients);
+    }
 }
 
 /// Filters rows with the `1D_SR` procedure from F.3.6 while their low-pass and high-pass samples
@@ -286,30 +266,29 @@ impl HorizontalFilter {
         }
     }
 
+    /// Filters row `v` of the bands `low_band` and `high_band` into `row`.
     #[inline(always)]
-    fn filter_rows<'a, S: Simd>(
+    fn filter_row<S: Simd>(
         &mut self,
         simd: S,
         low_band: &[f32],
         high_band: &[f32],
-        rows: impl Iterator<Item = &'a mut [f32]>,
+        v: usize,
+        row: &mut [f32],
     ) {
-        for (v, row) in rows.enumerate() {
-            self.low[1..=self.num_low]
-                .copy_from_slice(&low_band[v * self.num_low..][..self.num_low]);
-            self.high[1..=self.num_high]
-                .copy_from_slice(&high_band[v * self.num_high..][..self.num_high]);
+        self.low[1..=self.num_low].copy_from_slice(&low_band[v * self.num_low..][..self.num_low]);
+        self.high[1..=self.num_high]
+            .copy_from_slice(&high_band[v * self.num_high..][..self.num_high]);
 
-            filter_1d(simd, self.transform, self);
+        filter_1d(simd, self.transform, self);
 
-            let low = &self.low[1..=self.num_low];
-            let high = &self.high[1..=self.num_high];
+        let low = &self.low[1..=self.num_low];
+        let high = &self.high[1..=self.num_high];
 
-            if self.low_first {
-                interleave_row(simd, low, high, row);
-            } else {
-                interleave_row(simd, high, low, row);
-            }
+        if self.low_first {
+            interleave_row(simd, low, high, row);
+        } else {
+            interleave_row(simd, high, low, row);
         }
     }
 }
@@ -418,160 +397,140 @@ fn interleave_row<S: Simd>(simd: S, first: &[f32], second: &[f32], output: &mut 
     }
 }
 
-/// The `VER_SR` procedure from F.3.5.
-#[inline(always)]
-fn filter_vertical<S: Simd>(
-    simd: S,
-    coefficients: &mut [f32],
-    rect: IntRect,
+/// The `VER_SR` procedure from F.3.5, run on rows as they are filtered horizontally.
+///
+/// A lifting step changes the rows of one parity and reads the two neighbors of each, which the
+/// previous step has finished. Step `s` can therefore lift row `r` once step `s - 1` has finished
+/// the rows up to `r + 1`, and each step follows the previous one by at most a row. Every sample
+/// sees the same operations in the same order as when each step runs over the whole level, but
+/// the rows a step reads were written a few rows earlier.
+struct VerticalFilter {
     transform: WaveletTransform,
-) {
-    let width = rect.width() as usize;
-    let height = rect.height() as usize;
-    let low_first = rect.y0.is_multiple_of(2);
-
-    // Columns filter independently, so the image is processed in strips of
-    // `STRIP` columns: each strip is copied into a contiguous buffer small
-    // enough to stay in cache, all lifting steps run on it, and it is copied
-    // back.  Every sample sees the same operations in the same order as
-    // filtering the whole image row by row, but main memory is read and
-    // written once instead of once per lifting step.
-    const STRIP: usize = 32;
-    if width <= STRIP {
-        let mut filter = VerticalFilter {
-            coefficients,
-            width,
-            height,
-            low_first,
-        };
-        filter_1d(simd, transform, &mut filter);
-        return;
-    }
-
-    let mut strip = vec![0.0f32; STRIP * height];
-    for x0 in (0..width).step_by(STRIP) {
-        let w = STRIP.min(width - x0);
-        let strip = &mut strip[..w * height];
-        for (dst, src) in strip
-            .chunks_exact_mut(w)
-            .zip(coefficients.chunks_exact(width))
-        {
-            dst.copy_from_slice(&src[x0..x0 + w]);
-        }
-        let mut filter = VerticalFilter {
-            coefficients: strip,
-            width: w,
-            height,
-            low_first,
-        };
-        filter_1d(simd, transform, &mut filter);
-        for (src, dst) in strip
-            .chunks_exact(w)
-            .zip(coefficients.chunks_exact_mut(width))
-        {
-            dst[x0..x0 + w].copy_from_slice(src);
-        }
-    }
-}
-
-/// Filters all columns at once with the `1D_SR` procedure from F.3.6, operating on whole rows.
-struct VerticalFilter<'a> {
-    coefficients: &'a mut [f32],
     width: usize,
     height: usize,
     low_first: bool,
+    /// The number of rows filtered horizontally.
+    pushed: usize,
+    /// For each lifting step, the number of leading rows it has finished.
+    finished: [usize; 4],
 }
 
-impl VerticalFilter<'_> {
-    #[inline(always)]
-    fn scale_rows<S: Simd>(&mut self, simd: S, first_row: usize, factor: f32) {
-        for row in self
-            .coefficients
-            .chunks_exact_mut(self.width)
-            .skip(first_row)
-            .step_by(2)
-        {
-            scale(simd, row, factor);
+impl VerticalFilter {
+    fn new(transform: WaveletTransform, width: usize, height: usize, low_first: bool) -> Self {
+        Self {
+            transform,
+            width,
+            height,
+            low_first,
+            pushed: 0,
+            finished: [0; 4],
         }
     }
 
+    /// Whether row `row` holds low-pass samples.
     #[inline(always)]
-    fn lift_rows<S: Simd>(
-        &mut self,
-        simd: S,
-        first_row: usize,
-        f_simd: impl Fn(f32x8<S>, f32x8<S>, f32x8<S>) -> f32x8<S>,
-        f_scalar: impl Fn(f32, f32, f32) -> f32,
-    ) {
+    fn is_low(&self, row: usize) -> bool {
+        row.is_multiple_of(2) == self.low_first
+    }
+
+    /// Takes the next row of `coefficients`, filtered horizontally, and runs every lifting step it
+    /// enables.
+    #[inline(always)]
+    fn push_row<S: Simd>(&mut self, simd: S, coefficients: &mut [f32]) {
         let width = self.width;
         let height = self.height;
+        let y = self.pushed;
+        self.pushed += 1;
 
-        for row in (first_row..height).step_by(2) {
-            // The periodic symmetric extension (F.3.7) mirrors the columns at their first and last
-            // row.
-            let above = if row == 0 { 1 } else { row - 1 };
-            let below = if row == height - 1 {
-                height - 2
-            } else {
-                row + 1
-            };
+        if height == 1 {
+            // F.3.7: a single sample at an odd position is halved.
+            if !self.is_low(0) {
+                scale(simd, coefficients, 0.5);
+            }
+            return;
+        }
 
-            let (rows_before, rest) = self.coefficients.split_at_mut(row * width);
-            let (current, rows_after) = rest.split_at_mut(width);
-            let neighbor = |r: usize| {
-                if r < row {
-                    &rows_before[r * width..][..width]
-                } else {
-                    &rows_after[(r - row - 1) * width..][..width]
+        let num_steps = match self.transform {
+            WaveletTransform::Reversible53 => 2,
+            WaveletTransform::Irreversible97 => {
+                // Steps 1 and 2 of F.3.8.2.
+                let factor = if self.is_low(y) { KAPPA } else { INV_KAPPA };
+                scale(simd, &mut coefficients[y * width..][..width], factor);
+                LIFT_97.len()
+            }
+        };
+
+        let mut ready = self.pushed;
+        for step in 0..num_steps {
+            // Even steps lift the low-pass rows, odd steps the high-pass rows.
+            let lifts_low = step.is_multiple_of(2);
+            let mut row = self.finished[step];
+            while row < ready {
+                if self.is_low(row) == lifts_low {
+                    // The periodic symmetric extension (F.3.7) mirrors the columns at their first
+                    // and last row; any other row waits for the row below it.
+                    if row + 1 == ready && ready < height {
+                        break;
+                    }
+                    let above = if row == 0 { 1 } else { row - 1 };
+                    let below = if row + 1 == height {
+                        height - 2
+                    } else {
+                        row + 1
+                    };
+
+                    let (rows_before, rest) = coefficients.split_at_mut(row * width);
+                    let (current, rows_after) = rest.split_at_mut(width);
+                    let neighbor = |r: usize| {
+                        if r < row {
+                            &rows_before[r * width..][..width]
+                        } else {
+                            &rows_after[(r - row - 1) * width..][..width]
+                        }
+                    };
+
+                    lift_step(
+                        simd,
+                        self.transform,
+                        step,
+                        current,
+                        neighbor(above),
+                        neighbor(below),
+                    );
                 }
-            };
-
-            lift_samples(
-                simd,
-                current,
-                neighbor(above),
-                neighbor(below),
-                &f_simd,
-                &f_scalar,
-            );
+                row += 1;
+            }
+            self.finished[step] = row;
+            ready = row;
         }
     }
 }
 
-impl<S: Simd> Lifting<S> for VerticalFilter<'_> {
-    #[inline(always)]
-    fn num_samples(&self) -> usize {
-        self.height
-    }
-
-    #[inline(always)]
-    fn scale_low(&mut self, simd: S, factor: f32) {
-        self.scale_rows(simd, usize::from(!self.low_first), factor);
-    }
-
-    #[inline(always)]
-    fn scale_high(&mut self, simd: S, factor: f32) {
-        self.scale_rows(simd, usize::from(self.low_first), factor);
-    }
-
-    #[inline(always)]
-    fn lift_low(
-        &mut self,
-        simd: S,
-        f_simd: impl Fn(f32x8<S>, f32x8<S>, f32x8<S>) -> f32x8<S>,
-        f_scalar: impl Fn(f32, f32, f32) -> f32,
-    ) {
-        self.lift_rows(simd, usize::from(!self.low_first), f_simd, f_scalar);
-    }
-
-    #[inline(always)]
-    fn lift_high(
-        &mut self,
-        simd: S,
-        f_simd: impl Fn(f32x8<S>, f32x8<S>, f32x8<S>) -> f32x8<S>,
-        f_scalar: impl Fn(f32, f32, f32) -> f32,
-    ) {
-        self.lift_rows(simd, usize::from(self.low_first), f_simd, f_scalar);
+/// Lifting step `step` of `transform` (F.3.8) on the samples `current`, whose neighbors are
+/// `above` and `below`.
+#[inline(always)]
+fn lift_step<S: Simd>(
+    simd: S,
+    transform: WaveletTransform,
+    step: usize,
+    current: &mut [f32],
+    above: &[f32],
+    below: &[f32],
+) {
+    match transform {
+        WaveletTransform::Reversible53 => {
+            if step == 0 {
+                let (f_simd, f_scalar) = lift_53_low();
+                lift_samples(simd, current, above, below, f_simd, f_scalar);
+            } else {
+                let (f_simd, f_scalar) = lift_53_high();
+                lift_samples(simd, current, above, below, f_simd, f_scalar);
+            }
+        }
+        WaveletTransform::Irreversible97 => {
+            let (f_simd, f_scalar) = lift_97(simd, LIFT_97[step]);
+            lift_samples(simd, current, above, below, f_simd, f_scalar);
+        }
     }
 }
 
@@ -616,83 +575,86 @@ fn filter_1d<S: Simd>(simd: S, transform: WaveletTransform, signal: &mut impl Li
     }
 }
 
-/// The 1D FILTER 5-3R procedure from F.3.8.1.
+/// A lifting step on eight samples and their neighbors: `f(s, left, right)`.
+trait SimdLift<S: Simd>: Fn(f32x8<S>, f32x8<S>, f32x8<S>) -> f32x8<S> {}
+
+impl<S: Simd, F: Fn(f32x8<S>, f32x8<S>, f32x8<S>) -> f32x8<S>> SimdLift<S> for F {}
+
+/// A lifting step on one sample and its neighbors: `f(s, left, right)`.
+trait ScalarLift: Fn(f32, f32, f32) -> f32 {}
+
+impl<F: Fn(f32, f32, f32) -> f32> ScalarLift for F {}
+
+/// Equation (F-5) of the 5-3R filter, on a low-pass sample and its two high-pass neighbors.
 #[inline(always)]
-fn filter_53r<S: Simd>(simd: S, signal: &mut impl Lifting<S>) {
-    // Equation (F-5).
-    signal.lift_low(
-        simd,
+fn lift_53_low<S: Simd>() -> (impl SimdLift<S>, impl ScalarLift) {
+    (
         #[inline(always)]
         |s, left, right| s - ((left + right + 2.0) * 0.25).floor(),
         #[inline(always)]
         |s, left, right| s - math::floor_f32(math::mul_add(left + right, 0.25, 0.5)),
-    );
+    )
+}
 
-    // Equation (F-6).
-    signal.lift_high(
-        simd,
+/// Equation (F-6) of the 5-3R filter, on a high-pass sample and its two low-pass neighbors.
+#[inline(always)]
+fn lift_53_high<S: Simd>() -> (impl SimdLift<S>, impl ScalarLift) {
+    (
         #[inline(always)]
         |s, left, right| s + ((left + right) * 0.5).floor(),
         #[inline(always)]
         |s, left, right| s + math::floor_f32((left + right) * 0.5),
-    );
+    )
+}
+
+// Table F.4.
+const NEG_ALPHA: f32 = 1.586_134_3;
+const NEG_BETA: f32 = 0.052_980_117;
+const NEG_GAMMA: f32 = -0.882_911_1;
+const NEG_DELTA: f32 = -0.443_506_87;
+const KAPPA: f32 = 1.230_174_1;
+const INV_KAPPA: f32 = 1.0 / KAPPA;
+
+/// The factors of steps 3 to 6 of the 9-7I filter (F.3.8.2), in order.
+const LIFT_97: [f32; 4] = [NEG_DELTA, NEG_GAMMA, NEG_BETA, NEG_ALPHA];
+
+/// A lifting step of the 9-7I filter: `s + factor * (left + right)`.
+#[inline(always)]
+fn lift_97<S: Simd>(simd: S, factor: f32) -> (impl SimdLift<S>, impl ScalarLift) {
+    let factor_simd = f32x8::splat(simd, factor);
+    (
+        #[inline(always)]
+        move |s, left, right| (left + right).mul_add(factor_simd, s),
+        #[inline(always)]
+        move |s, left, right| math::mul_add(left + right, factor, s),
+    )
+}
+
+/// The 1D FILTER 5-3R procedure from F.3.8.1.
+#[inline(always)]
+fn filter_53r<S: Simd>(simd: S, signal: &mut impl Lifting<S>) {
+    let (f_simd, f_scalar) = lift_53_low();
+    signal.lift_low(simd, f_simd, f_scalar);
+    let (f_simd, f_scalar) = lift_53_high();
+    signal.lift_high(simd, f_simd, f_scalar);
 }
 
 /// The 1D Filter 9-7I procedure from F.3.8.2.
 #[inline(always)]
 fn filter_97i<S: Simd>(simd: S, signal: &mut impl Lifting<S>) {
-    // Table F.4.
-    const NEG_ALPHA: f32 = 1.586_134_3;
-    const NEG_BETA: f32 = 0.052_980_117;
-    const NEG_GAMMA: f32 = -0.882_911_1;
-    const NEG_DELTA: f32 = -0.443_506_87;
-    const KAPPA: f32 = 1.230_174_1;
-    const INV_KAPPA: f32 = 1.0 / KAPPA;
-
-    let neg_alpha = f32x8::splat(simd, NEG_ALPHA);
-    let neg_beta = f32x8::splat(simd, NEG_BETA);
-    let neg_gamma = f32x8::splat(simd, NEG_GAMMA);
-    let neg_delta = f32x8::splat(simd, NEG_DELTA);
-
     // Step 1 and 2.
     signal.scale_low(simd, KAPPA);
     signal.scale_high(simd, INV_KAPPA);
 
-    // Step 3.
-    signal.lift_low(
-        simd,
-        #[inline(always)]
-        |s, left, right| (left + right).mul_add(neg_delta, s),
-        #[inline(always)]
-        |s, left, right| math::mul_add(left + right, NEG_DELTA, s),
-    );
-
-    // Step 4.
-    signal.lift_high(
-        simd,
-        #[inline(always)]
-        |s, left, right| (left + right).mul_add(neg_gamma, s),
-        #[inline(always)]
-        |s, left, right| math::mul_add(left + right, NEG_GAMMA, s),
-    );
-
-    // Step 5.
-    signal.lift_low(
-        simd,
-        #[inline(always)]
-        |s, left, right| (left + right).mul_add(neg_beta, s),
-        #[inline(always)]
-        |s, left, right| math::mul_add(left + right, NEG_BETA, s),
-    );
-
-    // Step 6.
-    signal.lift_high(
-        simd,
-        #[inline(always)]
-        |s, left, right| (left + right).mul_add(neg_alpha, s),
-        #[inline(always)]
-        |s, left, right| math::mul_add(left + right, NEG_ALPHA, s),
-    );
+    // Steps 3 to 6; the even ones lift the low-pass samples.
+    for (step, factor) in LIFT_97.into_iter().enumerate() {
+        let (f_simd, f_scalar) = lift_97(simd, factor);
+        if step.is_multiple_of(2) {
+            signal.lift_low(simd, f_simd, f_scalar);
+        } else {
+            signal.lift_high(simd, f_simd, f_scalar);
+        }
+    }
 }
 
 #[inline(always)]

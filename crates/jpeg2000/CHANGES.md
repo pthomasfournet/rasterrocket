@@ -102,7 +102,8 @@ byte-identical on the benchmark images and passes the full test suite.
   into a contiguous buffer that stays in cache for all lifting steps, instead
   of running each lifting step over the whole image. Columns filter
   independently, so every sample sees the same operations in the same order.
-  Scan layer 2.13× → 1.81× OpenJPEG's time.
+  Scan layer 2.13× → 1.81× OpenJPEG's time. (Superseded by the line-based
+  IDWT below, which needs no strips.)
 - `mct::apply_inverse`: add the DC level shift of the first three components
   to the inverse-MCT results as they are stored; `apply_sign_shift` then runs
   only on the remaining components. 1.81× → 1.51×.
@@ -217,6 +218,23 @@ bitplane passes are about half the instructions).
   it wrote, so the output is unchanged. Same machine and core, `decode_u8`
   of the 1 152 codestreams once: 489.2 G → 444.3 G user cycles (−9.2 %),
   mean of three alternating runs; checksum unchanged.
+
+## Line-based IDWT
+
+- `j2c/idwt.rs` (`filter_2d_inner`, `VerticalFilter`): each level's rows are
+  interleaved and filtered horizontally from top to bottom, and the vertical
+  lifting steps run behind them as a pipeline: step `s` lifts row `r` once
+  step `s - 1` has finished the rows up to `r + 1`, so every step trails the
+  previous one by at most a row and works on rows still in cache. The level
+  was written whole by the horizontal pass, then read back and rewritten in
+  strips of 32 columns copied through a separate buffer; both the second
+  pass over memory and the strip copies (13 % of the decode's cycles) are
+  gone. Each sample sees the same operations in the same order, and the SIMD
+  and scalar columns are the same, so the output is unchanged. The 5-3R and
+  9-7I step formulas are shared by the horizontal and vertical filters
+  (`lift_53_low`, `lift_53_high`, `lift_97`). Same machine and core,
+  `decode_u8` of the 1 152 codestreams once: 444.0 G → 314.0 G user cycles
+  (−29.3 %), 770 G → 567 G instructions; checksum unchanged.
 
 ## Truncation report
 

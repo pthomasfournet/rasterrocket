@@ -1538,7 +1538,7 @@ files and upstream test suite (`cargo test -p hayro-jpeg2000 --features image`).
 It is not published, not released by `cargo release` (`release = false`), and
 changes are never sent upstream; `crates/jpeg2000/CHANGES.md` lists every
 local change. The local changes cut memory traffic under parallel decoding
-(strip-mined vertical IDWT, fused MCT and level shift, no redundant zeroing or
+(a line-based IDWT, fused MCT and level shift, no redundant zeroing or
 copying) and add `Image::decode_u8`, which fuses the inverse MCT into the
 8-bit output. Each keeps output byte-identical to the vendored baseline.
 The floating-point kernels (9-7 wavelet, irreversible component transform,
