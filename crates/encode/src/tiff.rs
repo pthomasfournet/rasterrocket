@@ -15,6 +15,7 @@
 use std::io::{Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
 
+use flate2::write::ZlibEncoder;
 use hayro_ccitt::{EncodeScheme, Encoder};
 
 use crate::EncodeError;
@@ -243,6 +244,9 @@ pub struct TiffPageEncoder {
     raw: Vec<u8>,
     /// The fax coder of a CCITT page, whose single strip spans the page.
     fax: Option<Encoder>,
+    /// The zlib coder of a Deflate page, reset after each strip: a reset
+    /// coder writes the stream a new one would.
+    deflate: Option<ZlibEncoder<Vec<u8>>>,
     /// Strips compressed and not yet taken.
     strips: Vec<Vec<u8>>,
 }
@@ -327,6 +331,8 @@ impl TiffPageEncoder {
             row_bytes,
             raw: Vec::with_capacity(strip_capacity),
             fax,
+            deflate: (compression == TiffCompression::Deflate)
+                .then(|| ZlibEncoder::new(Vec::new(), flate2::Compression::default())),
             strips: Vec::new(),
         })
     }
@@ -384,7 +390,19 @@ impl TiffPageEncoder {
 
     /// Compress the rows held as the next strip.
     fn seal_strip(&mut self) -> Result<(), EncodeError> {
-        let strip = compress(&self.raw, self.row_bytes, self.meta.compression)?;
+        let strip = match (self.meta.compression, &mut self.deflate) {
+            // The rows are the strip: the buffer is handed over, not copied.
+            (TiffCompression::None, _) => {
+                let capacity = self.raw.capacity();
+                std::mem::replace(&mut self.raw, Vec::with_capacity(capacity))
+            }
+            (TiffCompression::Deflate, Some(deflate)) => {
+                deflate.write_all(&self.raw)?;
+                deflate.try_finish()?;
+                deflate.reset(Vec::new())?
+            }
+            (compression, _) => compress(&self.raw, self.row_bytes, compression),
+        };
         self.strips.push(strip);
         self.raw.clear();
         Ok(())
@@ -711,15 +729,9 @@ fn byte_counts(strips: &[Vec<u8>]) -> Vec<u64> {
 }
 
 /// `bytes`, stored rows of `row_bytes` each, compressed with
-/// `compression`, which is not a CCITT coding.  `PackBits` runs do not
-/// cross a row.
-fn compress(
-    bytes: &[u8],
-    row_bytes: usize,
-    compression: TiffCompression,
-) -> Result<Vec<u8>, EncodeError> {
-    Ok(match compression {
-        TiffCompression::None => bytes.to_vec(),
+/// `compression`, `PackBits` or LZW.  `PackBits` runs do not cross a row.
+fn compress(bytes: &[u8], row_bytes: usize, compression: TiffCompression) -> Vec<u8> {
+    match compression {
         TiffCompression::PackBits => {
             let mut out = Vec::with_capacity(
                 bytes.len() + bytes.len().div_ceil(row_bytes) * row_bytes.div_ceil(128),
@@ -734,16 +746,15 @@ fn compress(
                 .encode(bytes)
                 .expect("every byte is a symbol of an 8-bit LZW alphabet")
         }
-        TiffCompression::Deflate => {
-            let mut encoder =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-            encoder.write_all(bytes)?;
-            encoder.finish()?
+        TiffCompression::None
+        | TiffCompression::Deflate
+        | TiffCompression::Group3 { .. }
+        | TiffCompression::Group4 => {
+            unreachable!(
+                "stored and Deflate strips are sealed by the page encoder, CCITT rows coded as they arrive"
+            )
         }
-        TiffCompression::Group3 { .. } | TiffCompression::Group4 => {
-            unreachable!("a CCITT page is coded row by row as its rows arrive")
-        }
-    })
+    }
 }
 
 /// Append `row` `PackBits`-coded to `out`: runs of 2 to 128 equal bytes as

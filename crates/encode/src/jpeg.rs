@@ -16,7 +16,9 @@ use crate::EncodeError;
 use crate::icc::{self, IccProfile};
 use crate::rows::RowLayout;
 
-use jpeg_encoder::{ColorType, Encoder, PixelDensity, PixelDensityUnit};
+use jpeg_encoder::{
+    ColorType, Encoder, ImageBuffer, JpegColorType, PixelDensity, PixelDensityUnit,
+};
 
 /// How [`write_jpeg`] encodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,9 +111,44 @@ pub fn write_jpeg<P: Pixel<Sample = u8>, W: Write>(
     }
     encoder.set_progressive(options.progressive);
     encoder.set_optimized_huffman_tables(options.optimize);
-    encoder.encode(&crate::live_bytes(bitmap), width, height, color)?;
+    if color == ColorType::Luma {
+        encoder.encode_image(GrayRows {
+            bitmap,
+            width,
+            height,
+        })?;
+    } else {
+        encoder.encode(&crate::live_bytes(bitmap), width, height, color)?;
+    }
     out.flush()?;
     Ok(())
+}
+
+/// The rows of a gray bitmap, handed to the encoder a row at a time from
+/// the bitmap itself.
+struct GrayRows<'a, P: Pixel<Sample = u8>> {
+    bitmap: &'a Bitmap<P>,
+    width: u16,
+    height: u16,
+}
+
+impl<P: Pixel<Sample = u8>> ImageBuffer for GrayRows<'_, P> {
+    fn get_jpeg_color_type(&self) -> JpegColorType {
+        JpegColorType::Luma
+    }
+
+    fn width(&self) -> u16 {
+        self.width
+    }
+
+    fn height(&self) -> u16 {
+        self.height
+    }
+
+    fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
+        let row = self.bitmap.row_bytes(u32::from(y));
+        buffers[0].extend_from_slice(&row[..usize::from(self.width)]);
+    }
 }
 
 /// `(x, y)` dots per inch as a JFIF density: whole dots per inch, each
@@ -458,6 +495,30 @@ mod tests {
             bytes_padded, bytes_tight,
             "multi-row padded vs tight must encode identically"
         );
+    }
+
+    /// A gray bitmap's rows, handed over a row at a time, encode to the
+    /// bytes the encoder writes from the same samples as one tight buffer.
+    #[test]
+    fn gray_rows_encode_as_the_tight_samples() {
+        let (w, h) = (37, 29);
+        let mut padded: Bitmap<Gray8> = Bitmap::new(w, h, 16, false);
+        let mut tight = Vec::new();
+        for y in 0..h {
+            let row: Vec<u8> = (0..w)
+                .map(|x| (x * x + 3 * y * x + 11 * y).to_le_bytes()[0])
+                .collect();
+            padded.row_bytes_mut(y)[..w as usize].copy_from_slice(&row);
+            tight.extend_from_slice(&row);
+        }
+        for quality in [10, 75, 100] {
+            let mut expected = Vec::new();
+            Encoder::new(&mut expected, quality)
+                .encode(&tight, 37, 29, ColorType::Luma)
+                .unwrap();
+            let got = jpeg_gray::<Gray8>(&padded, quality).unwrap();
+            assert_eq!(got, expected, "quality {quality}");
+        }
     }
 
     /// The units and densities of the JFIF `APP0` segment of `jpeg`.
