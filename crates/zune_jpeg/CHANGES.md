@@ -268,6 +268,16 @@ unless the entry says otherwise.
   an unsupported denominator decoding in full; a cut stream's intact rows
   in frame rows at every scale).
 
+- **Eleven-bit Huffman lookahead (output unchanged).** `HUFF_LOOKAHEAD`
+  (`huffman.rs`) is 11 instead of 9, so the lookup tables resolve more
+  codes, and the combined AC table more code-plus-magnitude pairs, in one
+  read. The packed AC entry still fits: code length plus magnitude bits is
+  at most 11 in its four-bit field. Decoded samples are identical
+  (checksums of corpus-07's 162 baseline and corpus-08's 388 progressive
+  JPEGs unchanged; the suite passes). One core, best of the runs: baseline
+  −7.1 % (Ryzen 9 9900X3D), −5.8 % (i7-8700K); progressive +0.7 %
+  and −1.7 %. 12 bits was slower than 11 on the baseline set.
+
 ## Upstream review (9706202c..7fd6c70b)
 
 The 139 upstream commits to the crate after the base were read; the fixes

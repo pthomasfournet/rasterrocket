@@ -15,7 +15,11 @@ use alloc::string::ToString;
 use crate::errors::DecodeErrors;
 
 /// Determines how many bits of lookahead we have for our bitstream decoder.
-pub const HUFF_LOOKAHEAD: u8 = 9;
+///
+/// At 11 bits the code-length field of a combined AC entry (`ac_lookup`:
+/// code length plus magnitude bits, at most this many) still fits its four
+/// bits; a lookup table is 2 048 entries.
+pub const HUFF_LOOKAHEAD: u8 = 11;
 
 /// A struct which contains necessary tables for decoding a JPEG
 /// huffman encoded bitstream
