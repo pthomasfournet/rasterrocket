@@ -8,7 +8,7 @@ use super::codestream::WaveletTransform;
 use super::decode::{DecompositionStorage, TileDecodeContext};
 use super::rect::IntRect;
 use crate::j2c::Header;
-use crate::math::{self, SIMD_WIDTH, Simd, dispatch, f32x8};
+use crate::math::{self, Lanes, SIMD_WIDTH, Simd, dispatch, f32x8, f32x16};
 
 /// The output from performing the IDWT operation.
 pub(crate) struct IDWTOutput {
@@ -292,10 +292,8 @@ impl HorizontalFilter {
                 WaveletTransform::Reversible53 => {
                     low.copy_from_slice(low_band);
                     high.copy_from_slice(high_band);
-                    let (f_simd, f_scalar) = lift_53_low();
-                    self.lift_low(simd, f_simd, f_scalar);
-                    let (f_simd, f_scalar) = lift_53_high();
-                    self.lift_high(simd, f_simd, f_scalar);
+                    self.lift_low(simd, Lift53Low);
+                    self.lift_high(simd, Lift53High);
                 }
                 // The 1D Filter 9-7I procedure from F.3.8.2; steps 1 and 2 scale the samples as
                 // they are copied.
@@ -304,11 +302,10 @@ impl HorizontalFilter {
                     scale_into(simd, high, high_band, INV_KAPPA);
                     // Steps 3 to 6; the even ones lift the low-pass samples.
                     for (step, factor) in LIFT_97.into_iter().enumerate() {
-                        let (f_simd, f_scalar) = lift_97(simd, factor);
                         if step.is_multiple_of(2) {
-                            self.lift_low(simd, f_simd, f_scalar);
+                            self.lift_low(simd, Lift97(factor));
                         } else {
-                            self.lift_high(simd, f_simd, f_scalar);
+                            self.lift_high(simd, Lift97(factor));
                         }
                     }
                 }
@@ -325,34 +322,20 @@ impl HorizontalFilter {
         }
     }
 
-    /// Replaces each low-pass sample `s` with `f(s, left, right)`, where `left` and `right` are
-    /// its neighboring high-pass samples.
+    /// Replaces each low-pass sample `s` with `lift(s, left, right)`, where `left` and `right`
+    /// are its neighboring high-pass samples.
     #[inline(always)]
-    fn lift_low<S: Simd>(&mut self, simd: S, f_simd: impl SimdLift<S>, f_scalar: impl ScalarLift) {
+    fn lift_low<S: Simd>(&mut self, simd: S, lift: impl Lift) {
         let offset = usize::from(self.low_first);
-        lift_band(
-            simd,
-            &mut self.low,
-            &mut self.high,
-            offset,
-            f_simd,
-            f_scalar,
-        );
+        lift_band(simd, &mut self.low, &mut self.high, offset, lift);
     }
 
-    /// Replaces each high-pass sample `s` with `f(s, left, right)`, where `left` and `right` are
-    /// its neighboring low-pass samples.
+    /// Replaces each high-pass sample `s` with `lift(s, left, right)`, where `left` and `right`
+    /// are its neighboring low-pass samples.
     #[inline(always)]
-    fn lift_high<S: Simd>(&mut self, simd: S, f_simd: impl SimdLift<S>, f_scalar: impl ScalarLift) {
+    fn lift_high<S: Simd>(&mut self, simd: S, lift: impl Lift) {
         let offset = usize::from(!self.low_first);
-        lift_band(
-            simd,
-            &mut self.high,
-            &mut self.low,
-            offset,
-            f_simd,
-            f_scalar,
-        );
+        lift_band(simd, &mut self.high, &mut self.low, offset, lift);
     }
 }
 
@@ -365,8 +348,7 @@ fn lift_band<S: Simd>(
     target: &mut [f32],
     source: &mut [f32],
     offset: usize,
-    f_simd: impl Fn(f32x8<S>, f32x8<S>, f32x8<S>) -> f32x8<S>,
-    f_scalar: impl Fn(f32, f32, f32) -> f32,
+    lift: impl Lift,
 ) {
     // The periodic symmetric extension (F.3.7) of a row repeats the edge samples of each band.
     let last = source.len() - 1;
@@ -378,7 +360,7 @@ fn lift_band<S: Simd>(
     let left = &source[1 - offset..][..len];
     let right = &source[2 - offset..][..len];
 
-    lift_samples(simd, target, left, right, f_simd, f_scalar);
+    lift_samples(simd, target, left, right, lift);
 }
 
 #[inline(always)]
@@ -530,50 +512,54 @@ fn lift_step<S: Simd>(
     match transform {
         WaveletTransform::Reversible53 => {
             if step == 0 {
-                let (f_simd, f_scalar) = lift_53_low();
-                lift_samples(simd, current, above, below, f_simd, f_scalar);
+                lift_samples(simd, current, above, below, Lift53Low);
             } else {
-                let (f_simd, f_scalar) = lift_53_high();
-                lift_samples(simd, current, above, below, f_simd, f_scalar);
+                lift_samples(simd, current, above, below, Lift53High);
             }
         }
         WaveletTransform::Irreversible97 => {
-            let (f_simd, f_scalar) = lift_97(simd, LIFT_97[step]);
-            lift_samples(simd, current, above, below, f_simd, f_scalar);
+            lift_samples(simd, current, above, below, Lift97(LIFT_97[step]));
         }
     }
 }
 
-/// A lifting step on eight samples and their neighbors: `f(s, left, right)`.
-trait SimdLift<S: Simd>: Fn(f32x8<S>, f32x8<S>, f32x8<S>) -> f32x8<S> {}
+/// A lifting step: `lift(s, left, right)` on a sample `s` and its two neighbors.
+trait Lift: Copy {
+    fn lanes<S: Simd, V: Lanes<S>>(self, simd: S, s: V, left: V, right: V) -> V;
 
-impl<S: Simd, F: Fn(f32x8<S>, f32x8<S>, f32x8<S>) -> f32x8<S>> SimdLift<S> for F {}
-
-/// A lifting step on one sample and its neighbors: `f(s, left, right)`.
-trait ScalarLift: Fn(f32, f32, f32) -> f32 {}
-
-impl<F: Fn(f32, f32, f32) -> f32> ScalarLift for F {}
+    fn scalar(self, s: f32, left: f32, right: f32) -> f32;
+}
 
 /// Equation (F-5) of the 5-3R filter, on a low-pass sample and its two high-pass neighbors.
-#[inline(always)]
-fn lift_53_low<S: Simd>() -> (impl SimdLift<S>, impl ScalarLift) {
-    (
-        #[inline(always)]
-        |s, left, right| s - ((left + right + 2.0) * 0.25).floor(),
-        #[inline(always)]
-        |s, left, right| s - math::floor_f32(math::mul_add(left + right, 0.25, 0.5)),
-    )
+#[derive(Clone, Copy)]
+struct Lift53Low;
+
+impl Lift for Lift53Low {
+    #[inline(always)]
+    fn lanes<S: Simd, V: Lanes<S>>(self, _simd: S, s: V, left: V, right: V) -> V {
+        s - ((left + right + 2.0) * 0.25).floor()
+    }
+
+    #[inline(always)]
+    fn scalar(self, s: f32, left: f32, right: f32) -> f32 {
+        s - math::floor_f32(math::mul_add(left + right, 0.25, 0.5))
+    }
 }
 
 /// Equation (F-6) of the 5-3R filter, on a high-pass sample and its two low-pass neighbors.
-#[inline(always)]
-fn lift_53_high<S: Simd>() -> (impl SimdLift<S>, impl ScalarLift) {
-    (
-        #[inline(always)]
-        |s, left, right| s + ((left + right) * 0.5).floor(),
-        #[inline(always)]
-        |s, left, right| s + math::floor_f32((left + right) * 0.5),
-    )
+#[derive(Clone, Copy)]
+struct Lift53High;
+
+impl Lift for Lift53High {
+    #[inline(always)]
+    fn lanes<S: Simd, V: Lanes<S>>(self, _simd: S, s: V, left: V, right: V) -> V {
+        s + ((left + right) * 0.5).floor()
+    }
+
+    #[inline(always)]
+    fn scalar(self, s: f32, left: f32, right: f32) -> f32 {
+        s + math::floor_f32((left + right) * 0.5)
+    }
 }
 
 // Table F.4.
@@ -588,40 +574,79 @@ const INV_KAPPA: f32 = 1.0 / KAPPA;
 const LIFT_97: [f32; 4] = [NEG_DELTA, NEG_GAMMA, NEG_BETA, NEG_ALPHA];
 
 /// A lifting step of the 9-7I filter: `s + factor * (left + right)`.
-#[inline(always)]
-fn lift_97<S: Simd>(simd: S, factor: f32) -> (impl SimdLift<S>, impl ScalarLift) {
-    let factor_simd = f32x8::splat(simd, factor);
-    (
-        #[inline(always)]
-        move |s, left, right| (left + right).mul_add(factor_simd, s),
-        #[inline(always)]
-        move |s, left, right| math::mul_add(left + right, factor, s),
-    )
+#[derive(Clone, Copy)]
+struct Lift97(f32);
+
+impl Lift for Lift97 {
+    #[inline(always)]
+    fn lanes<S: Simd, V: Lanes<S>>(self, simd: S, s: V, left: V, right: V) -> V {
+        (left + right).mul_add(V::splat(simd, self.0), s)
+    }
+
+    #[inline(always)]
+    fn scalar(self, s: f32, left: f32, right: f32) -> f32 {
+        math::mul_add(left + right, self.0, s)
+    }
 }
 
+/// Replaces each sample of `target` with `lift(target, left, right)`: sixteen at a time where
+/// sixteen lanes fill one register (split over two registers they are slower than eight), then
+/// eight, then one by one, so the columns left to the scalar formula are those an eight-lane
+/// loop leaves.
 #[inline(always)]
 fn lift_samples<S: Simd>(
     simd: S,
     target: &mut [f32],
     left: &[f32],
     right: &[f32],
-    f_simd: impl Fn(f32x8<S>, f32x8<S>, f32x8<S>) -> f32x8<S>,
-    f_scalar: impl Fn(f32, f32, f32) -> f32,
+    lift: impl Lift,
 ) {
-    let (target_chunks, target_rest) = target.as_chunks_mut::<SIMD_WIDTH>();
-    let (left_chunks, left_rest) = left.as_chunks::<SIMD_WIDTH>();
-    let (right_chunks, right_rest) = right.as_chunks::<SIMD_WIDTH>();
+    let done = if math::f32_lanes::<S>() >= 16 {
+        lift_lanes::<S, f32x16<S>, 16>(simd, target, left, right, lift)
+    } else {
+        0
+    };
+    let done = done
+        + lift_lanes::<S, f32x8<S>, SIMD_WIDTH>(
+            simd,
+            &mut target[done..],
+            &left[done..],
+            &right[done..],
+            lift,
+        );
+
+    for ((t, l), r) in target[done..]
+        .iter_mut()
+        .zip(&left[done..])
+        .zip(&right[done..])
+    {
+        *t = lift.scalar(*t, *l, *r);
+    }
+}
+
+/// [`lift_samples`] on the leading whole chunks of `N` samples, with vectors of `N` lanes.
+/// Returns the number of samples lifted.
+#[inline(always)]
+fn lift_lanes<S: Simd, V: Lanes<S>, const N: usize>(
+    simd: S,
+    target: &mut [f32],
+    left: &[f32],
+    right: &[f32],
+    lift: impl Lift,
+) -> usize {
+    debug_assert_eq!(N, V::LANES);
+    let (target_chunks, _) = target.as_chunks_mut::<N>();
+    let (left_chunks, _) = left.as_chunks::<N>();
+    let (right_chunks, _) = right.as_chunks::<N>();
 
     for ((t, l), r) in target_chunks.iter_mut().zip(left_chunks).zip(right_chunks) {
-        let s = f32x8::from_slice(simd, t);
-        let l = f32x8::from_slice(simd, l);
-        let r = f32x8::from_slice(simd, r);
-        f_simd(s, l, r).store(t);
+        let s = V::from_slice(simd, t);
+        let l = V::from_slice(simd, l);
+        let r = V::from_slice(simd, r);
+        lift.lanes(simd, s, l, r).store(t);
     }
 
-    for ((t, l), r) in target_rest.iter_mut().zip(left_rest).zip(right_rest) {
-        *t = f_scalar(*t, *l, *r);
-    }
+    target_chunks.len() * N
 }
 
 #[inline(always)]

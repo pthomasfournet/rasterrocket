@@ -257,6 +257,20 @@ bitplane passes are about half the instructions).
   bench: 304.5 G → 281.9 G user cycles (−7.4 %), 561 G → 475 G
   instructions; checksum unchanged.
 
+## Sixteen-lane lifting at the AVX-512 level
+
+- `math.rs` (`Lanes`, `f32x16`, `f32_lanes`), `j2c/idwt.rs` (`Lift`,
+  `lift_samples`): the wavelet lifting steps are written once over a `Lanes`
+  trait that `f32x8` and a new `f32x16` implement (the scalar fallback has
+  its own `f32x16`). Where sixteen `f32` lanes fill one register (the
+  AVX-512 level), each row is lifted sixteen samples at a time, then eight,
+  then one by one; elsewhere eight, then one. The columns that take the
+  scalar formula are those an eight-lane loop leaves, and the products are
+  rounded before the sum at every width, so the output is unchanged. Split
+  over two AVX2 registers, sixteen lanes were 1.1 % slower, hence the gate.
+  Same bench, Ryzen 9 9900X3D, one core: 180.9 G → 177.1 G user cycles
+  (−2.1 %); i7-8700K (AVX2) unchanged; checksum unchanged.
+
 ## Truncation report
 
 - `j2c/tile.rs`, `j2c/decode.rs`: `DecoderContext::completeness` reports,
