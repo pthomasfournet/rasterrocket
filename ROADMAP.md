@@ -3006,10 +3006,51 @@ derived from it for vertical forms.
 
 ---
 
+## Phase 15 — Video capture as a page input (planned)
+
+**Status: planned (added 2026-12-19); nothing is built.**
+
+A third page source beside PDF and comic archives: the pages a device shows
+on its HDMI or DisplayPort output, read from a capture card and delivered as
+the same `RenderedPage` stream, so every output format and the OCR
+preparation steps apply unchanged.
+
+**Scope.**
+
+- *Source.* A capture card presented by the OS as a video device; on Linux a
+  V4L2 device, which is the first target. HDMI and DisplayPort differ only in
+  the hardware: a DisplayPort output reaches an HDMI card through an adapter
+  (single-stream outputs only), or a card with a DisplayPort input. Windows
+  and macOS capture interfaces come after Linux.
+- *Unprotected signals only.* A source that asserts HDCP is not captured, and
+  no key handling or decryption is in scope.
+- *Pixel format.* RGB or 4:4:4 where the card offers it; 4:2:2 and MJPEG
+  modes are accepted with a warning, since sub-sampled chroma blurs coloured
+  text edges.
+- *Page detection.* Frames are already pixels, so the work is choosing them:
+  a page is a frame that has held steady, a page turn is a large change
+  between steady frames, and a steady frame equal to the last page is
+  dropped.
+- *Cleanup.* Crop to the content area with the existing
+  `rasterrocket-camera` stages; rectify and dewarp do not apply to a flat
+  signal.
+- *Resolution.* Bounded by the source's output mode (1080p or 4K), which
+  `RenderedPage::dpi` cannot describe from the signal alone; the caller
+  states the resolution or it is reported as unknown.
+
+**Open decisions.** A crate of its own (`crates/capture`) against an
+extension of the comic crate's page stream; how a capture ends (a page
+count, a time without change, or a signal from the caller); and whether the
+CLI drives the page turns of the source or only watches.
+
+**Untested:** everything; no capture card is on a test box yet.
+
+---
+
 ## Current status (2026-11-19)
 
 Every **phase** is shipped or deferred by deliberate decision, apart from the
-Phase 13 above, of which Windows PDF pass-through and fax are still to do; Phase 14 shipped in v2.1.0.
+Phase 13 above, of which Windows PDF pass-through and fax are still to do, and the planned Phase 15 (video capture input, not started); Phase 14 shipped in v2.1.0.
 
 **Released in v2.1.0 (2026-11-04), since v2.0.0 (2026-10-31):** Phase 13's fax output,
 `--print` through CUPS and `--jpeg` / `--jpegopt`, Phase 14's text shaping, the font-substitution
