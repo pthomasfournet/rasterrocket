@@ -24,6 +24,13 @@ use crate::errors::DecodeErrors;
 use crate::huffman::HuffmanTable;
 use crate::misc::{SOFMarkers, UN_ZIGZAG};
 
+/// The number of chunks an ICC profile can be split into: a chunk's number
+/// and the count are one byte each.
+const MAX_ICC_CHUNKS: usize = 255;
+
+/// The most memory extended XMP segments may take, in bytes.
+const MAX_METADATA_BYTES: usize = 1 << 24;
+
 ///**B.2.4.2 Huffman table-specification syntax**
 #[allow(clippy::similar_names, clippy::cast_sign_loss)]
 pub(crate) fn parse_huffman<T: ZByteReaderTrait>(
@@ -552,16 +559,9 @@ pub(crate) fn parse_app14<T: ZByteReaderTrait>(
         // skip version, flags0 and flags1
         decoder.stream.skip(5)?;
         // get color transform
-        let transform = decoder.stream.read_u8();
-        // https://exiftool.org/TagNames/JPEG.html#Adobe
-        match transform {
-            0..=2 => decoder.adobe_transform = Some(transform),
-            _ => {
-                return Err(DecodeErrors::Format(format!(
-                    "Unknown Adobe colorspace {transform}"
-                )))
-            }
-        }
+        // Any value is kept: `resolve_input_colorspace` decides what one
+        // other than 0, 1 and 2 stands for.
+        decoder.adobe_transform = Some(decoder.stream.read_u8());
         // length   = 2
         // adobe id = 6
         // version =  5
@@ -649,12 +649,22 @@ pub(crate) fn parse_app1<T: ZByteReaderTrait>(
             .peek_at(EXTENDED_XMP_HEADER_SIZE, length - EXTENDED_XMP_HEADER_SIZE)?
             .to_vec();
 
-        decoder.extended_xmp_segments.push(ExtendedXmpSegment {
-            offset,
-            total_size,
-            guid,
-            data,
-        });
+        // A segment is counted with its record and GUID, so that an empty
+        // one counts too.
+        let bytes = decoder.extended_xmp_bytes + data.len();
+        let records = (decoder.extended_xmp_segments.len() + 1)
+            * (core::mem::size_of::<ExtendedXmpSegment>() + EXTENDED_XMP_GUID_SIZE);
+        if bytes + records > MAX_METADATA_BYTES {
+            warn!("Extended XMP over the metadata limit, segment skipped");
+        } else {
+            decoder.extended_xmp_bytes = bytes;
+            decoder.extended_xmp_segments.push(ExtendedXmpSegment {
+                offset,
+                total_size,
+                guid,
+                data,
+            });
+        }
     } else {
         warn!("Unknown format for APP1 tag, skipping");
     }
@@ -694,7 +704,11 @@ pub(crate) fn parse_app2<T: ZByteReaderTrait>(
             num_markers,
             data,
         };
-        decoder.icc_data.push(icc_chunk);
+        if decoder.icc_data.len() < MAX_ICC_CHUNKS {
+            decoder.icc_data.push(icc_chunk);
+        } else {
+            warn!("ICC chunk past the {MAX_ICC_CHUNKS} a profile can have, skipped");
+        }
     } else if length > HDR_META.len() && decoder.stream.peek_at(0, HDR_META.len())? == HDR_META {
         length = length.saturating_sub(HDR_META.len());
         decoder.stream.skip(HDR_META.len())?;
@@ -709,10 +723,7 @@ pub(crate) fn parse_app2<T: ZByteReaderTrait>(
                 let _ = decoder.stream.get_u16_be();
                 let _ = decoder.stream.get_u16_be();
                 length -= 4;
-                decoder
-                    .info
-                    .gain_map_info
-                    .push(GainMapInfo { data: Vec::new() });
+                keep_first_gain_map(decoder, Vec::new());
             }
             n if n > 4 => {
                 // If there is perhaps useful gain map info
@@ -722,7 +733,7 @@ pub(crate) fn parse_app2<T: ZByteReaderTrait>(
                 length -= data.len();
                 decoder.stream.skip(data.len())?;
 
-                decoder.info.gain_map_info.push(GainMapInfo { data });
+                keep_first_gain_map(decoder, data);
             }
             _ => {}
         }
@@ -744,6 +755,15 @@ pub(crate) fn parse_app2<T: ZByteReaderTrait>(
     decoder.stream.skip(length)?;
 
     Ok(())
+}
+
+/// Keeps the gain map metadata of the first segment that has any.
+fn keep_first_gain_map<T: ZByteReaderTrait>(decoder: &mut JpegDecoder<T>, data: Vec<u8>) {
+    if decoder.info.gain_map_info.is_empty() {
+        decoder.info.gain_map_info.push(GainMapInfo { data });
+    } else {
+        warn!("Extra gain map metadata segment, skipped");
+    }
 }
 
 /// Small utility function to print Un-zig-zagged quantization tables

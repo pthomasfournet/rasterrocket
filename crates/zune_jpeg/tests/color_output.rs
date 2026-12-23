@@ -256,3 +256,47 @@ fn cmyk_rgba_is_rgb_with_opaque_alpha() {
 fn ycck_rgba_is_rgb_with_opaque_alpha() {
     four_components_rgba(2, ColorSpace::YCCK);
 }
+
+/// The 16 × 16 image with one scan per component, without its third
+/// component.
+fn two_components() -> Vec<u8> {
+    let data = include_bytes!("images/tiny_non_interleaved_444.jpg");
+    let find = |marker: [u8; 2], from: usize| {
+        from + data[from..]
+            .windows(2)
+            .position(|m| m == marker)
+            .expect("the marker")
+    };
+    let sof = find([0xFF, 0xC0], 0);
+    let mut third_sos = 0;
+    for _ in 0..3 {
+        third_sos = find([0xFF, 0xDA], third_sos + 1);
+    }
+    let mut out = data[..sof].to_vec();
+    out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0E]);
+    out.extend_from_slice(&data[sof + 4..sof + 9]);
+    out.push(2);
+    out.extend_from_slice(&data[sof + 10..sof + 16]);
+    out.extend_from_slice(&data[sof + 19..third_sos]);
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    out
+}
+
+/// Two components decode to an output of two channels and no other.
+#[test]
+fn two_components_need_a_two_channel_output() {
+    let data = two_components();
+    let two_bands = ColorSpace::MultiBand(core::num::NonZeroU32::new(2).unwrap());
+    for out in [ColorSpace::LumaA, two_bands] {
+        let (pixels, _) = decode(&data, out);
+        assert_eq!(pixels.len(), 16 * 16 * 2);
+        assert!(pixels.iter().any(|&b| b != 0));
+    }
+    for out in [ColorSpace::RGB, ColorSpace::RGBA, ColorSpace::Luma] {
+        let options = DecoderOptions::default().jpeg_set_out_colorspace(out);
+        let error = JpegDecoder::new_with_options(ZCursor::new(&data), options)
+            .decode()
+            .unwrap_err();
+        assert!(matches!(error, DecodeErrors::Format(_)), "{error:?}");
+    }
+}

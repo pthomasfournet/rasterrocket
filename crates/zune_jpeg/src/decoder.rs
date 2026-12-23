@@ -199,6 +199,8 @@ pub struct JpegDecoder<T> {
     pub(crate) coefficient_precision: [[u8; 64]; MAX_COMPONENTS],
     /// Extended XMP segments
     pub(crate) extended_xmp_segments: Vec<ExtendedXmpSegment>,
+    /// The bytes of data in `extended_xmp_segments`.
+    pub(crate) extended_xmp_bytes: usize,
     /// The largest number of bytes the coefficients of a frame buffered
     /// whole may take; see [`Self::set_max_coefficient_bytes`].
     pub(crate) max_coefficient_bytes: usize,
@@ -273,6 +275,7 @@ where
             components_coded: 0,
             coefficient_precision: [[u8::MAX; 64]; MAX_COMPONENTS],
             extended_xmp_segments: vec![],
+            extended_xmp_bytes: 0,
             max_coefficient_bytes: usize::MAX,
         }
     }
@@ -503,23 +506,30 @@ where
         }
         Ok(lens.map(|len| vec![0; len]))
     }
+    /// Assembles the extended XMP segments once they hold as many bytes as
+    /// they declare.  They are examined then and dropped, complete or not,
+    /// so that the work is linear in their number.
     #[allow(clippy::cast_possible_truncation)]
     fn reassemble_extended_xmp(&mut self) {
-        if self.extended_xmp_segments.is_empty() {
+        let Some(first) = self.extended_xmp_segments.first() else {
+            return;
+        };
+        if self.extended_xmp_bytes < first.total_size as usize {
             return;
         }
+        let mut segments = core::mem::take(&mut self.extended_xmp_segments);
+        self.extended_xmp_bytes = 0;
 
         // Sort by offset
-        self.extended_xmp_segments.sort_by_key(|a| a.offset);
+        segments.sort_unstable_by_key(|a| a.offset);
 
-        let guid = &self.extended_xmp_segments[0].guid;
-        let total_size = self.extended_xmp_segments[0].total_size;
+        let guid = &segments[0].guid;
+        let total_size = segments[0].total_size;
 
         // Check for consistency
-        for segment in &self.extended_xmp_segments {
+        for segment in &segments {
             if &segment.guid != guid || segment.total_size != total_size {
                 error!("Inconsistent Extended XMP segments");
-                self.extended_xmp_segments.clear();
                 return;
             }
         }
@@ -527,7 +537,7 @@ where
         let mut rolling_offset = 0;
         let mut complete = true;
 
-        for segment in &self.extended_xmp_segments {
+        for segment in &segments {
             if segment.offset != rolling_offset {
                 // Gap or overlap
                 complete = false;
@@ -538,17 +548,14 @@ where
 
         if complete && rolling_offset == total_size {
             let mut result = Vec::with_capacity(total_size as usize);
-            for segment in &self.extended_xmp_segments {
+            for segment in &segments {
                 result.extend_from_slice(&segment.data);
             }
             self.info.extended_xmp = Some(result);
             self.info.extended_xmp_guid = Some(guid.clone());
-            self.extended_xmp_segments.clear();
-        } else if rolling_offset > total_size {
-            error!("Extended XMP overflow");
-            self.extended_xmp_segments.clear();
+        } else {
+            error!("Extended XMP segments overlap or leave gaps");
         }
-        // Else: Incomplete, wait for more.
     }
     /// Decode Decoder headers
     ///
@@ -725,7 +732,7 @@ where
             }
             // Start of Frame Segments not supported
             Marker::SOF(v) => {
-                let feature = UnsupportedSchemes::from_int(v);
+                let feature = UnsupportedSchemes::from_int(0xC0 | v);
 
                 if let Some(feature) = feature {
                     return Err(DecodeErrors::Unsupported(feature));
@@ -856,7 +863,7 @@ where
         }
         let num_markers = self.icc_data.len();
 
-        if num_markers == 0 || num_markers >= 255 {
+        if num_markers == 0 || num_markers > 255 {
             return None;
         }
         // check validity
@@ -1284,7 +1291,7 @@ pub struct ImageInfo {
     /// Number of components
     pub components: u8,
     /// Gain Map information, useful for
-    /// UHDR images
+    /// UHDR images; that of the first segment that has any
     pub gain_map_info: Vec<GainMapInfo>,
     /// Multi picture information, useful for
     /// UHDR images

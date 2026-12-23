@@ -94,12 +94,12 @@ pub(crate) fn color_convert(
         (ColorSpace::CMYK, ColorSpace::RGBA) => {
             color_convert_cymk_to_rgb::<4>(unprocessed, width, padded_width, output);
         }
-        (ColorSpace::MultiBand(n), _) => {
-            if n.get() != 2 {
-                return Err(DecodeErrors::Format(format!(
-                    "Unknown multiband sample ({n}), please share sample"
-                )));
-            }
+        (ColorSpace::MultiBand(n), _) if n.get() != 2 => {
+            return Err(DecodeErrors::Format(format!(
+                "Unknown multiband sample ({n}), please share sample"
+            )));
+        }
+        (ColorSpace::MultiBand(n), to) if to.num_components() == 2 => {
             copy_removing_padding_generic(
                 unprocessed,
                 width,

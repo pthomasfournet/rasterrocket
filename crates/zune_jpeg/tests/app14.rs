@@ -225,7 +225,7 @@ fn single_component_is_luma_with_any_app14_transform() {
         .decode()
         .unwrap();
 
-    for transform in 0..=2 {
+    for transform in [0, 1, 2, 255] {
         let before_sof = with_adobe_transform(gray, transform);
         let after_sof = app14_after_sof(&before_sof);
         for (order, data) in [("before SOF", before_sof), ("after SOF", after_sof)] {
@@ -267,7 +267,7 @@ fn transform_one_is_ycbcr_and_transform_two_is_ycck() {
 fn jfif_overrides_app14_and_app14_overrides_component_ids() {
     let jfif = include_bytes!("images/app14/baseline_ycbcr.jpg");
     let expected = JpegDecoder::new(ZCursor::new(jfif)).decode().unwrap();
-    for transform in 0..=2 {
+    for transform in [0, 1, 2, 255] {
         let data = with_adobe_transform(jfif, transform);
         for strict in [false, true] {
             let options = DecoderOptions::default().set_strict_mode(strict);
@@ -294,7 +294,7 @@ fn jfif_overrides_app14_and_app14_overrides_component_ids() {
     assert_eq!(decoder.input_colorspace(), Some(ColorSpace::YCbCr));
 }
 
-/// A transform that does not fit the component count is taken as YCCK for
+/// A transform that is unknown or does not fit the component count is taken as YCCK for
 /// four components and YCbCr for three, as libjpeg-turbo assumes.
 #[test]
 fn unexpected_transform_is_ycbcr_or_ycck() {
@@ -303,7 +303,9 @@ fn unexpected_transform_is_ycbcr_or_ycck() {
 
     for (data, unexpected, assumed, colorspace) in [
         (four.as_slice(), 1, 2, ColorSpace::YCCK),
+        (four.as_slice(), 255, 2, ColorSpace::YCCK),
         (three.as_slice(), 2, 1, ColorSpace::YCbCr),
+        (three.as_slice(), 255, 1, ColorSpace::YCbCr),
     ] {
         let expected = JpegDecoder::new(ZCursor::new(&with_adobe_transform(data, assumed)))
             .decode()
