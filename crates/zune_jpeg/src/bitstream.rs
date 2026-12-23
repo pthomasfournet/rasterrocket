@@ -83,20 +83,16 @@ macro_rules! decode_huff {
             }
 
             if code_length == 17{
-                // symbol could not be decoded.
-                //
-                // We may think, lets fake zeroes, noo
-                // panic, because Huffman codes are sensitive, probably everything
-                // after this will be corrupt, so no need to continue.
-                // panic!("Bad Huffman code length");
-                return Err(DecodeErrors::Format(format!("Bad Huffman Code 0x{:X}, corrupt JPEG",$symbol)))
+                // No code matches: an error, or 17 bits read as a zero symbol.
+                ($stream).invalid_code($symbol)?;
+                $symbol = 0;
+            } else {
+                $symbol >>= (16-code_length);
+                ($symbol) = i32::from(
+                    ($table).values
+                        [(($symbol + ($table).offset[code_length as usize]) & 0xFF) as usize],
+                );
             }
-
-            $symbol >>= (16-code_length);
-            ($symbol) = i32::from(
-                ($table).values
-                    [(($symbol + ($table).offset[code_length as usize]) & 0xFF) as usize],
-            );
         }
         if code_length> i32::from(($stream).bits_left){
             return Err(DecodeErrors::Format(format!("Code length {code_length}  more than bits left {}",($stream).bits_left)))
@@ -105,6 +101,9 @@ macro_rules! decode_huff {
         ($stream).drop_bits(code_length as u8);
     };
 }
+
+/// The error of a strict decode whose scan stops at a marker too early.
+pub(crate) const PREMATURE_MARKER: &str = "Premature marker in JPEG scan";
 
 /// A common `BitStream` interface abstracting both Huffman and Arithmetic bitstream decoding
 pub(crate) trait BitStream {
@@ -214,9 +213,20 @@ pub(crate) trait BitStream {
     /// Did we find a marker(RST/EOF) during decoding?
     fn marker(&mut self) -> &mut Option<Marker>;
 
+    /// Whether the data ran out before the last block that was decoded, in
+    /// a decode that carries on: every block up to the next restart marker
+    /// is missing.
+    fn data_missing(&self) -> bool {
+        false
+    }
+
+    /// Drops the bits read ahead of a restart boundary at which the stream
+    /// has no restart marker; they belong to no block.
+    fn discard_buffered_bits(&mut self) {}
+
     fn eob_run(&mut self) -> &mut i32;
 
-    /// Tell us the bits left the two buffer
+    /// The bits of the stream left in the buffer, made-up ones not counted.
     fn bits_left(&self) -> u8;
 
     /// Whether a marker with no bits left means the entropy-coded data is
@@ -267,9 +277,51 @@ pub(crate) struct BitStreamHuffman {
     data_short:          bool,
     /// See [`BitStream::set_strict`].
     strict:              bool,
+    /// Whether damaged data is decoded as libjpeg does, for a sequential
+    /// frame in a decode that is not strict: an invalid code is a zero
+    /// symbol, and data that ends early is followed by zero bits.
+    recovers:            bool,
 }
 
 impl BitStreamHuffman {
+    /// Appends 32 zero bits that are not in the stream, counted as such.
+    /// The buffer holds fewer than 32 bits.
+    #[inline]
+    fn append_fill_bits(&mut self) {
+        self.buffer <<= 32;
+        self.bits_left += 32;
+        self.fill_bits += 32;
+        self.aligned_buffer = self.buffer << (64 - self.bits_left);
+    }
+
+    /// Acts on 16 bits that begin no code of the table: an error unless the
+    /// decode recovers, which takes 17 bits as a zero symbol (a DC
+    /// difference of zero, the end of a block) and counts the data as
+    /// damaged.
+    #[cold]
+    fn invalid_code(&mut self, bits: i32) -> Result<(), DecodeErrors> {
+        if !self.recovers {
+            return Err(DecodeErrors::Format(format!(
+                "Bad Huffman Code 0x{bits:X}, corrupt JPEG"
+            )));
+        }
+        self.data_short = true;
+        Ok(())
+    }
+
+    /// Whether the scan has no bit left for the block about to be decoded,
+    /// which is an error in a strict decode.
+    #[inline(always)]
+    fn check_data_left(&self) -> Result<(), DecodeErrors> {
+        if self.strict
+            && u64::from(self.bits_left) <= self.fill_bits
+            && (self.marker.is_some() || self.seen_eoi)
+        {
+            return Err(DecodeErrors::FormatStatic(PREMATURE_MARKER));
+        }
+        Ok(())
+    }
+
     /// The zig-zag position of an AC coefficient whose run ends at `pos`.
     /// A run that ends past the last coefficient of the block is malformed:
     /// a strict decode fails, any other puts the coefficient on the last
@@ -370,6 +422,9 @@ impl BitStreamHuffman {
                 self.bits_left += 8;
                 self.fill_bits += 8;
                 self.aligned_buffer = self.buffer << (64 - self.bits_left);
+            }
+            if self.recovers && self.bits_left < 32 {
+                self.append_fill_bits();
             }
             return Ok(false);
         }
@@ -586,6 +641,7 @@ impl BitStream for BitStreamHuffman {
             fill_bits:           0,
             data_short:          false,
             strict:              false,
+            recovers:            true,
         }
     }
 
@@ -608,11 +664,13 @@ impl BitStream for BitStreamHuffman {
             fill_bits:           0,
             data_short:          false,
             strict:              false,
+            recovers:            false,
         }
     }
 
     fn set_strict(&mut self, strict: bool) {
         self.strict = strict;
+        self.recovers &= !strict;
     }
 
     #[inline(always)]
@@ -633,7 +691,23 @@ impl BitStream for BitStreamHuffman {
     }
     #[inline(always)]
     fn bits_left(&self) -> u8 {
-        self.bits_left
+        u64::from(self.bits_left).saturating_sub(self.fill_bits) as u8
+    }
+
+    #[inline(always)]
+    fn data_missing(&self) -> bool {
+        self.recovers && self.fill_bits > u64::from(self.bits_left)
+    }
+
+    fn discard_buffered_bits(&mut self) {
+        // Once made-up bits are read, no other is left, and the count of
+        // them tells that the data is missing.
+        if self.fill_bits <= u64::from(self.bits_left) {
+            self.fill_bits = 0;
+            self.bits_left = 0;
+            self.buffer = 0;
+            self.aligned_buffer = 0;
+        }
     }
 
     #[inline(always)]
@@ -705,6 +779,11 @@ impl BitStream for BitStreamHuffman {
                                 self.fill_bits += 8;
                                 self.aligned_buffer = self.buffer << (64 - self.bits_left);
                             }
+                            // A symbol finds the bits it reads after the
+                            // marker too.
+                            if self.recovers && self.bits_left < 32 {
+                                self.append_fill_bits();
+                            }
 
                             return Ok(false);
                         }
@@ -725,10 +804,7 @@ impl BitStream for BitStreamHuffman {
                 // 0xFF fill bytes, which leaves no telling what the buffer
                 // holds.
                 self.data_short |= self.overread_by > 0 && self.fill_bits == 0;
-                self.buffer <<= 32;
-                self.bits_left += 32;
-                self.fill_bits += 32;
-                self.aligned_buffer = self.buffer << (64 - self.bits_left);
+                self.append_fill_bits();
                 return Ok(true);
             }
 
@@ -813,11 +889,7 @@ impl BitStream for BitStreamHuffman {
         let (mut symbol, mut r, mut fast_ac);
         // Decode AC coefficients
         let mut pos: usize = 1;
-        if self.bits_left < 1 && self.marker.is_some() {
-            return Err(DecodeErrors::Format(
-                "No more bytes left in stream before marker".to_string(),
-            ));
-        }
+        self.check_data_left()?;
         // decode DC, dc prediction will contain the value
         self.decode_dc(reader, dc_table, dc_prediction)?;
 
@@ -885,6 +957,7 @@ impl BitStream for BitStreamHuffman {
         // Decode AC coefficients
         let mut pos: usize = 1;
 
+        self.check_data_left()?;
         // decode DC, dc prediction will contain the value
         self.discard_dc(reader, dc_table)?;
 

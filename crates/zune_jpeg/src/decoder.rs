@@ -486,10 +486,11 @@ where
     }
 
     /// The coefficient planes of the frame's components, `plane_len(c)`
-    /// coefficients for component `c`, zeroed, or an error when together
+    /// values for component `c`, each `value`, or an error when together
     /// they exceed [`Self::set_max_coefficient_bytes`].
     pub(crate) fn coefficient_planes(
         &self,
+        value: i16,
         plane_len: impl Fn(&Components) -> usize,
     ) -> Result<[Vec<i16>; MAX_COMPONENTS], DecodeErrors> {
         let lens: [usize; MAX_COMPONENTS] =
@@ -504,7 +505,7 @@ where
                 self.max_coefficient_bytes
             )));
         }
-        Ok(lens.map(|len| vec![0; len]))
+        Ok(lens.map(|len| vec![value; len]))
     }
     /// Assembles the extended XMP segments once they hold as many bytes as
     /// they declare.  They are examined then and dropped, complete or not,

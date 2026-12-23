@@ -300,3 +300,39 @@ fn two_components_need_a_two_channel_output() {
         assert!(matches!(error, DecodeErrors::Format(_)), "{error:?}");
     }
 }
+
+/// Rows held back until the next row of MCUs, for chroma interpolated
+/// between them, are drawn when the scan stops there.
+#[test]
+fn luma_matches_y_of_ycbcr_for_truncated_vertically_sampled_images() {
+    let images: [(&str, &[u8]); 3] = [
+        ("4:2:0", include_bytes!("images/cut/noise_420.jpg")),
+        (
+            "4:2:0 restarts",
+            include_bytes!("images/cut/noise_420_rst.jpg"),
+        ),
+        (
+            "narrow 4:2:0",
+            include_bytes!("images/fancy_narrow_420_4x67.jpg"),
+        ),
+    ];
+    for (name, data) in images {
+        let sos = data.windows(2).position(|m| m == [0xFF, 0xDA]).unwrap();
+        let entropy = sos + 14;
+        for part in 1..8 {
+            let cut = &data[..entropy + (data.len() - entropy) * part / 8];
+            let with_eoi = [cut, &[0xFF, 0xD9]].concat();
+            for (ending, data) in [("no EOI", cut), ("EOI", with_eoi.as_slice())] {
+                let (luma, _) = decode(data, ColorSpace::Luma);
+                let (ycbcr, _) = decode(data, ColorSpace::YCbCr);
+                let y: Vec<u8> = ycbcr
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|pixel| pixel[0])
+                    .collect();
+                assert!(luma == y, "{name}, {part}/8, {ending}");
+            }
+        }
+    }
+}

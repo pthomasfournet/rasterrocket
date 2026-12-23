@@ -97,7 +97,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         mcu_width *= 64;
 
         // The coefficients of every component, for the whole frame.
-        let mut block = self.coefficient_planes(|comp| {
+        let mut block = self.coefficient_planes(0, |comp| {
             mcu_width * comp.vertical_sample * comp.horizontal_sample * mcu_height
         })?;
 

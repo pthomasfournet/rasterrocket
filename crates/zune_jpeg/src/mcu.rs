@@ -15,7 +15,7 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::colorspace::ColorSpace::Luma;
 use zune_core::log::{error, trace, warn};
 
-use crate::bitstream::BitStream;
+use crate::bitstream::{BitStream, PREMATURE_MARKER};
 use crate::components::SampleRatios;
 use crate::decoder::MAX_COMPONENTS;
 use crate::errors::DecodeErrors;
@@ -27,6 +27,10 @@ use crate::JpegDecoder;
 
 /// The size of a DC block for a MCU.
 pub const DCT_BLOCK: usize = 64;
+
+/// The sample drawn where the stream has no data: that of a block without
+/// coefficients.
+const MISSING_SAMPLE: i16 = 128;
 
 impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// Check that the entropy tables of the current scan's components exist.
@@ -150,7 +154,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let mut progressive_mcus: [Vec<i16>; 4] = if all_components_in_first_scan {
             core::array::from_fn(|_| vec![])
         } else {
-            self.coefficient_planes(|component| {
+            // Samples: a component that no scan codes stays mid-gray.
+            self.coefficient_planes(MISSING_SAMPLE, |component| {
                 mcu_width
                     * component.vertical_sample
                     * component.horizontal_sample
@@ -173,6 +178,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let mut upsampler_scratch_space = vec![0; upsampler_scratch_size];
 
         let mut first_scan = true;
+        // The rows of MCUs of a single scan that are in `pixels`, but for
+        // the lines held back for the row after them.
+        let mut rows_drawn = 0;
 
         'sos: loop {
             // A scan may use tables defined by a marker segment that follows an
@@ -222,7 +230,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 self.buffered_scan_rows()
             };
             self.note_scan(scan_rows);
-            // Set once a row has consumed bits past the end of the input.
+            // Set once a row has consumed bits past the end of the input or
+            // an EOI marker.
             let mut data_ended = false;
 
             for i in 0..scan_rows {
@@ -230,9 +239,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 self.scan_row = i;
                 if data_ended {
                     self.note_incomplete(i);
-                    if let Some(v) = pixels.get_mut(pixels_written..) {
-                        v.fill(128);
-                    }
                     if self.options.strict_mode() {
                         return Err(DecodeErrors::FormatStatic("Premature end of buffer"));
                     }
@@ -291,8 +297,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 };
 
                 if stream.take_data_short() {
+                    if self.options.strict_mode() {
+                        return Err(DecodeErrors::FormatStatic(PREMATURE_MARKER));
+                    }
                     self.note_incomplete(i);
-                    data_ended = stream.overread_by() > 0;
+                    data_ended = stream.overread_by() > 0 || *stream.seen_eoi();
                 }
 
                 // process that width up until it's impossible. This is faster than allocation the
@@ -307,6 +316,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         &mut pixels_written,
                         &mut upsampler_scratch_space,
                     )?;
+                    rows_drawn = i + 1;
                 }
 
                 match terminate {
@@ -338,7 +348,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         if !is_last_row {
                             self.note_incomplete(i + 1);
                         }
-                        return Ok(());
+                        break;
                     }
                     McuContinuation::AnotherSos => {
                         if !is_last_row {
@@ -361,14 +371,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     McuContinuation::Terminate => {
                         warn!("Got terminate signal, will not process further");
                         self.note_incomplete(i);
-                        if !all_components_in_first_scan {
-                            // The scans decoded so far are drawn below.
-                            break;
-                        }
-                        if let Some(v) = pixels.get_mut(pixels_written..) {
-                            v.fill(128);
-                        }
-                        return Ok(());
+                        // What was decoded so far is drawn below.
+                        break;
                     }
                 }
             }
@@ -378,7 +382,17 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             break;
         }
 
-        if !all_components_in_first_scan {
+        if all_components_in_first_scan {
+            self.draw_missing_rows(
+                pixels,
+                rows_drawn,
+                mcu_height,
+                width,
+                padded_width,
+                &mut pixels_written,
+                &mut upsampler_scratch_space,
+            )?;
+        } else {
             self.note_uncoded_components();
             self.finish_baseline_decoding(&progressive_mcus, mcu_width, pixels)?;
         }
@@ -402,6 +416,51 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
         trace!("Finished decoding image");
 
+        Ok(())
+    }
+
+    /// Draws the rows of MCUs from `row` on, which the scan does not have,
+    /// as mid-gray samples, and the lines of the row before that were held
+    /// back until the samples below them were known.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_missing_rows(
+        &mut self,
+        pixels: &mut [u8],
+        row: usize,
+        mcu_height: usize,
+        width: usize,
+        padded_width: usize,
+        pixels_written: &mut usize,
+        upsampler_scratch_space: &mut [i16],
+    ) -> Result<(), DecodeErrors> {
+        if row >= mcu_height {
+            return Ok(());
+        }
+        if self.options.strict_mode() {
+            return Err(DecodeErrors::FormatStatic(PREMATURE_MARKER));
+        }
+        for component in &mut self.components {
+            component.raw_coeff.fill(MISSING_SAMPLE);
+        }
+        self.post_process(
+            pixels,
+            row,
+            mcu_height,
+            width,
+            padded_width,
+            pixels_written,
+            upsampler_scratch_space,
+        )?;
+        // The last line drawn is made of missing samples only, like every
+        // line after it.
+        let line = width * self.options.jpeg_get_out_colorspace().num_components();
+        let (drawn, rest) = pixels.split_at_mut((*pixels_written).min(pixels.len()));
+        if let Some(last) = drawn.len().checked_sub(line).map(|at| &drawn[at..]) {
+            for missing in rest.chunks_exact_mut(line) {
+                missing.copy_from_slice(last);
+            }
+        }
+        *pixels_written = pixels.len();
         Ok(())
     }
 
@@ -632,7 +691,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             mcu_width
         };
 
+        // Set once the entropy decoder has failed on a block of the row.
+        let mut failed = false;
+
         for j in 0..scan_du_width {
+            // Blocks the scan has no data for are mid-gray.
+            let mut missing = failed || stream.data_missing();
             // iterate over components
             for &k in z_scans {
                 // we made this loop body massive due to several different paths that depend on
@@ -680,7 +744,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     };
 
                     for h_samp in h_step {
-                        let result = if component_samples_needed {
+                        let result = if missing && !component_samples_needed {
+                            Ok(0)
+                        } else if component_samples_needed {
                             // Fill the array with zeroes, decode_mcu_block expects
                             // a zero based array. Clobber is in zig-zag order though.
                             // Writing consecutive entries is basically free in terms
@@ -693,15 +759,19 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
                             tmp[..clobber_len].fill(0);
 
-                            stream.decode_mcu_block(
-                                &mut self.stream,
-                                dc_table,
-                                ac_table,
-                                qt_table,
-                                tmp,
-                                &mut component.dc_pred,
-                                &mut component.dc_diff,
-                            )
+                            if missing {
+                                Ok(0)
+                            } else {
+                                stream.decode_mcu_block(
+                                    &mut self.stream,
+                                    dc_table,
+                                    ac_table,
+                                    qt_table,
+                                    tmp,
+                                    &mut component.dc_pred,
+                                    &mut component.dc_diff,
+                                )
+                            }
                         } else {
                             // We do not touch tmp so there is no need to reset it.
                             stream.discard_mcu_block(
@@ -719,14 +789,18 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         // even if its bad, matching browsers.
                         //
                         // See example in https://github.com/etemesi254/zune-image/issues/293
-                        let Ok(len) = result else {
-                            // result.is_err()
-                            return if self.options.strict_mode() {
-                                Err(result.err().unwrap())
-                            } else {
-                                error!("{}", result.err().unwrap());
-                                Ok(McuContinuation::Terminate)
-                            };
+                        let len = match result {
+                            Ok(len) => len,
+                            Err(e) if self.options.strict_mode() => return Err(e),
+                            Err(e) => {
+                                // This block and the rest of the row are
+                                // missing.
+                                error!("{e}");
+                                failed = true;
+                                missing = true;
+                                tmp.fill(0);
+                                0
+                            }
                         };
 
                         if component_samples_needed {
@@ -774,20 +848,19 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 }
             }
 
+            if failed {
+                continue;
+            }
+
             self.todo = self.todo.wrapping_sub(1);
 
             if self.todo == 0 {
                 self.handle_rst_main(stream)?;
-                continue;
             }
+        }
 
-            if B::marker_ends_data() && stream.marker().is_some() && stream.bits_left() == 0 {
-                if j + 1 < scan_du_width {
-                    // The scan's data ends inside this row.
-                    self.note_incomplete(row);
-                }
-                break;
-            }
+        if failed {
+            return Ok(McuContinuation::Terminate);
         }
 
         self.check_stream_marker_after_mcu_width(stream, is_last_row)
@@ -947,7 +1020,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     pub(crate) fn handle_rst<B: BitStream>(&mut self, stream: &mut B) -> Result<(), DecodeErrors> {
         self.todo = self.restart_interval;
 
-        if let Some(marker) = stream.marker() {
+        if let Some(marker) = *stream.marker() {
             // Found a marker
             // Read stream and see what marker is stored there
             match marker {
@@ -964,7 +1037,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 }
                 // Valid markers that can appear between scans at a restart boundary
                 // (restart interval aligns with end of scan). Leave for caller.
-                m if m.follows_a_scan() || *m == Marker::EOI => {}
+                m if m.follows_a_scan() || m == Marker::EOI => {
+                    stream.discard_buffered_bits();
+                }
                 _ => {
                     if self.options.strict_mode() {
                         return Err(DecodeErrors::MCUError(format!(
@@ -972,9 +1047,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         )));
                     }
                     warn!("Unexpected marker {marker:?} at restart boundary");
+                    stream.discard_buffered_bits();
                     self.note_incomplete(self.scan_row);
                 }
             }
+        } else if *stream.seen_eoi() {
+            stream.discard_buffered_bits();
         }
         Ok(())
     }
