@@ -498,24 +498,60 @@ impl Reconstruction {
         rows: impl Iterator<Item = (&'a [Coefficient], &'a [CoefficientState])>,
         out: &mut [f32],
     ) {
-        self.store_rows(rows, out, |(coefficients, coefficient_states), out_row| {
-            for ((output, coefficient), coefficient_state) in
-                out_row.iter_mut().zip(coefficients).zip(coefficient_states)
-            {
-                *output = self.reconstructed(coefficient, coefficient_state);
-            }
-        });
+        if self.roi_shift == 0 {
+            // Compiled for the CPU's SIMD level, the loop vectorizes at its
+            // full width.
+            crate::math::dispatch!(crate::math::level(), simd => {
+                let _ = simd;
+                self.store_rows(rows, out, |(coefficients, coefficient_states), out_row| {
+                    for ((output, coefficient), coefficient_state) in
+                        out_row.iter_mut().zip(coefficients).zip(coefficient_states)
+                    {
+                        *output = coefficient.reconstructed_scaled(
+                            *coefficient_state,
+                            self.irreversible,
+                            self.dequantization_step,
+                        );
+                    }
+                });
+            });
+        } else {
+            self.store_rows(rows, out, |(coefficients, coefficient_states), out_row| {
+                for ((output, coefficient), coefficient_state) in
+                    out_row.iter_mut().zip(coefficients).zip(coefficient_states)
+                {
+                    *output = self.reconstructed(coefficient, coefficient_state);
+                }
+            });
+        }
     }
 
     /// [`Self::store`] for the doubled-domain sample rows of an HT code
     /// block.
     fn store_ht<'a>(&self, rows: impl Iterator<Item = &'a [u32]>, out: &mut [f32]) {
-        self.store_rows(rows, out, |samples, out_row| {
-            for (output, &sample) in out_row.iter_mut().zip(samples) {
-                let (coefficient, coefficient_state) = ht::coefficient(sample);
-                *output = self.reconstructed(&coefficient, &coefficient_state);
-            }
-        });
+        if self.roi_shift == 0 {
+            // As in `store`.
+            crate::math::dispatch!(crate::math::level(), simd => {
+                let _ = simd;
+                self.store_rows(rows, out, |samples, out_row| {
+                    for (output, &sample) in out_row.iter_mut().zip(samples) {
+                        let (coefficient, coefficient_state) = ht::coefficient(sample);
+                        *output = coefficient.reconstructed_scaled(
+                            coefficient_state,
+                            self.irreversible,
+                            self.dequantization_step,
+                        );
+                    }
+                });
+            });
+        } else {
+            self.store_rows(rows, out, |samples, out_row| {
+                for (output, &sample) in out_row.iter_mut().zip(samples) {
+                    let (coefficient, coefficient_state) = ht::coefficient(sample);
+                    *output = self.reconstructed(&coefficient, &coefficient_state);
+                }
+            });
+        }
     }
 
     #[inline(always)]
@@ -637,12 +673,12 @@ fn sample_max(component_info: &ComponentInfo) -> f32 {
 /// Add the DC level shift and clamp to the range of the precision (G.1.2):
 /// quantisation can reconstruct samples outside it.
 fn apply_sign_shift(channel_data: &mut [ComponentData], component_infos: &[ComponentInfo]) {
-    use crate::math::{Level, dispatch, f32x8};
+    use crate::math::{dispatch, f32x8};
 
     for (channel, component_info) in channel_data.iter_mut().zip(component_infos.iter()) {
         let offset = sign_shift_offset(component_info);
         let max = sample_max(component_info);
-        dispatch!(Level::new(), simd => {
+        dispatch!(crate::math::level(), simd => {
             let offset_v = f32x8::splat(simd, offset);
             let zero_v = f32x8::splat(simd, 0.0);
             let max_v = f32x8::splat(simd, max);

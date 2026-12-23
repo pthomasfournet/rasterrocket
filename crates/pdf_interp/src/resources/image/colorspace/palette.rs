@@ -71,7 +71,7 @@ mod tests {
         let pdf::Object::Dictionary(dict) = dict else {
             panic!("a dictionary")
         };
-        ImageColour::resolve(&doc, &dict, None)
+        ImageColour::resolve(crate::resources::DictView::new(&doc, &dict), None)
     }
 
     #[test]

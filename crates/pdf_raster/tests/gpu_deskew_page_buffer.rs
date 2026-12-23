@@ -8,8 +8,7 @@
 //! `CpuOnly` session, and assert byte identity where the code promises it:
 //! between two renders through one `PageBuffer`, and between a
 //! `PageBuffer` render and the owned `render_page_gray` of the same
-//! session.  A `PageBuffer` holds 8-bit pixels only, so the 16-bit page is
-//! the owned render's.
+//! session, at 8 bits (`render_gray_into`) and at 16 (`render_gray16_into`).
 //!
 //! The tests skip when the CUDA rotation fails (no device), unless
 //! `PDF_RASTER_REQUIRE_CUDA=1` requires it.
@@ -45,6 +44,9 @@ const DPI: f32 = 150.0;
 
 /// The byte the padding of the output rows holds, which no render writes.
 const PAD: u8 = 0xA5;
+
+/// The sample the padding of the 16-bit output rows holds.
+const PAD_16: u16 = 0xA5A5;
 
 /// A 400 × 400 pt page of thirty bars rotated by 2°, which deskew
 /// corrects, with a dark frame whose edges the rotation carries past the
@@ -106,8 +108,8 @@ fn deskew_opts(depth: SampleDepth) -> RasterOptions {
     opts
 }
 
-/// Rows `0..height` of a `width`-byte-wide image at `stride` in `buf`.
-fn rows(buf: &[u8], width: u32, height: u32, stride: usize) -> Vec<u8> {
+/// Rows `0..height` of a `width`-sample-wide image at `stride` in `buf`.
+fn rows<T: Copy>(buf: &[T], width: u32, height: u32, stride: usize) -> Vec<T> {
     (0..height as usize)
         .flat_map(|y| buf[y * stride..][..width as usize].iter().copied())
         .collect()
@@ -192,8 +194,9 @@ fn gpu_deskew_into_a_reused_page_buffer() {
 }
 
 /// A 16-bit gray page deskewed on the GPU lies within [`BOUND_16`] levels
-/// of the CPU deskew, at the CPU's measured skew; a `PageBuffer` refuses
-/// the depth before drawing.
+/// of the CPU deskew, at the CPU's measured skew; deskewed into one
+/// `PageBuffer` twice at a padded stride, it writes the owned render's
+/// samples both times and leaves the padding alone.
 #[test]
 fn gpu_deskew_at_16_bits() {
     let Some((cuda, owned)) = cuda_render(SampleDepth::Sixteen) else {
@@ -220,15 +223,27 @@ fn gpu_deskew_at_16_bits() {
     );
     assert!(diff <= BOUND_16, "GPU deskew {diff} levels from the CPU's");
 
-    let mut out = vec![0; owned.width as usize * owned.height as usize * 2];
-    assert!(matches!(
-        PageBuffer::new().render_gray_into(
-            &cuda,
-            1,
-            &deskew_opts(SampleDepth::Sixteen),
-            &mut out,
-            owned.width as usize * 2
-        ),
-        Err(RasterError::InvalidOptions(_))
-    ));
+    let (width, height) = (owned.width, owned.height);
+    let stride = width as usize + 7;
+    let opts = deskew_opts(SampleDepth::Sixteen);
+    let mut buffer = PageBuffer::new();
+    for pass in 0..2 {
+        let mut out = vec![PAD_16; stride * height as usize];
+        let info = buffer
+            .render_gray16_into(&cuda, 1, &opts, &mut out, stride)
+            .unwrap_or_else(|e| panic!("pass {pass}: ForceCuda gray16 into: {e}"));
+        assert_eq!((info.width, info.height), (width, height));
+        let skew = info.skew.expect("a measured skew");
+        assert_eq!(skew.angle_deg.to_bits(), angle.to_bits(), "pass {pass}");
+        for row in out.chunks(stride) {
+            assert!(
+                row[width as usize..].iter().all(|&s| s == PAD_16),
+                "pass {pass}: a padding sample was written"
+            );
+        }
+        assert!(
+            &rows(&out, width, height, stride) == gpu_px,
+            "pass {pass}: the PageBuffer render differs from render_page_gray"
+        );
+    }
 }

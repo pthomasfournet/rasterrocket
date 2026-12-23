@@ -48,6 +48,83 @@ pub(super) struct CacheState {
     pub(super) page_buffer: Option<DevicePageBuffer>,
 }
 
+/// The GPU decoders, compute backends and device image cache a renderer
+/// uses, each attached by the session that opens the page and absent from
+/// the renderers of tiling cells and Type 3 glyphs.
+#[cfg(gpu_devices)]
+#[derive(Default)]
+pub(super) struct Devices {
+    /// GPU JPEG decoder; `None` decodes JPEG on the CPU.
+    #[cfg(feature = "nvjpeg")]
+    pub(super) nvjpeg: Option<NvJpegDecoder>,
+    /// VA-API JPEG decode queue: a cheaply cloned sender to the one OS
+    /// thread that owns the decoder, shared by every worker.
+    #[cfg(feature = "vaapi")]
+    pub(super) vaapi_jpeg_queue: Option<JpegQueueHandle>,
+    /// GPU JPEG 2000 decoder; `None` decodes JPEG 2000 on the CPU unless
+    /// [`Self::nvjpeg2k_supply`] obtains one.
+    #[cfg(feature = "nvjpeg2k")]
+    pub(super) nvjpeg2k: Option<NvJpeg2kDecoder>,
+    /// Which decodes are offered [`Self::nvjpeg2k`], and how it is obtained.
+    #[cfg(feature = "nvjpeg2k")]
+    pub(super) nvjpeg2k_supply: Nvjpeg2kSupply,
+    /// CUDA context for ICC CMYK→RGB conversion and image blits.
+    #[cfg(any(feature = "gpu-icc", feature = "cache"))]
+    pub(super) gpu_ctx: Option<Arc<GpuCtx>>,
+    /// Vulkan compute backend: the ICC CMYK→RGB conversion runs on it, and
+    /// an attached image cache keeps its slabs and runs its blits on the
+    /// same device.  A session that attaches it initialises no CUDA
+    /// context and builds no nvJPEG or nvJPEG2000 decoder.
+    #[cfg(feature = "vulkan")]
+    pub(super) vk_backend: Option<Arc<VulkanBackend>>,
+    /// Direct3D 12 compute backend: the ICC CMYK→RGB conversion runs on
+    /// it.  A session that attaches it initialises no CUDA context or
+    /// Vulkan device.
+    #[cfg(all(windows, feature = "d3d12"))]
+    pub(super) d3d12_backend: Option<Arc<D3d12Backend>>,
+    /// Device image cache state; `None` keeps image samples on the host.
+    #[cfg(feature = "cache")]
+    pub(super) cache_state: Option<CacheState>,
+}
+
+/// How a renderer obtains its GPU JPEG 2000 decoder and which decodes it
+/// offers it.
+#[cfg(feature = "nvjpeg2k")]
+#[derive(Clone, Copy, Default)]
+pub(super) enum Nvjpeg2kSupply {
+    /// The attached decoder, if any, is offered the draws
+    /// `PageRenderer::nvjpeg2k_offered` selects.
+    #[default]
+    Attached,
+    /// The decoder is offered the draws `PageRenderer::nvjpeg2k_offered`
+    /// selects, and is obtained from the source, while it is `Some`, by
+    /// the first decode of theirs that uses it and finds none attached.
+    OnDemand(Option<crate::resources::image::Jpeg2kSource>),
+}
+
+#[cfg(feature = "nvjpeg2k")]
+impl Nvjpeg2kSupply {
+    /// The source a decode offered the decoder obtains it from: none when
+    /// it is attached.
+    pub(super) const fn source(
+        &mut self,
+    ) -> Option<&mut Option<crate::resources::image::Jpeg2kSource>> {
+        match self {
+            Self::Attached => None,
+            Self::OnDemand(source) => Some(source),
+        }
+    }
+
+    /// The dispatch threshold of the decoder, in pixels.
+    pub(super) fn jpx_threshold(&self) -> u32 {
+        use crate::resources::image::{JpxSupply, jpx_threshold};
+        jpx_threshold(match self {
+            Self::Attached => JpxSupply::Attached,
+            Self::OnDemand(_) => JpxSupply::OnDemand,
+        })
+    }
+}
+
 impl PageRenderer<'_> {
     /// Attach an nvJPEG decoder to this renderer.  `DCTDecode` streams with
     /// pixel area ≥ [`crate::resources::image::GPU_JPEG_THRESHOLD_PX`] are
@@ -56,7 +133,7 @@ impl PageRenderer<'_> {
     /// Calling this with `None` detaches any existing decoder (reverts to CPU).
     #[cfg(feature = "nvjpeg")]
     pub fn set_nvjpeg(&mut self, dec: Option<NvJpegDecoder>) {
-        self.nvjpeg = dec;
+        self.devices.nvjpeg = dec;
     }
 
     /// Attach a VA-API JPEG decode queue handle to this renderer.
@@ -72,7 +149,7 @@ impl PageRenderer<'_> {
     /// outlives the renderer.
     #[cfg(feature = "vaapi")]
     pub fn set_vaapi_queue(&mut self, handle: JpegQueueHandle) {
-        self.vaapi_jpeg_queue = Some(handle);
+        self.devices.vaapi_jpeg_queue = Some(handle);
     }
 
     /// Attach a GPU JPEG 2000 decoder to this renderer.
@@ -86,7 +163,7 @@ impl PageRenderer<'_> {
     /// Call with `None` to revert to CPU-only JPEG 2000 decode.
     #[cfg(feature = "nvjpeg2k")]
     pub fn set_nvjpeg2k(&mut self, dec: Option<NvJpeg2kDecoder>) {
-        self.nvjpeg2k = dec;
+        self.devices.nvjpeg2k = dec;
     }
 
     /// Obtain the GPU JPEG 2000 decoder from `source` on demand.  With a
@@ -101,8 +178,8 @@ impl PageRenderer<'_> {
     /// once per renderer; its `None` leaves JPEG 2000 decode on the CPU.
     #[cfg(feature = "nvjpeg2k")]
     pub fn set_nvjpeg2k_source(&mut self, source: Option<fn() -> Option<NvJpeg2kDecoder>>) {
-        self.nvjpeg2k_supply = source.map_or(super::Nvjpeg2kSupply::Attached, |source| {
-            super::Nvjpeg2kSupply::OnDemand(Some(source))
+        self.devices.nvjpeg2k_supply = source.map_or(Nvjpeg2kSupply::Attached, |source| {
+            Nvjpeg2kSupply::OnDemand(Some(source))
         });
     }
 
@@ -113,10 +190,10 @@ impl PageRenderer<'_> {
     /// resolution, the device decoding only at full resolution.
     #[cfg(feature = "nvjpeg2k")]
     pub(super) fn nvjpeg2k_offered(&self, name: &[u8], draw_size: Option<(u32, u32)>) -> bool {
-        self.resources.xobject_takes_device_jpx(
+        self.stream.resources.xobject_takes_device_jpx(
             name,
             draw_size,
-            self.nvjpeg2k_supply.jpx_threshold(),
+            self.devices.nvjpeg2k_supply.jpx_threshold(),
         )
     }
 
@@ -127,7 +204,7 @@ impl PageRenderer<'_> {
     /// after each page render so it survives across pages.
     #[cfg(feature = "nvjpeg")]
     pub const fn take_nvjpeg(&mut self) -> Option<NvJpegDecoder> {
-        self.nvjpeg.take()
+        self.devices.nvjpeg.take()
     }
 
     /// Detach and return the nvJPEG2000 decoder so the caller can reuse it.
@@ -137,7 +214,7 @@ impl PageRenderer<'_> {
     /// after each page render so it survives across pages.
     #[cfg(feature = "nvjpeg2k")]
     pub const fn take_nvjpeg2k(&mut self) -> Option<NvJpeg2kDecoder> {
-        self.nvjpeg2k.take()
+        self.devices.nvjpeg2k.take()
     }
 
     /// Attach a CUDA context for ICC CMYK→RGB conversion and, with the
@@ -146,7 +223,7 @@ impl PageRenderer<'_> {
     /// Call with `None` to detach it.
     #[cfg(any(feature = "gpu-icc", feature = "cache"))]
     pub fn set_gpu_ctx(&mut self, ctx: Option<Arc<GpuCtx>>) {
-        self.gpu_ctx = ctx;
+        self.devices.gpu_ctx = ctx;
     }
 
     /// Attach a Vulkan compute backend for kernel dispatch.
@@ -156,7 +233,7 @@ impl PageRenderer<'_> {
     /// the attached image cache (`Self::set_image_cache`).
     #[cfg(feature = "vulkan")]
     pub fn set_vk_backend(&mut self, backend: Option<Arc<VulkanBackend>>) {
-        self.vk_backend = backend;
+        self.devices.vk_backend = backend;
     }
 
     /// Attach a Direct3D 12 compute backend for kernel dispatch.
@@ -166,7 +243,7 @@ impl PageRenderer<'_> {
     /// cache (`Self::set_image_cache`).
     #[cfg(all(windows, feature = "d3d12"))]
     pub fn set_d3d12_backend(&mut self, backend: Option<Arc<D3d12Backend>>) {
-        self.d3d12_backend = backend;
+        self.devices.d3d12_backend = backend;
     }
 
     /// Attach a device-resident image cache.
@@ -192,7 +269,8 @@ impl PageRenderer<'_> {
     /// cache mid-page.
     #[cfg(feature = "cache")]
     pub fn set_image_cache(&mut self, cache: Option<ImageCache>, doc_id: DocId) {
-        self.cache_state = cache.map(|cache| CacheState {
+        self.require_unstarted("set_image_cache");
+        self.devices.cache_state = cache.map(|cache| CacheState {
             cache,
             doc_id,
             page_buffer: None,

@@ -12,6 +12,10 @@ use super::{
 };
 use crate::Sample;
 
+#[cfg(target_arch = "x86_64")]
+#[path = "../../../../tests/support/simd_tier.rs"]
+mod simd_tier;
+
 /// Corner index `k·8 + c·4 + m·2 + y` → ink bytes `[c, m, y, k]`.
 fn corner_inks(i: usize) -> [u8; 4] {
     let bit = |shift: usize| if (i >> shift) & 1 == 1 { 255 } else { 0 };
@@ -306,10 +310,14 @@ fn row_rejects_mismatched_output() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn avx512_block_matches_scalar() {
-    if !(is_x86_feature_detected!("avx512f")
-        && is_x86_feature_detected!("avx512bw")
-        && is_x86_feature_detected!("avx512vbmi"))
-    {
+    if !simd_tier::tier_present(
+        "avx512_block_matches_scalar",
+        &[
+            ("avx512f", is_x86_feature_detected!("avx512f")),
+            ("avx512bw", is_x86_feature_detected!("avx512bw")),
+            ("avx512vbmi", is_x86_feature_detected!("avx512vbmi")),
+        ],
+    ) {
         return;
     }
     let mut cmyk = exhaustive_pairs();

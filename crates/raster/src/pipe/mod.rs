@@ -8,7 +8,7 @@
 //! | Variant | When selected |
 //! |---------|--------------|
 //! | `simple` | `a_input == 255`, `BlendMode::Normal`, no shape, no backdrop |
-//! | `aa`     | shape present, `BlendMode::Normal`, no backdrop |
+//! | `aa`     | shape present, or `a_input < 255` without one; `BlendMode::Normal`, no backdrop |
 //! | `general`| everything else — blend modes, non-isolated groups |
 
 pub(crate) mod aa;
@@ -16,7 +16,6 @@ pub(crate) mod blend;
 pub(crate) mod general;
 mod scratch;
 pub(crate) mod simple;
-pub(crate) mod transfer;
 
 use std::ops::RangeInclusive;
 
@@ -24,8 +23,8 @@ use crate::bitmap::Bitmap;
 use crate::types::BlendMode;
 use color::{Pixel, Sample};
 
+pub(crate) use aa::{OpaquePaint, opaque_paint};
 pub(crate) use scratch::Scratch;
-pub use transfer::TransferSet;
 
 /// Source colour for a single paint operation, of samples of type `S`.
 ///
@@ -179,13 +178,16 @@ thread_local! {
     static COVERAGE_SHAPE: Scratch = const { Scratch::new() };
     /// The per-pixel channels a pattern recorded over a span.
     static SPAN_CHANNELS: Scratch = const { Scratch::new() };
+    /// A shape of `M` at every pixel of a span.
+    static FULL_SHAPE: Scratch = const { Scratch::new() };
 }
 
 /// Immutable parameters for one paint operation, built once per fill/stroke/glyph call.
 ///
-/// `'bmp` borrows slices out of the destination bitmap's alpha plane and the
-/// current graphics state's transfer tables.  `S` is the sample type of the
-/// destination's pixels.
+/// `'bmp` borrows slices out of the group backdrop and the gray blending
+/// space.  `S` is the sample type of the destination's pixels.  The pipe
+/// composites the source as given: a transfer function maps the source
+/// before it reaches the pipe, never the composited result.
 #[derive(Copy, Clone, Debug)]
 pub struct PipeState<'bmp, S: Sample = u8> {
     /// Compositing blend mode.
@@ -194,10 +196,6 @@ pub struct PipeState<'bmp, S: Sample = u8> {
     /// Source opacity, pre-scaled: `state.fill_alpha · S::MAX` rounded.
     /// For stroke operations the caller passes the stroke alpha.
     pub a_input: S,
-
-    /// Transfer function tables for the current pixel mode.  Applied to the
-    /// composited result before writing.
-    pub transfer: TransferSet<'bmp, S>,
 
     /// The backdrop of the non-isolated group being painted into, consulted
     /// by the blend function; `None` outside such a group, and for
@@ -654,10 +652,6 @@ fn render_masked<P: Pixel>(
 /// destination, or inside a non-isolated group the group's content over its
 /// backdrop.  A white-preserving mode leaves an unpainted channel of tint 0
 /// at tint 0.
-///
-/// The pipe's transfer applies to the substituted channels too; the ink
-/// canvas, the only one painted through a mask, composites under the
-/// identity transfer.
 fn render_blended_unpainted<P: Pixel>(
     pipe: &PipeState<'_, P::Sample>,
     mask: ChannelMask,
@@ -1107,78 +1101,24 @@ fn dispatch_span<P: Pixel>(
 
     if pipe.no_transparency(uses_shape) && pipe.blend_mode == BlendMode::Normal {
         simple::render_span_simple::<P>(pipe, src, dst_pixels, dst_alpha, x0, x1, y);
-    } else if uses_shape && pipe.use_aa_path() {
-        aa::render_span_aa::<P>(
-            pipe,
-            src,
-            dst_pixels,
-            dst_alpha,
-            shape.expect("use_aa_path requires shape"),
-            x0,
-            x1,
-            y,
-        );
+    } else if pipe.use_aa_path() {
+        match shape {
+            Some(shape) => {
+                aa::render_span_aa::<P>(pipe, src, dst_pixels, dst_alpha, shape, x0, x1, y);
+            }
+            // A constant alpha below `M` without a shape: the `aa` pipe at
+            // full shape, whose source alpha `div_max(a_input · M)` is
+            // `a_input` and whose `Normal` composite is the general pipe's.
+            None => FULL_SHAPE.with(|scratch| {
+                scratch.with::<P::Sample, ()>(dst_pixels.len() / P::NCOMPS, |full| {
+                    full.fill(P::Sample::MAX);
+                    aa::render_span_aa::<P>(pipe, src, dst_pixels, dst_alpha, full, x0, x1, y);
+                });
+            }),
+        }
     } else {
         general::render_span_general::<P>(pipe, src, dst_pixels, dst_alpha, shape, x0, x1, y);
     }
-}
-
-// ── Shared transfer helpers ───────────────────────────────────────────────────
-
-/// Apply the per-channel transfer tables to `src` and write the result into `dst`.
-///
-/// Both slices must have the same length and match the pixel mode:
-/// 1 sample → gray, 3 → RGB, 4 → CMYK/XBGR, 8 → `DeviceN`.
-#[expect(
-    clippy::inline_always,
-    reason = "called per-pixel in the innermost compositing loop; 10-15 instructions, must inline across crate boundary"
-)]
-#[inline(always)]
-pub(crate) fn apply_transfer_pixel<S: Sample>(pipe: &PipeState<'_, S>, src: &[S], dst: &mut [S]) {
-    debug_assert_eq!(
-        src.len(),
-        dst.len(),
-        "apply_transfer_pixel: length mismatch"
-    );
-    let t = &pipe.transfer;
-    match src.len() {
-        1 => dst[0] = S::lookup(t.gray, src[0]),
-        3 => {
-            dst[0] = S::lookup(t.rgb[0], src[0]);
-            dst[1] = S::lookup(t.rgb[1], src[1]);
-            dst[2] = S::lookup(t.rgb[2], src[2]);
-        }
-        4 => {
-            dst[0] = S::lookup(t.cmyk[0], src[0]);
-            dst[1] = S::lookup(t.cmyk[1], src[1]);
-            dst[2] = S::lookup(t.cmyk[2], src[2]);
-            dst[3] = S::lookup(t.cmyk[3], src[3]);
-        }
-        8 => {
-            for ((&s, d), table) in src.iter().zip(dst.iter_mut()).zip(t.device_n) {
-                *d = S::lookup(table, s);
-            }
-        }
-        n => {
-            debug_assert!(false, "apply_transfer_pixel: unexpected ncomps={n}");
-            dst.copy_from_slice(src);
-        }
-    }
-}
-
-/// Apply transfer tables in-place to a single pixel slice.
-#[expect(
-    clippy::inline_always,
-    reason = "called per-pixel in the innermost compositing loop; delegates to apply_transfer_pixel, must inline"
-)]
-#[inline(always)]
-pub(crate) fn apply_transfer_in_place<S: Sample>(pipe: &PipeState<'_, S>, px: &mut [S]) {
-    // Avoid allocating: for ncomps ≤ 8 copy into a stack buffer, apply, copy back.
-    let n = px.len();
-    debug_assert!(n <= 8, "apply_transfer_in_place: ncomps={n} > 8");
-    let mut tmp = [S::default(); 8];
-    tmp[..n].copy_from_slice(px);
-    apply_transfer_pixel(pipe, &tmp[..n], px);
 }
 
 #[cfg(test)]
@@ -1859,5 +1799,79 @@ mod tests {
             assert_eq!(spot(mode, 255), 255, "{mode:?}");
             assert_eq!(spot(mode, 0), 0, "{mode:?}");
         }
+    }
+
+    /// A constant alpha below `M` without a shape composites through the
+    /// `aa` pipe at full shape exactly as through the general pipe, with
+    /// and without an alpha plane, for solid and pattern sources.
+    #[test]
+    fn constant_alpha_spans_match_the_general_pipe() {
+        fn check<P: Pixel>(sample: impl Fn(u32) -> P::Sample, alphas: &[P::Sample]) {
+            const W: usize = 37;
+            let n = P::NCOMPS;
+            let mut seed = 0x9e37_79b9_u32;
+            let mut next = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed
+            };
+            let colour: Vec<P::Sample> = (0..n).map(|_| sample(next())).collect();
+            let pattern: Vec<P::Sample> = (0..W * n).map(|_| sample(next())).collect();
+            let dst: Vec<P::Sample> = (0..W * n).map(|_| sample(next())).collect();
+            let dst_alpha: Vec<P::Sample> = (0..W)
+                .map(|i| match i % 5 {
+                    0 => P::Sample::default(),
+                    1 => P::Sample::MAX,
+                    _ => sample(next()),
+                })
+                .collect();
+            let row = RowPattern { data: &pattern };
+            for &a_input in alphas {
+                let pipe = PipeState {
+                    blend_mode: BlendMode::Normal,
+                    a_input,
+                    backdrop: None,
+                    overprint: None,
+                    gray: None,
+                };
+                for src in [PipeSrc::Solid(&colour), PipeSrc::Pattern(&row)] {
+                    for with_alpha in [false, true] {
+                        let (mut got, mut got_a) = (dst.clone(), dst_alpha.clone());
+                        let (mut want, mut want_a) = (dst.clone(), dst_alpha.clone());
+                        let x1 = i32::try_from(W).expect("W fits in i32") - 1;
+                        render_span::<P>(
+                            &pipe,
+                            &src,
+                            &mut got,
+                            with_alpha.then_some(&mut got_a[..]),
+                            None,
+                            0,
+                            x1,
+                            0,
+                        );
+                        general::render_span_general::<P>(
+                            &pipe,
+                            &src,
+                            &mut want,
+                            with_alpha.then_some(&mut want_a[..]),
+                            None,
+                            0,
+                            x1,
+                            0,
+                        );
+                        assert_eq!(got, want, "a_input {a_input:?}, alpha {with_alpha}");
+                        assert_eq!(got_a, want_a, "a_input {a_input:?}, alpha {with_alpha}");
+                    }
+                }
+            }
+        }
+        let alphas8: Vec<u8> = (0..=254).collect();
+        #[expect(clippy::cast_possible_truncation, reason = "the low bits")]
+        check::<Rgb8>(|v| v as u8, &alphas8);
+        #[expect(clippy::cast_possible_truncation, reason = "the low bits")]
+        check::<DeviceN8>(|v| v as u8, &alphas8);
+        #[expect(clippy::cast_possible_truncation, reason = "the low bits")]
+        check::<color::Rgb16>(|v| v as u16, &[0, 1, 257, 32_768, 65_534]);
     }
 }

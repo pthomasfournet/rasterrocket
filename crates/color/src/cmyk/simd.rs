@@ -132,12 +132,8 @@ pub(super) mod x86 {
     /// shifts split it into four weight vectors, and the three channel
     /// results are packed as `RGBx` lanes, compacted with vpermb and
     /// stored with a 48-byte mask.
-    ///
-    /// # Safety
-    ///
-    /// Caller must ensure `avx512f`, `avx512bw` and `avx512vbmi` are available.
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-    pub(in crate::cmyk) unsafe fn block_avx512(cmyk: &[u8; 64], rgb: &mut [u8; 48]) {
+    pub(in crate::cmyk) fn block_avx512(cmyk: &[u8; 64], rgb: &mut [u8; 48]) {
         // SAFETY: `cmyk` is exactly 64 bytes; RGBX_TO_RGB is exactly 64 bytes.
         let (px, gather) = unsafe {
             (
@@ -170,12 +166,8 @@ pub(super) mod x86 {
     /// Same lane layout as [`block_avx512`]; the `RGBx` lanes are compacted
     /// per 128-bit half with vpshufb and the two 12-byte halves joined with
     /// vpermd before a 16 + 8 byte store.
-    ///
-    /// # Safety
-    ///
-    /// Caller must ensure `avx2` is available.
     #[target_feature(enable = "avx2")]
-    pub(in crate::cmyk) unsafe fn block_avx2(cmyk: &[u8; 32], rgb: &mut [u8; 24]) {
+    pub(in crate::cmyk) fn block_avx2(cmyk: &[u8; 32], rgb: &mut [u8; 24]) {
         // SAFETY: `cmyk` is exactly 32 bytes.
         let px = unsafe { _mm256_loadu_si256(cmyk.as_ptr().cast()) };
         let byte = _mm256_set1_epi32(0xFF);
@@ -305,12 +297,8 @@ pub(super) mod arm {
     ///
     /// `vld4q_u8` deinterleaves the channels, each widened to four `i32`
     /// vectors; `vst3q_u8` re-interleaves the narrowed results.
-    ///
-    /// # Safety
-    ///
-    /// Caller must ensure `neon` is available (mandatory on all ARMv8-A targets).
     #[target_feature(enable = "neon")]
-    pub(in crate::cmyk) unsafe fn block_neon(cmyk: &[u8; 64], rgb: &mut [u8; 48]) {
+    pub(in crate::cmyk) fn block_neon(cmyk: &[u8; 64], rgb: &mut [u8; 48]) {
         // SAFETY: `cmyk` is exactly 64 bytes, the extent of one vld4q_u8.
         let px = unsafe { vld4q_u8(cmyk.as_ptr()) };
         let (wc, wm, wy, wk) = (weights(px.0), weights(px.1), weights(px.2), weights(px.3));

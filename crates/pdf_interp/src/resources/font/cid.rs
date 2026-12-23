@@ -7,12 +7,12 @@ use pdf::{Dictionary, Document, Object};
 
 use super::{
     BaseEncoding, FontDescriptor, PdfFontKind, classify_kind, embedded_program, empty_differences,
-    number, number_array, resolve_fd, width_units,
+    metrics, resolve_fd, width_units,
 };
 use crate::resources::cmap::{CMap, DecodedCode, parse_cmap};
 use crate::resources::cmap_predefined::predefined_cmap;
-use crate::resources::dict_ext::DictExt;
 use crate::resources::font_substitute::{FaceName, Script, ordering_script, substitute_style};
+use crate::resources::{DictView, finite_number as number};
 
 /// CID encoding information for Type 0 composite fonts.
 ///
@@ -235,7 +235,7 @@ pub(super) fn resolve_type0_font(doc: &Document, dict: &Dictionary) -> FontDescr
     // 6. Determine font kind from CIDFont Subtype.
     let kind = descendant
         .as_ref()
-        .map_or(PdfFontKind::Other, classify_kind);
+        .map_or(PdfFontKind::Other, |d| classify_kind(doc, d));
 
     // 7. The `ToUnicode` map a substitute draws through.
     let to_unicode = if program.is_none() {
@@ -249,7 +249,7 @@ pub(super) fn resolve_type0_font(doc: &Document, dict: &Dictionary) -> FontDescr
     // 8. The script of a substitute: the CIDFont's ordering, else the
     // CMap's, else the family name.
     let fd = descendant.as_ref().and_then(|d| resolve_fd(doc, d));
-    let mut substitute = substitute_style(dict, fd.as_ref());
+    let mut substitute = substitute_style(doc, dict, fd.as_ref());
     if let Some(script) = descendant
         .as_ref()
         .and_then(|d| ordering_script(doc, d))
@@ -286,7 +286,7 @@ pub(super) fn resolve_type0_font(doc: &Document, dict: &Dictionary) -> FontDescr
         type3: None,
         face_name: program
             .is_none()
-            .then(|| FaceName::of(descendant.as_ref().unwrap_or(dict), fd.as_ref()))
+            .then(|| FaceName::of(doc, descendant.as_ref().unwrap_or(dict), fd.as_ref()))
             .flatten(),
         program,
         substitute,
@@ -348,7 +348,7 @@ fn embedded_cmap(doc: &Document, obj: &Object, depth: u32) -> Option<CMap> {
     let stream = resolved.as_stream()?;
     let content = stream.decompressed_content().ok()?;
     let mut cmap = parse_cmap(&content)?;
-    if let Some(mode) = stream.dict.get_i64(b"WMode") {
+    if let Some(mode) = DictView::new(doc, &stream.dict).i64(b"WMode") {
         cmap.vertical = mode == 1;
     }
     match stream.dict.get(b"UseCMap") {
@@ -378,7 +378,7 @@ fn extract_descendant(doc: &Document, dict: &Dictionary) -> Option<Dictionary> {
                 log::warn!("font: Type0 DescendantFonts array is empty");
                 return None;
             }
-            crate::resources::resolve_dict(doc, &a[0])
+            crate::resources::resolve_dict(doc, &a[0]).map(pdf::DictRef::into_owned)
         }
         Object::Reference(id) => {
             let obj = doc.get_object(*id).ok()?;
@@ -387,7 +387,7 @@ fn extract_descendant(doc: &Document, dict: &Dictionary) -> Option<Dictionary> {
                 log::warn!("font: Type0 DescendantFonts array is empty");
                 return None;
             }
-            crate::resources::resolve_dict(doc, &arr[0])
+            crate::resources::resolve_dict(doc, &arr[0]).map(pdf::DictRef::into_owned)
         }
         _ => None,
     }
@@ -557,7 +557,7 @@ fn extract_cid_vertical_metrics(
     doc: &Document,
     dict: &Dictionary,
 ) -> ([i32; 2], CidMetrics<[i32; 3]>) {
-    let dw2 = match number_array(doc, dict.get(b"DW2")).as_slice() {
+    let dw2 = match metrics(doc, dict, b"DW2").as_slice() {
         &[vy, w1y, ..] => [width_units(vy), width_units(w1y)],
         _ => [880, -1000],
     };

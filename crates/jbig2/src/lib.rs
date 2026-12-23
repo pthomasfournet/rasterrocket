@@ -279,6 +279,28 @@ impl Globals {
 
         Ok(Self { dictionaries })
     }
+
+    /// Bytes the decoded segments hold on the heap in their symbol and
+    /// pattern bitmaps, which dominate them; a symbol shared by two
+    /// dictionaries counts twice.
+    pub fn heap_bytes(&self) -> usize {
+        let bitmap =
+            |b: &bitmap::Bitmap| size_of::<bitmap::Bitmap>() + size_of_val(b.data.as_slice());
+        let d = &self.dictionaries;
+        let symbols = d
+            .symbol_dictionaries
+            .iter()
+            .flat_map(|(_, s)| &s.exported_symbols)
+            .map(|b| bitmap(b))
+            .sum::<usize>();
+        let patterns = d
+            .pattern_dictionaries
+            .iter()
+            .flat_map(|(_, p)| &p.patterns)
+            .map(bitmap)
+            .sum::<usize>();
+        symbols + patterns
+    }
 }
 
 /// A JBIG2 page, from a [`File`] or embedded in another format.

@@ -12,17 +12,17 @@ release). It is not published and changes are not sent upstream.
   newer crates.io releases and RustSec advisories after that base. Bring
   wanted upstream changes over by hand and update `UPSTREAM.toml`.
 
-- `Cargo.toml`: `rust-version` is inherited from the workspace (1.100), so
-  every crate of the repository builds with the same minimum toolchain;
-  the other workspace-inherited fields and dependencies are resolved to
-  values; `publish = false`; `read-fonts` is the fork in
-  `crates/read_fonts` and `font-test-data` the copy in
-  `crates/font_test_data`.
-  `[package.metadata.release] release = false` keeps the crate out of
-  `cargo release`, so its version stays that of the upstream base. A
-  `[lints.clippy]` table allows `needless_return_with_question_mark` and
-  `unnecessary_unwrap`, whose findings are in upstream code this fork does
-  not change.
+- `Cargo.toml`: `rust-version` is 1.88: upstream's 1.85, raised to the floor
+  of the read-fonts fork it builds on, so clippy's MSRV-gated lints judge
+  upstream's code by about the toolchain it was written for (the
+  repository's own crates declare 1.100); the other workspace-inherited
+  fields and dependencies are resolved to values; `publish = false`;
+  `read-fonts` is the fork in `crates/read_fonts` and `font-test-data` the
+  registry release `=0.10.1`. `[package.metadata.release] release = false`
+  keeps the crate out of `cargo release`, so its version stays that of the
+  upstream base. A `[lints.clippy]` table allows
+  `needless_return_with_question_mark` and `unnecessary_unwrap`, whose
+  findings are in upstream code this fork does not change.
 
 - Upstream's integration tests (`skrifa/tests`: `glyf_parity.rs` and
   `glyf_path_parity.rs`, which compare read-fonts' `glyf` loader with

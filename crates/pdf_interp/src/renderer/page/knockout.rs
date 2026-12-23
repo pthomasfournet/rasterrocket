@@ -37,18 +37,21 @@ impl PageRenderer<'_> {
         paint: impl FnOnce(&mut Self),
     ) {
         let region = region
-            .filter(|_| self.group.knockout && alpha > 0 && self.canvas.has_alpha())
+            .filter(|_| self.target.group.knockout && alpha > 0 && self.target.canvas.has_alpha())
             .and_then(|r| self.within_clip(r));
         let Some(region) = region else {
             paint(self);
             return;
         };
+        if !self.promote_to_rgb() {
+            return;
+        }
         let Some(prior) = self.take_region(region) else {
             return;
         };
-        self.canvas.clear(region);
+        self.target.canvas.clear(region);
         paint(self);
-        with_canvas!(&mut self.canvas, |b| prior.merge_under(b, alpha));
+        with_canvas!(&mut self.target.canvas, |b| prior.merge_under(b, alpha));
     }
 }
 

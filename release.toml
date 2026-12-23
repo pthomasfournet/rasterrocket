@@ -1,14 +1,21 @@
 # cargo-release configuration
-# Run in steps so the release commit carries fuzz/Cargo.lock (it pins the
-# workspace versions and CI checks it with --locked):
+# Run in steps, so the release commit carries fuzz/Cargo.lock (it pins the
+# workspace versions and CI checks it with --locked) and the tag is pushed
+# only once CI has passed on the release commit:
 #   cargo release version minor --execute --no-confirm   (or patch)
 #   cargo +nightly metadata --offline --manifest-path fuzz/Cargo.toml
+#   sed -i 's/tag = "v[0-9.]*"/tag = "vX.Y.Z"/' README.md docs/getting-started.md crates/pdf_raster/README.md
 #   cargo release commit --execute --no-confirm
+#   git push origin HEAD:master                 # the release commit alone
+#   gh run watch <run-id> --exit-status         # CI on the release commit
 #   cargo release tag --execute --no-confirm
-#   cargo release push --execute --no-confirm
+#   git push origin vX.Y.Z                      # the tag starts the PGO build
+# When CI fails, the fix lands on master and the tag goes on the first
+# commit after it whose CI passes; the version is the release commit's.
 
-# Push tag and commits automatically after release commit
-push = true
+# Nothing is pushed by cargo-release: the commit and the tag are pushed by
+# hand, in the order above.
+push = false
 push-remote = "origin"
 
 # Don't sign tags
@@ -21,7 +28,8 @@ tag-message = "Release v{{version}}"
 
 # git-cliff is run manually before cargo release:
 #   git-cliff --output CHANGELOG.md --tag vX.Y.Z && git add CHANGELOG.md
-# The hook is left empty; cargo-release handles Cargo.toml bumps + tag + push.
+# The hook is left empty; cargo-release handles the Cargo.toml bumps, the
+# release commit and the tag.
 
 # Commit message for the version bump
 pre-release-commit-message = "chore: release v{{version}}"

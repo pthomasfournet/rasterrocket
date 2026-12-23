@@ -7,7 +7,8 @@ name: PGO + BOLT build
 # needs neither perf nor LBR, which hosted runners do not expose.  The
 # training input is the script's synthetic document set, generated from
 # files committed to the repository.  The stripped binary is uploaded as an
-# artifact.
+# artifact, with LICENSE and THIRD-PARTY-NOTICES, the licences of the
+# packages and data it contains (scripts/third_party_notices.py).
 #
 # Codegen targets the x86-64 baseline (`-C target-cpu=generic`), not the
 # runner's CPU, so the binary runs on any x86-64 machine; the SIMD kernels
@@ -87,6 +88,12 @@ jobs:
           scripts/release_pgo_build.sh
           target/release/rrocket --version
 
+      - name: Assemble the binary, LICENSE and the third-party notices
+        run: |
+          mkdir -p dist
+          cp target/release/rrocket LICENSE dist/
+          python3 -I scripts/third_party_notices.py --target x86_64-unknown-linux-gnu --output dist/THIRD-PARTY-NOTICES
+
       - name: Name the artifact
         run: |
           echo "ARTIFACT=rrocket-pgo-bolt-linux-x86_64-${GITHUB_REF_NAME//\//-}-$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
@@ -102,5 +109,5 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ARTIFACT }}
-          path: target/release/rrocket
+          path: dist/
           if-no-files-found: error

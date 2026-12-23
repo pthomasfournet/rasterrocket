@@ -388,7 +388,7 @@ mod tests {
     fn face_infos_read_the_family_and_postscript_names() {
         let path = Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../font_test_data/test_data/ttf/ahem.ttf"
+            "/../../tests/fixtures/fonts/ahem.ttf"
         ));
         let faces = face_infos(path);
         assert_eq!(faces.len(), 1);
@@ -402,7 +402,7 @@ mod tests {
     fn unicode_coverage_reads_the_cmap() {
         let path = Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../font_test_data/test_data/ttf/ahem.ttf"
+            "/../../tests/fixtures/fonts/ahem.ttf"
         ));
         let set = unicode_coverage(path, 0).expect("ahem has a Unicode cmap");
         assert!(set.contains(u32::from('A')));

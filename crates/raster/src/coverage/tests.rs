@@ -322,3 +322,168 @@ fn table_rows_split_into_canonical_spans() {
     assert_eq!(table.row_starts(), &[0, 5, 5, 10]);
     assert_eq!(table.bytes().len(), 2 * (3 + 33));
 }
+
+/// The cell walk written pixel by pixel: every row and every cell tests
+/// whether the segment's end lies in it, and every cell goes through
+/// [`AreaRaster::deposit`].
+mod cell_by_cell {
+    use super::{AreaRaster, Dda, ONE, SUBPIXEL_BITS};
+
+    pub(super) fn walk(r: &mut AreaRaster, x1: i64, y1: i64, x2: i64, y2: i64) {
+        if y1 == y2 {
+            return;
+        }
+        let (sign, (xa, ya), (xb, yb)) = if y1 < y2 {
+            (1, (x1, y1), (x2, y2))
+        } else {
+            (-1, (x2, y2), (x1, y1))
+        };
+        let h = i64::from(r.height);
+        if yb <= 0 || ya >= h * ONE {
+            return;
+        }
+        let first_row = (ya >> SUBPIXEL_BITS).max(0);
+        let last_row = ((yb - 1) >> SUBPIXEL_BITS).min(h - 1);
+        let (dx, dy) = (xb - xa, yb - ya);
+        let mut boundary = Dda::new(xa, (first_row * ONE - ya, dx), dy, ONE * dx);
+        for row in first_row..=last_row {
+            let row_top = row * ONE;
+            let top = if ya >= row_top {
+                (xa, ya - row_top)
+            } else {
+                (boundary.value(), 0)
+            };
+            boundary.advance();
+            let bottom = if yb <= row_top + ONE {
+                (xb, yb - row_top)
+            } else {
+                (boundary.value(), ONE)
+            };
+            if top.0 <= bottom.0 {
+                hline(r, row, top, bottom, sign);
+            } else {
+                hline(r, row, bottom, top, -sign);
+            }
+        }
+    }
+
+    fn hline(r: &mut AreaRaster, ey: i64, (xl, yl): (i64, i64), (xr, yr): (i64, i64), sign: i64) {
+        if yl == yr {
+            return;
+        }
+        if xl == xr {
+            let ex = xl >> SUBPIXEL_BITS;
+            let cover = sign * (yr - yl);
+            if ex < 0 {
+                r.deposit(0, ey, cover, 0);
+            } else {
+                r.deposit(ex, ey, cover, cover * 2 * (xl - ex * ONE));
+            }
+            return;
+        }
+        let first_cell = xl >> SUBPIXEL_BITS;
+        let last_cell = ((xr - 1) >> SUBPIXEL_BITS).min(i64::from(r.width) - 1);
+        let (dx, dy) = (xr - xl, yr - yl);
+        let start = first_cell.max(0);
+        let mut boundary = Dda::new(yl, (start * ONE - xl, dy), dx, ONE * dy);
+        if first_cell < 0 {
+            let y0 = if xr <= 0 { yr } else { boundary.value() };
+            r.deposit(0, ey, sign * (y0 - yl), 0);
+        }
+        for cell in start..=last_cell {
+            let cell_left = cell * ONE;
+            let (x_in, y_in) = if xl >= cell_left {
+                (xl, yl)
+            } else {
+                (cell_left, boundary.value())
+            };
+            boundary.advance();
+            let (x_out, y_out) = if xr <= cell_left + ONE {
+                (xr, yr)
+            } else {
+                (cell_left + ONE, boundary.value())
+            };
+            let cover = sign * (y_out - y_in);
+            r.deposit(cell, ey, cover, cover * (x_in + x_out - 2 * cell_left));
+        }
+    }
+}
+
+/// The deposits of the walk equal, cell for cell and in order, those of the
+/// pixel-by-pixel walk, over random closed polygons in windows that cut
+/// them on every side, with endpoints both on and off the pixel grid.
+#[test]
+fn the_cell_walk_deposits_as_the_pixel_by_pixel_walk() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |range: i64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        i64::try_from(state % u64::try_from(range).unwrap()).unwrap()
+    };
+    let cells = |r: &AreaRaster| -> Vec<[i32; 4]> {
+        r.cells
+            .iter()
+            .map(|c| [c.x, c.y, c.cover, c.area])
+            .collect()
+    };
+    for trial in 0..20_000 {
+        // Coordinates in fixed point over a 40-pixel square, snapped to the
+        // pixel grid on some trials so that ends fall on cell sides.
+        let snap = trial % 3 == 0;
+        let n = 3 + usize::try_from(next(6)).unwrap();
+        let poly: Vec<[i64; 2]> = (0..n)
+            .map(|_| {
+                let v = [next(40 * ONE) - 4 * ONE, next(40 * ONE) - 4 * ONE];
+                if snap { v.map(|c| c & !(ONE - 1)) } else { v }
+            })
+            .collect();
+        let window =
+            [next(12), next(12), 12 + next(24), 12 + next(24)].map(|v| i32::try_from(v).unwrap());
+        let mut fast = AreaRaster::new(window[0], window[1], window[2], window[3]);
+        let mut reference = AreaRaster::new(window[0], window[1], window[2], window[3]);
+        let origin = [i64::from(window[0]) * ONE, i64::from(window[1]) * ONE];
+        for (i, a) in poly.iter().enumerate() {
+            let b = poly[(i + 1) % n];
+            fast.add_fixed(a[0], a[1], b[0], b[1]);
+            cell_by_cell::walk(
+                &mut reference,
+                a[0] - origin[0],
+                a[1] - origin[1],
+                b[0] - origin[0],
+                b[1] - origin[1],
+            );
+        }
+        assert_eq!(
+            cells(&fast),
+            cells(&reference),
+            "trial {trial}: {poly:?} in {window:?}"
+        );
+    }
+}
+
+/// A rasteriser made after another was dropped on the thread, reusing its
+/// vectors, gives the coverage a fresh one gives, whatever the first held.
+#[test]
+fn a_rasteriser_reusing_vectors_matches_a_fresh_one() {
+    let shape = [(1.3, 0.7), (9.6, 2.2), (4.1, 8.9)];
+    let want = render(&[&shape], false, 12, 10);
+    let mut first = AreaRaster::new(0, 0, 40, 40);
+    for (i, &(x0, y0)) in rect(0.5, 0.5, 39.5, 39.5).iter().enumerate() {
+        let (x1, y1) = rect(0.5, 0.5, 39.5, 39.5)[(i + 1) % 4];
+        first.add_line(x0, y0, x1, y1);
+    }
+    // Dropped with deposits not consumed and with sorted rows.
+    drop(first);
+    assert_eq!(render(&[&shape], false, 12, 10), want);
+    let mut second = AreaRaster::new(0, 0, 40, 40);
+    second.add_line(0.0, 0.0, 30.0, 40.0);
+    second.add_line(30.0, 40.0, 0.0, 0.0);
+    second.rows(false, |_, _, _| {});
+    drop(second);
+    assert_eq!(
+        render(&[&shape], true, 12, 10),
+        render(&[&shape], false, 12, 10)
+    );
+    assert_eq!(render(&[&shape], false, 12, 10), want);
+}

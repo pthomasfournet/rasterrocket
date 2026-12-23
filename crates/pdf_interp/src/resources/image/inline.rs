@@ -4,7 +4,7 @@ use pdf::{Dictionary, Object};
 use super::colorspace::ImageColour;
 use super::dispatch::{ImageStream, decode_image_stream};
 use super::{DecodedImage, ImageDecodeCtx, ImageResolution, validated_dims};
-use crate::resources::dict_ext::DictExt;
+use crate::resources::DictView;
 
 #[cfg(test)]
 use super::ImageColorSpace;
@@ -55,20 +55,21 @@ pub(crate) fn decode_inline_image(
         ));
     }
 
-    let (Some(w_raw), Some(h_raw)) = (dict.get_i64(b"Width"), dict.get_i64(b"Height")) else {
+    let view = DictView::new(ctx.doc, &dict);
+    let (Some(w_raw), Some(h_raw)) = (view.i64(b"Width"), view.i64(b"Height")) else {
         return failed("missing /Width or /Height".to_owned());
     };
     let Some((w, h)) = validated_dims(w_raw, h_raw) else {
         return failed(format!("invalid dimensions {w_raw}×{h_raw}"));
     };
 
-    let is_mask = dict.get_bool(b"ImageMask").unwrap_or(false);
-    let colour = ImageColour::resolve(ctx.doc, &dict, ctx.color_spaces);
+    let is_mask = view.bool(b"ImageMask").unwrap_or(false);
+    let colour = ImageColour::resolve(view, ctx.color_spaces);
     if !is_mask && colour.paints_nothing() {
         return ImageResolution::Absent;
     }
     let stream = pdf::Stream::new(dict, data.to_vec());
-    let src = match ImageStream::new(&stream, w, h, is_mask, colour) {
+    let src = match ImageStream::new(ctx.doc, &stream, w, h, is_mask, colour) {
         Ok(src) => src,
         Err(msg) => return failed(msg),
     };
@@ -84,14 +85,15 @@ pub(crate) fn decode_inline_image(
         Ok(decoded) => ImageResolution::Ok(DecodedImage {
             image: decoded.image,
             source_width: w,
-            interpolate: stream.dict.get_bool(b"Interpolate").unwrap_or(false),
+            source_height: h,
+            interpolate: src.dict.bool(b"Interpolate").unwrap_or(false),
             own_soft_mask: false,
             partial: decoded.partial,
             tints: decoded.tints,
             kept_tints: ctx.keep_tints,
             intent: ctx.target.intent.intent,
         }),
-        Err(e) => failed(e),
+        Err(e) => failed(e.into()),
     }
 }
 
@@ -149,8 +151,8 @@ fn resolve_named_color_space(
 /// Keys and values are in PDF syntax but may use the abbreviated forms from
 /// PDF §8.9.7 Table 89 (e.g., `/W` → `/Width`, `/Fl` → `/FlateDecode`).
 /// Unknown keys are passed through unchanged; unrecognised values are passed
-/// through unchanged — the caller's `DictExt` helpers return `None` for
-/// malformed entries, so no validation is needed here.
+/// through unchanged — the typed readers return `None` for malformed
+/// entries, so no validation is needed here.
 pub(crate) fn parse_inline_params(params: &[u8]) -> Dictionary {
     // Tokenise the parameter block with the content-stream tokenizer and
     // collect alternating key/value pairs.
@@ -188,12 +190,14 @@ pub(crate) fn parse_inline_params(params: &[u8]) -> Dictionary {
 /// `components` resolves it.  `None` when the parameters leave it open:
 /// filtered data without `/Length`, a named colour space without a
 /// resolver or unknown to it, or missing, non-positive or overflowing
-/// values.
+/// values.  The values are read as written: an inline image belongs to a
+/// content stream, which holds no indirect references.
 pub(crate) fn inline_data_len(
     dict: &Dictionary,
     components: Option<crate::content::InlineComponents<'_>>,
 ) -> Option<usize> {
-    if let Some(len) = dict.get_i64(b"Length") {
+    let int = |key: &[u8]| dict.get(key).and_then(Object::as_i64);
+    if let Some(len) = int(b"Length") {
         return usize::try_from(len).ok();
     }
     if dict
@@ -203,12 +207,12 @@ pub(crate) fn inline_data_len(
         return None;
     }
     let dim = |key: &[u8]| {
-        dict.get_i64(key)
+        int(key)
             .and_then(|v| usize::try_from(v).ok())
             .filter(|&v| v > 0)
     };
     let (w, h) = (dim(b"Width")?, dim(b"Height")?);
-    let (bpc, n) = if dict.get_bool(b"ImageMask").unwrap_or(false) {
+    let (bpc, n) = if dict.get(b"ImageMask").and_then(Object::as_bool) == Some(true) {
         (1, 1)
     } else {
         let n = match dict.get(b"ColorSpace")? {
@@ -512,13 +516,15 @@ mod tests {
 
     #[test]
     fn parse_inline_params_basic() {
-        use crate::resources::dict_ext::DictExt;
         // /W 4 /H 2 /CS /G /BPC 8 (abbreviated keys + abbreviated CS name)
         let params = b"/W 4 /H 2 /CS /G /BPC 8";
         let dict = parse_inline_params(params);
-        assert_eq!(dict.get_i64(b"Width"), Some(4));
-        assert_eq!(dict.get_i64(b"Height"), Some(2));
-        assert_eq!(dict.get_i64(b"BitsPerComponent"), Some(8));
+        assert_eq!(dict.get(b"Width").and_then(Object::as_i64), Some(4));
+        assert_eq!(dict.get(b"Height").and_then(Object::as_i64), Some(2));
+        assert_eq!(
+            dict.get(b"BitsPerComponent").and_then(Object::as_i64),
+            Some(8)
+        );
         // CS /G should expand to /DeviceGray.
         assert_eq!(
             dict.get(b"ColorSpace").and_then(|o| o.as_name()),
@@ -528,18 +534,19 @@ mod tests {
 
     #[test]
     fn parse_inline_params_full_names() {
-        use crate::resources::dict_ext::DictExt;
         // Full (non-abbreviated) names should also parse correctly.
         let params = b"/Width 3 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8";
         let dict = parse_inline_params(params);
-        assert_eq!(dict.get_i64(b"Width"), Some(3));
-        assert_eq!(dict.get_i64(b"Height"), Some(1));
-        assert_eq!(dict.get_i64(b"BitsPerComponent"), Some(8));
+        assert_eq!(dict.get(b"Width").and_then(Object::as_i64), Some(3));
+        assert_eq!(dict.get(b"Height").and_then(Object::as_i64), Some(1));
+        assert_eq!(
+            dict.get(b"BitsPerComponent").and_then(Object::as_i64),
+            Some(8)
+        );
     }
 
     #[test]
     fn parse_inline_params_decodeparms_dict() {
-        use crate::resources::dict_ext::DictExt;
         // A CCITT G4 ImageMask inline image: the /DP value is an inline
         // dictionary `<</K -1 /Columns 277>>`.  It must round-trip into a
         // real Object::Dictionary so the codec sees /K = -1 (Group 4) rather
@@ -550,13 +557,12 @@ mod tests {
             .get(b"DecodeParms")
             .and_then(Object::as_dict)
             .expect("DecodeParms must parse into a dictionary");
-        assert_eq!(dp.get_i64(b"K"), Some(-1));
-        assert_eq!(dp.get_i64(b"Columns"), Some(277));
+        assert_eq!(dp.get(b"K").and_then(Object::as_i64), Some(-1));
+        assert_eq!(dp.get(b"Columns").and_then(Object::as_i64), Some(277));
     }
 
     #[test]
     fn parse_inline_params_decodeparms_dict_blackis1() {
-        use crate::resources::dict_ext::DictExt;
         // Boolean and predictor keys inside the inline DecodeParms dict must
         // also survive the round-trip (regression guard for the wider class
         // of dropped inline-DecodeParms keys).
@@ -566,9 +572,12 @@ mod tests {
             .get(b"DecodeParms")
             .and_then(Object::as_dict)
             .expect("DecodeParms must parse into a dictionary");
-        assert_eq!(dp.get_i64(b"K"), Some(0));
-        assert_eq!(dp.get_bool(b"BlackIs1"), Some(true));
-        assert_eq!(dp.get_bool(b"EncodedByteAlign"), Some(true));
+        assert_eq!(dp.get(b"K").and_then(Object::as_i64), Some(0));
+        assert_eq!(dp.get(b"BlackIs1").and_then(Object::as_bool), Some(true));
+        assert_eq!(
+            dp.get(b"EncodedByteAlign").and_then(Object::as_bool),
+            Some(true)
+        );
     }
 
     // ── decode_inline_image ────────────────────────────────────────────────────

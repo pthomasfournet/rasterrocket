@@ -265,27 +265,44 @@ pub fn changes_of_row(row: &[u8], width: u32) -> Vec<u32> {
 }
 
 /// Append the colour changes of the first `width` bits of `row` to
-/// `changes`.  A byte all of the current colour holds no change and is
-/// skipped whole.
+/// `changes`.
+///
+/// The row is read 64 pixels at a time as a big-endian word `w`, pixel `x`
+/// in bit `63 − x mod 64`.  Bit `63 − i` of `w ^ (w >> 1 | c << 63)`, where
+/// `c` is the colour of the pixel before the word (white before the row), is
+/// set exactly when pixel `i` of the word differs from its left neighbour.
+/// Reversed, the set bits are taken lowest first by trailing-zero counts;
+/// a word of one colour equal to `c` holds none.  The bits of the last word
+/// past `width` are masked off.
 fn push_changes(row: &[u8], width: u32, changes: &mut Vec<u32>) {
     assert!(
         row.len() as u64 * 8 >= u64::from(width),
         "the row holds fewer bits than its width"
     );
-    let mut black = false;
-    let mut x = 0;
-    while x < width {
-        let byte = row[(x / 8) as usize];
-        if x % 8 == 0 && width - x >= 8 && byte == if black { 0xFF } else { 0 } {
-            x += 8;
-            continue;
+    let bytes = &row[..width.div_ceil(8) as usize];
+    let (words, tail) = bytes.as_chunks::<8>();
+    let mut carry = 0u64;
+    let mut x0 = 0u32;
+    let mut push_word = |word: u64, valid: u32, x0: u32| {
+        let mut diff = word ^ ((word >> 1) | (carry << 63));
+        if valid < 64 {
+            diff &= !(u64::MAX >> valid);
         }
-        let bit = byte & (0x80 >> (x % 8)) != 0;
-        if bit != black {
-            changes.push(x);
-            black = bit;
+        let mut bits = diff.reverse_bits();
+        while bits != 0 {
+            changes.push(x0 + bits.trailing_zeros());
+            bits &= bits - 1;
         }
-        x += 1;
+        carry = word & 1;
+    };
+    for word in words {
+        push_word(u64::from_be_bytes(*word), (width - x0).min(64), x0);
+        x0 = x0.wrapping_add(64);
+    }
+    if !tail.is_empty() {
+        let mut word = [0u8; 8];
+        word[..tail.len()].copy_from_slice(tail);
+        push_word(u64::from_be_bytes(word), width - x0, x0);
     }
 }
 
@@ -512,6 +529,55 @@ mod tests {
         assert_eq!(changes_of_row(&[0x00, 0xFF, 0xFF, 0x0F], 32), [8, 24, 28]);
         assert_eq!(changes_of_row(&[0xFF, 0xFF, 0xFE], 23), [0]);
         assert_eq!(changes_of_row(&[0xFF, 0xFF, 0xFE], 24), [0, 23]);
+    }
+
+    /// The changes of a packed row read pixel by pixel.
+    fn changes_bit_by_bit(row: &[u8], width: u32) -> Vec<u32> {
+        let mut changes = Vec::new();
+        let mut black = false;
+        for x in 0..width {
+            let bit = row[(x / 8) as usize] & (0x80 >> (x % 8)) != 0;
+            if bit != black {
+                changes.push(x);
+                black = bit;
+            }
+        }
+        changes
+    }
+
+    /// The word-wise scan finds the changes the pixel-by-pixel one does, for
+    /// widths around the word and byte boundaries, rows of long runs and of
+    /// noise, and set padding bits past the width.
+    #[test]
+    fn word_wise_changes_match_a_pixel_scan() {
+        let mut state = 0x9E37_79B9u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+        for width in (1u32..=200).chain([255, 256, 257, 1000, 2551]) {
+            for kind in 0..6 {
+                let mut row = vec![0u8; width.div_ceil(8) as usize + kind % 2];
+                for byte in &mut row {
+                    *byte = match kind {
+                        0 | 1 => next().to_le_bytes()[3],
+                        2 | 3 => [0x00, 0xFF][(next() >> 31) as usize],
+                        _ => {
+                            if next() % 7 == 0 {
+                                next().to_le_bytes()[2]
+                            } else {
+                                0xFF
+                            }
+                        }
+                    };
+                }
+                assert_eq!(
+                    changes_of_row(&row, width),
+                    changes_bit_by_bit(&row, width),
+                    "width {width}, kind {kind}"
+                );
+            }
+        }
     }
 
     #[test]

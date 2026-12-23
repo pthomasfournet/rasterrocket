@@ -10,6 +10,8 @@
 //! exactly the bounding box, row-major.  The page bounds the kernel
 //! checks are those of the box, which a caller's box lies within.
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 use super::params::{BlitParams, blit_extents};
 use super::staged::{Direction, Staged, ensure, host_view, record_download, record_upload, stage};
 use super::{BackendError, GpuBackend, Result};
@@ -151,7 +153,9 @@ pub fn blit_image_box<'s, B: GpuBackend>(
     // `run_page` returns only once its page has completed or, on failure,
     // been waited on; nothing touches them in between.
     backend.run_page(|backend| {
+        // SAFETY: see the comment on `run_page` above.
         unsafe { record_upload(backend, d_cols, col_bytes.len()) }?;
+        // SAFETY: as above.
         unsafe { record_upload(backend, d_rows, row_bytes.len()) }?;
         backend.record_zero_buffer(&mut target.device, target_len)?;
         backend.record_blit_image(BlitParams {
@@ -167,8 +171,10 @@ pub fn blit_image_box<'s, B: GpuBackend>(
             bbox: [0, 0, box_w, box_h],
             filter,
         })?;
+        // SAFETY: as above.
         unsafe { record_download(backend, target, target_len) }
     })?;
+    // SAFETY: `run_page` returned, so the page that wrote `target` has completed or been waited on.
     let pixels = unsafe { host_view(backend, target) }?;
     Ok(&pixels[..target_len])
 }

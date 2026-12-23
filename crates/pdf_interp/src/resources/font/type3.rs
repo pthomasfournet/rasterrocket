@@ -6,11 +6,11 @@ use std::sync::Arc;
 use pdf::{Dictionary, Document, Object, ObjectId};
 
 use super::{
-    BaseEncoding, FontDescriptor, PdfFontKind, extract_encoding, extract_widths, number,
-    width_units,
+    BaseEncoding, FontDescriptor, PdfFontKind, extract_encoding, extract_widths, width_units,
 };
 use crate::content::Operator;
 use crate::renderer::encodings::glyph_name_for_code;
+use crate::resources::DictView;
 use crate::resources::font_substitute::SubstituteStyle;
 
 /// Decoded `CharProc` entry for a single Type 3 glyph.
@@ -89,14 +89,17 @@ pub(super) fn resolve_type3_font(
     id: Option<ObjectId>,
 ) -> FontDescriptor {
     let (first_char, real_widths) = extract_widths(doc, dict);
-    let font_matrix = extract_matrix(doc, dict, b"FontMatrix").unwrap_or_else(|| {
-        let font = id.map_or_else(|| "(direct)".to_owned(), |(n, g)| format!("({n}, {g})"));
-        log::warn!(
-            "font/type3: font {font} has no /FontMatrix of six numbers — glyph space taken as \
+    let font_matrix = DictView::new(doc, dict)
+        .f64_n::<6>(b"FontMatrix")
+        .filter(|m| m.iter().all(|v| v.is_finite()))
+        .unwrap_or_else(|| {
+            let font = id.map_or_else(|| "(direct)".to_owned(), |(n, g)| format!("({n}, {g})"));
+            log::warn!(
+                "font/type3: font {font} has no /FontMatrix of six numbers — glyph space taken as \
              text space"
-        );
-        IDENTITY
-    });
+            );
+            IDENTITY
+        });
     let (differences, base_encoding) = extract_encoding(doc, dict);
     let glyphs = dict
         .get(b"CharProcs")
@@ -213,20 +216,6 @@ fn charproc(doc: &Document, obj: &Object, name: &str, budget: &mut usize) -> Opt
             .map(Operator::into_owned)
             .collect(),
     })
-}
-
-/// The six numbers of the matrix at `dict[key]`, the array or its
-/// elements possibly indirect; `None` when absent, shorter than six or
-/// holding a non-number.
-fn extract_matrix(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<[f64; 6]> {
-    let arr = doc.resolve(dict.get(key)?).ok()?;
-    let values: Vec<f64> = arr
-        .as_array()?
-        .iter()
-        .take(6)
-        .map(|o| number(doc, o))
-        .collect::<Option<_>>()?;
-    values.try_into().ok()
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

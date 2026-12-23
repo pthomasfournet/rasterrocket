@@ -6,6 +6,8 @@
 //! device's conversion is the host's value for value, at 8 or 16 bits; [`icc_clut_matches_cpu`] checks a device against
 //! it.
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 use color::grid::{CmykGrid, NodeRange};
 
 use super::layout::{device_pixel_words, unpad_pixels};
@@ -140,7 +142,9 @@ fn convert_run<B: GpuBackend>(
         // borrowed mutably for this whole call and `run_page` returns only
         // once its page has completed or, on failure, been waited on.
         backend.run_page(|backend| {
+            // SAFETY: see the comment on `run_page` above.
             unsafe { record_upload(backend, d_cmyk, cmyk.len()) }?;
+            // SAFETY: as above.
             unsafe { record_upload(backend, d_clut, table.len()) }?;
             backend.record_icc_clut(IccClutParams {
                 cmyk: &d_cmyk.device,
@@ -149,8 +153,11 @@ fn convert_run<B: GpuBackend>(
                 n_pixels,
                 wide,
             })?;
+            // SAFETY: as above.
             unsafe { record_download(backend, d_rgb, device_len) }
         })?;
+        // SAFETY: `run_page` returned, so the page that wrote `d_rgb` has completed or been waited
+        // on.
         let device = unsafe { host_view(backend, d_rgb) }?;
         unpad_pixels(&device[..device_len], rgb, sample_bytes);
         Ok(())

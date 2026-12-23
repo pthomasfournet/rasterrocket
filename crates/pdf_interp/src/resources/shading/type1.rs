@@ -1,16 +1,15 @@
 //! Function-based (Type 1) shadings (PDF §8.7.4.5.2).
 
 use color::Sample;
-use pdf::{Dictionary, Document};
 use raster::pipe::Pattern;
 use raster::shading::function::FunctionPattern;
 
-use super::function::{Function, read_f64_array};
+use super::function::Function;
 use super::{Canvas, ShadingColour, Unresolved, device_to_space, transform_point};
 use crate::renderer::gstate::{ctm_multiply, ctm_transform};
+use crate::resources::DictView;
 use crate::resources::colorspace::EXACT_WORK_BUDGET;
 use crate::resources::lattice::{Axis, for_each_corner};
-use crate::resources::read_matrix;
 
 /// Most samples of a Type 1 shading's device lattice (12 MiB of RGB).
 const TYPE1_LATTICE_MAX: usize = 1 << 22;
@@ -304,17 +303,15 @@ fn sample_lattice<const N: usize, S: Sample, C: ShadingColour<N, S>>(
 
 /// The Domain `[x0, x1, y0, y1]` of a Type 1 shading: `[0 1 0 1]` when
 /// absent (PDF §8.7.4.5.2); a malformed one is logged and the default used.
-fn type1_domain(sh: &Dictionary) -> [f64; 4] {
+fn type1_domain(sh: DictView<'_>) -> [f64; 4] {
     const DEFAULT: [f64; 4] = [0.0, 1.0, 0.0, 1.0];
-    if sh.get(b"Domain").is_none() {
+    if sh.dict().get(b"Domain").is_none() {
         return DEFAULT;
     }
-    read_f64_array(sh, b"Domain", 4)
-        .and_then(|d| <[f64; 4]>::try_from(d.as_slice()).ok())
-        .unwrap_or_else(|| {
-            log::warn!("shading/type1: Domain is not four numbers — using [0 1 0 1]");
-            DEFAULT
-        })
+    sh.f64_n::<4>(b"Domain").unwrap_or_else(|| {
+        log::warn!("shading/type1: Domain is not four numbers — using [0 1 0 1]");
+        DEFAULT
+    })
 }
 
 /// A resolved Type 1 shading: its pattern and the heap bytes it holds.
@@ -332,8 +329,7 @@ struct Type1<'a, C> {
 }
 
 pub(super) fn resolve_function_based<const N: usize, S: Sample, C: ShadingColour<N, S>>(
-    doc: &Document,
-    sh: &Dictionary,
+    sh: DictView<'_>,
     cs: C,
     n: usize,
     ctm: &[f64; 6],
@@ -349,7 +345,10 @@ pub(super) fn resolve_function_based<const N: usize, S: Sample, C: ShadingColour
         log::warn!("shading/type1: degenerate Domain [{xd0},{xd1}]×[{yd0},{yd1}] — skipping");
         return Err(Unresolved::Skipped);
     }
-    let function = Function::load(doc, sh.get(b"Function").ok_or(Unresolved::Skipped)?);
+    let function = Function::load(
+        sh.doc(),
+        sh.dict().get(b"Function").ok_or(Unresolved::Skipped)?,
+    );
     // The point budget is the smaller of a count and the conversion work
     // budget over the cost of one point.
     let point_cost = function.cost().saturating_add(cs.conversion_cost()).max(1);
@@ -361,7 +360,7 @@ pub(super) fn resolve_function_based<const N: usize, S: Sample, C: ShadingColour
         domain,
         // PDF §8.7.4.5.2: `Matrix` maps shading space into the target
         // space the CTM maps to the device.
-        shading_ctm: read_matrix(sh).map_or(*ctm, |m| ctm_multiply(&m, ctm)),
+        shading_ctm: sh.matrix().map_or(*ctm, |m| ctm_multiply(&m, ctm)),
     };
     shading.pattern(canvas, bbox, TYPE1_LATTICE_MAX.min(affordable).max(4))
 }
@@ -476,7 +475,7 @@ impl<C> Type1<'_, C> {
 #[cfg(test)]
 mod tests {
     use color::SampleDepth;
-    use pdf::{Object, Stream};
+    use pdf::{Dictionary, Document, Object, Stream};
 
     use super::*;
     use crate::resources::colorspace::ColorSpace;
@@ -502,7 +501,8 @@ mod tests {
         };
         let ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         assert_eq!(
-            resolve_function_based::<3, u8, _>(&doc, &sh, cs, 1, &ctm, CANVAS, None).err(),
+            resolve_function_based::<3, u8, _>(DictView::new(&doc, &sh), cs, 1, &ctm, CANVAS, None)
+                .err(),
             Some(Unresolved::NoColour)
         );
         // Read only where the Domain does not reach, it is skipped all the
@@ -512,7 +512,15 @@ mod tests {
             ..CANVAS
         };
         assert_eq!(
-            resolve_function_based::<3, u8, _>(&doc, &sh, cs, 1, &ctm, elsewhere, None).err(),
+            resolve_function_based::<3, u8, _>(
+                DictView::new(&doc, &sh),
+                cs,
+                1,
+                &ctm,
+                elsewhere,
+                None
+            )
+            .err(),
             Some(Unresolved::NoColour)
         );
     }
@@ -623,7 +631,7 @@ mod tests {
             target: crate::ColourTarget::SRGB,
         };
         let ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-        resolve_function_based(doc, &sh, cs, 1, &ctm, CANVAS, None).ok()
+        resolve_function_based(DictView::new(doc, &sh), cs, 1, &ctm, CANVAS, None).ok()
     }
 
     /// The pixels of row `y` from `x0` to `x1` that `pattern` paints.

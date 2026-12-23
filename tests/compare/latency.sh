@@ -51,7 +51,8 @@ run() {
     fi
 }
 
-(cd "$root" && cargo build -q --release -p rasterrocket --example page_latency)
+# The harness is tied to this host's CPU, unless RUSTFLAGS says otherwise.
+(cd "$root" && RUSTFLAGS=${RUSTFLAGS:--C target-cpu=native} cargo build -q --release -p rasterrocket --example page_latency)
 run rr env RAYON_NUM_THREADS=1 taskset -c "$cpu" \
     "$root/target/release/examples/page_latency" "$dpi" "$@"
 run pf taskset -c "$cpu" "$venv/bin/python" -I "$here/pdfium_latency.py" "$dpi" "$@"

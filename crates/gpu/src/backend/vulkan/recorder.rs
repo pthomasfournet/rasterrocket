@@ -113,6 +113,7 @@ impl PageRecorder {
             .semaphore_type(vk::SemaphoreType::TIMELINE)
             .initial_value(0);
         let tl_info = vk::SemaphoreCreateInfo::default().push_next(&mut tl_type);
+        // SAFETY: the device is live and `tl_info` and its chain outlive the call.
         let timeline = unsafe { device.device.create_semaphore(&tl_info, None) }
             .map_err(vk_err("vkCreateSemaphore (timeline)"))?;
 
@@ -121,8 +122,10 @@ impl PageRecorder {
         let pool_info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::TRANSIENT)
             .queue_family_index(device.compute_queue_family);
+        // SAFETY: the device is live; the queue family is the device's compute family.
         let cmd_pool = unsafe { device.device.create_command_pool(&pool_info, None) }
             .map_err(vk_err("vkCreateCommandPool"))
+            // SAFETY: the semaphore was created above and nothing waits on it yet.
             .inspect_err(|_| unsafe { device.device.destroy_semaphore(timeline, None) })?;
 
         // Allocate the single command buffer.
@@ -130,8 +133,10 @@ impl PageRecorder {
             .command_pool(cmd_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
+        // SAFETY: `cmd_pool` was created above from this device.
         let cmd_buffers = unsafe { device.device.allocate_command_buffers(&alloc_info) }
             .map_err(vk_err("vkAllocateCommandBuffers"))
+            // SAFETY: the pool and the semaphore were created above and nothing uses them yet.
             .inspect_err(|_| unsafe {
                 device.device.destroy_command_pool(cmd_pool, None);
                 device.device.destroy_semaphore(timeline, None);
@@ -150,8 +155,10 @@ impl PageRecorder {
         let dp_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(MAX_DESC_SETS_PER_PAGE)
             .pool_sizes(&pool_sizes);
+        // SAFETY: the device is live and `dp_info` outlives the call.
         let desc_pool = unsafe { device.device.create_descriptor_pool(&dp_info, None) }
             .map_err(vk_err("vkCreateDescriptorPool"))
+            // SAFETY: the pool and the semaphore were created above and nothing uses them yet.
             .inspect_err(|_| unsafe {
                 device.device.destroy_command_pool(cmd_pool, None);
                 device.device.destroy_semaphore(timeline, None);
@@ -186,6 +193,9 @@ impl PageRecorder {
         }
         // Reset the command pool (frees/recycles the cmd buffer) and the
         // descriptor pool (frees all sets allocated last page).
+        // SAFETY: the recorder is `Idle`, so its last page was waited on (or never submitted) and
+        // none of its command buffers or descriptor sets is pending; the device is not lost; the
+        // mutex excludes other recorders of these pools.
         unsafe {
             self.device
                 .device
@@ -200,6 +210,8 @@ impl PageRecorder {
 
         let begin_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `s.cmd` was reset with its pool above and is recorded only under the mutex held
+        // here.
         unsafe {
             self.device
                 .device
@@ -240,6 +252,8 @@ impl PageRecorder {
         // follow the wait on the page's fence: a semaphore signal makes
         // writes available to the device domain only, and buffers of an
         // integrated GPU are read by the host in place.
+        // SAFETY: the state is `Recording`, so `s.cmd` is in the recording state, and the mutex
+        // held here excludes other recorders.
         unsafe {
             barrier::global(
                 &self.device.device,
@@ -609,6 +623,8 @@ impl PageRecorder {
         let alloc_info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(s.desc_pool)
             .set_layouts(&layouts);
+        // SAFETY: `s.desc_pool` is this device's pool, reset at `begin_page`, with fewer than
+        // `MAX_DESC_SETS_PER_PAGE` sets allocated (checked above); the mutex is held.
         let sets = unsafe { self.device.device.allocate_descriptor_sets(&alloc_info) }
             .map_err(vk_err("vkAllocateDescriptorSets"))?;
         let set = sets[0];

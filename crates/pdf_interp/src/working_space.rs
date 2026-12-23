@@ -74,21 +74,30 @@ impl WorkingSpace {
     /// The space as a matrix/TRC profile described by its tags alone: a
     /// CICP description would let a transform evaluate the standard curve
     /// instead of the tags, which the adjustments of a conversion edit.
+    /// Its colorants are those whose inverse is [`Self::pcs_to_linear`], so
+    /// a conversion out of the space and one into it share one matrix.
     #[must_use]
     pub fn profile(self) -> ColorProfile {
         let mut profile = ColorProfile::new_srgb();
         profile.cicp = None;
-        if self == Self::Wide {
-            let column = |c: usize| Xyzd {
-                x: ROMM_COLORANTS[0][c],
-                y: ROMM_COLORANTS[1][c],
-                z: ROMM_COLORANTS[2][c],
-            };
-            profile.red_colorant = column(0);
-            profile.green_colorant = column(1);
-            profile.blue_colorant = column(2);
-        }
+        let colorants = self.colorants();
+        let column = |c: usize| Xyzd {
+            x: colorants[0][c],
+            y: colorants[1][c],
+            z: colorants[2][c],
+        };
+        profile.red_colorant = column(0);
+        profile.green_colorant = column(1);
+        profile.blue_colorant = column(2);
         profile
+    }
+
+    /// The colorants of the space as columns, D50-adapted.
+    const fn colorants(self) -> Mat3 {
+        match self {
+            Self::Srgb => SRGB_D50_COLORANTS,
+            Self::Wide => ROMM_COLORANTS,
+        }
     }
 
     /// The D50 PCS → linear component matrix of the space.
@@ -215,6 +224,19 @@ pub(crate) struct LinearRgb {
     encoding: Encoding,
 }
 
+impl LinearRgb {
+    /// Bytes the conversion holds on the heap in its tables, counting a
+    /// table shared by two components twice.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let tables = |t: &[Arc<[f32]>; 3]| t.iter().map(|t| size_of_val(&**t)).sum::<usize>();
+        tables(&self.linear)
+            + match &self.encoding {
+                Encoding::Srgb => 0,
+                Encoding::Inverse(t) => tables(t),
+            }
+    }
+}
+
 /// The encoding of the linear components of a [`LinearRgb`]'s destination.
 #[derive(Debug, PartialEq)]
 enum Encoding {
@@ -241,7 +263,7 @@ impl Encoding {
 /// every 16-bit level, reaches `lin`, interpolated between the enclosing
 /// levels; the first level at or above `lin` when they are equal, and the
 /// end levels beyond the table's range.
-fn invert16(table: &[f32], lin: f32) -> u16 {
+pub(crate) fn invert16(table: &[f32], lin: f32) -> u16 {
     let above = table.partition_point(|&v| v < lin);
     let Some(&hi) = table.get(above) else {
         return u16::MAX;

@@ -1,31 +1,37 @@
 //! Whole-page raster from a [`PageCommands`] list: one submission and one
-//! wait per page.
+//! wait per band of the page, a page whose device page fits the device's
+//! `maxStorageBufferRange` and memory being one band.
 //!
 //! The host bins the commands into tiles ([`PageCommands::bin`]) and stages
 //! the five input arrays ([`crate::backend::staged`]): in place on a device
 //! whose buffers are host-mapped, otherwise into host buffers copied by the
-//! page's own command buffer.  The page then records the raster dispatch,
-//! one workgroup per tile, and on a device whose buffers the host does not
-//! map, a copy of the page into a host read-back buffer.  Every buffer is
-//! kept between pages and grown on demand.
+//! first band's command buffer.  Each band then records the raster
+//! dispatch, one workgroup per tile of its tile rows, and on a device whose
+//! buffers the host does not map, a copy of its rows into a host read-back
+//! buffer, sized for one band ([`crate::backend::page_job::Band`]).  Every
+//! buffer is kept between pages and grown on demand.
 //!
 //! The checks, the push constants, the inputs and the read-back are the
 //! backend's [`PageJob`]; this module stages, records and runs it.
 //!
 //! A page with outlines also binds a status buffer
-//! ([`crate::backend::kernel_status`]), zeroed by the page's command
+//! ([`crate::backend::kernel_status`]), zeroed by each band's command
 //! buffer before the raster and read back with the pixels; a fault it
-//! records fails the page before any pixel is copied.
+//! records fails the page before any pixel of the band is copied, the
+//! rows of the bands before it holding their pixels.
 //!
 //! A timed page ([`PageDevice::render_page_timed`]) also reads the host
 //! clock between its host stages and writes device timestamps between its
-//! device stages; an untimed page does neither.
+//! device stages, each stage's time summed over the bands; an untimed page
+//! does neither.
 
 use std::time::Duration;
 
 use crate::backend::kernel_status::{STATUS_BYTES, status_words};
 use crate::backend::page_device::{PageDevice, PageTimes};
-use crate::backend::page_job::{InputParts, Laps, PageJob};
+use crate::backend::page_job::{
+    BindingLimit, InputParts, Laps, PageJob, count_band, reserve_bands,
+};
 use crate::backend::staged::{
     Direction, Staged, ensure, host_view, record_download, record_upload, stage_parts,
 };
@@ -89,7 +95,6 @@ impl VulkanBackend {
         } else {
             KernelId::PageRaster
         };
-        let page_len = job.device_page_len;
         // Before any device buffer of the page is allocated: see
         // `host_pages`.
         super::host_pages::populate_for_write(&mut out[..job.span]);
@@ -98,8 +103,10 @@ impl VulkanBackend {
             self.device
                 .check_storage_range(input.what, device_size(input.len()))?;
         }
-        self.device
-            .check_storage_range("render_page pixels", device_size(page_len))?;
+        let rows = job.band_rows(BindingLimit {
+            limit: "maxStorageBufferRange",
+            max: u64::from(self.device.max_storage_buffer_range),
+        })?;
 
         // A lost device refuses the page before a buffer set is lent: a set
         // staged now may still be read by the unconfirmed page.
@@ -118,27 +125,24 @@ impl VulkanBackend {
         };
         let prepare = laps.lap();
         let staged_len = |input: &InputParts<'_>| input.len().max(EMPTY_INPUT.len());
-        // Every buffer of the page is grown before any is written; when
-        // memory runs out, the idle buffer sets are freed and the growth is
-        // retried once.  Staging then allocates nothing.
-        let reserve = |slots: &mut [Option<Staged<Self>>; 5],
-                       target: &mut Option<Staged<Self>>,
-                       status: &mut Option<Staged<Self>>| {
-            for (slot, input) in slots.iter_mut().zip(&inputs) {
-                ensure(self, slot, staged_len(input), Direction::ToDevice).map(drop)?;
-            }
-            ensure(self, target, page_len, Direction::ToHost).map(drop)?;
-            if with_status {
-                ensure(self, status, STATUS_BYTES, Direction::ToHost).map(drop)?;
-            }
-            Ok(())
-        };
-        match reserve(slots, target, status) {
-            Err(BackendError::OutOfMemory { .. }) if self.page_scratch.free_idle() > 0 => {
-                reserve(slots, target, status)?;
-            }
-            reserved => reserved?,
-        }
+        // Every buffer of the page is grown before any is written, the page
+        // for a band of `rows` rows; when memory runs out, `reserve_bands`
+        // frees the idle buffer sets, then narrows the band.  Staging then
+        // allocates nothing.
+        let rows = reserve_bands(
+            rows,
+            || self.page_scratch.free_idle(),
+            |rows| {
+                for (slot, input) in slots.iter_mut().zip(&inputs) {
+                    ensure(self, slot, staged_len(input), Direction::ToDevice).map(drop)?;
+                }
+                ensure(self, target, job.band_len(rows), Direction::ToHost).map(drop)?;
+                if with_status {
+                    ensure(self, status, STATUS_BYTES, Direction::ToHost).map(drop)?;
+                }
+                Ok(())
+            },
+        )?;
         let mut staged = Vec::with_capacity(slots.len());
         for (slot, input) in slots.iter_mut().zip(&inputs) {
             let len = input.len();
@@ -149,7 +153,7 @@ impl VulkanBackend {
             };
             staged.push((stage_parts(self, slot, parts)?, len));
         }
-        let target = ensure(self, target, page_len, Direction::ToHost)?;
+        let target = ensure(self, target, job.band_len(rows), Direction::ToHost)?;
         let mut status = if with_status {
             Some(ensure(self, status, STATUS_BYTES, Direction::ToHost)?)
         } else {
@@ -157,7 +161,7 @@ impl VulkanBackend {
         };
         let write = laps.lap();
 
-        // Query `i` of a timed page is written once every command before it
+        // Query `i` of a timed band is written once every command before it
         // has completed: 0 before the uploads, 1 after them and the zeroing
         // of the status words, 2 after the raster, 3 after the downloads.
         let stamp = |backend: &Self, query: u32| {
@@ -165,82 +169,106 @@ impl VulkanBackend {
                 backend.recorder.record_timestamp(c.pool(), query)
             })
         };
-        let mut record = Duration::ZERO;
-        // SAFETY (the recorded copies and the read below): the scratch is
-        // lent to this call alone for its whole duration, and `run_page` returns
-        // only once its page has completed or, on failure, been waited on;
-        // nothing touches the buffers in between.
-        let (run, held) = crate::backend::run_page_held(self, &self.page, |backend| {
-            if let Some(c) = clock {
-                backend
-                    .recorder
-                    .record_reset_queries(c.pool(), StageClock::COUNT)?;
-            }
-            stamp(backend, 0)?;
-            let mut handles = Vec::with_capacity(staged.len() + 1);
-            let mut sizes = Vec::with_capacity(staged.len() + 1);
-            for (input, len) in &mut staged {
-                let len = *len;
-                unsafe { record_upload(backend, input, len) }?;
-                handles.push(input.device.handle());
-                sizes.push(device_size(len));
-            }
-            if let Some(status) = status.as_deref() {
-                backend
-                    .recorder
-                    .record_zero_buffer(&status.device, STATUS_BYTES)?;
-            }
-            stamp(backend, 1)?;
-            handles.push(target.device.handle());
-            sizes.push(device_size(page_len));
-            if let Some(status) = status.as_deref() {
-                handles.push(status.device.handle());
-                sizes.push(device_size(STATUS_BYTES));
-            }
-            backend.recorder.dispatch_kernel(
-                kernel,
-                &handles,
-                &sizes,
-                &job.push,
-                (job.bins.tiles_x, job.bins.tiles_y, 1),
-            )?;
-            stamp(backend, 2)?;
-            unsafe { record_download(backend, target, page_len) }?;
-            if let Some(status) = status.as_deref_mut() {
-                unsafe { record_download(backend, status, STATUS_BYTES) }?;
-            }
-            stamp(backend, 3)?;
-            record = laps.lap();
-            Ok(())
-        });
-        run?;
-        let submit_wait = laps.lap();
-
-        // A fault means some pixel is wrong: no pixel reaches `out`.
-        let words = match status.as_deref() {
-            Some(status) => Some(status_words(
-                unsafe { host_view(self, status) }?
-                    .first_chunk::<STATUS_BYTES>()
-                    .ok_or_else(|| BackendError::msg("render_page: the status buffer is short"))?,
-            )),
-            None => None,
+        let mut times_sum = PageTimes {
+            prepare,
+            write,
+            ..PageTimes::default()
         };
-        let pixels = unsafe { host_view(self, target) }?;
-        job.finish(pixels, words.as_ref(), out, stride)?;
-        self.page_clock.record(held);
-        let read = laps.lap();
-        if let (Some(times), Some(clock)) = (times, clock) {
-            let [device_upload, device_raster, device_download] = clock.intervals()?;
-            *times = PageTimes {
-                prepare,
-                write,
-                record,
-                submit_wait,
-                read,
-                device_upload,
-                device_raster,
-                device_download,
+        let mut held_sum = Duration::ZERO;
+        // Each band is one submission: the first uploads the inputs, which
+        // stay on the device for the others; every band zeroes the status
+        // words, runs the raster over its tile rows and reads back its rows.
+        for (k, band) in job.bands(rows).enumerate() {
+            let band_len = job.band_len(band.rows);
+            let push = job.push(band);
+            let mut record = Duration::ZERO;
+            // SAFETY (the recorded copies and the read below): the scratch is
+            // lent to this call alone for its whole duration, and `run_page`
+            // returns only once its page has completed or, on failure, been
+            // waited on; nothing touches the buffers in between.
+            let (run, held) = crate::backend::run_page_held(self, &self.page, |backend| {
+                if let Some(c) = clock {
+                    backend
+                        .recorder
+                        .record_reset_queries(c.pool(), StageClock::COUNT)?;
+                }
+                stamp(backend, 0)?;
+                let mut handles = Vec::with_capacity(staged.len() + 2);
+                let mut sizes = Vec::with_capacity(staged.len() + 2);
+                for (input, len) in &mut staged {
+                    let len = *len;
+                    if k == 0 {
+                        // SAFETY: see the comment on `run_page_held` above: `input` is lent to
+                        // this page, which is waited on before it is written again.
+                        unsafe { record_upload(backend, input, len) }?;
+                    }
+                    handles.push(input.device.handle());
+                    sizes.push(device_size(len));
+                }
+                if let Some(status) = status.as_deref() {
+                    backend
+                        .recorder
+                        .record_zero_buffer(&status.device, STATUS_BYTES)?;
+                }
+                stamp(backend, 1)?;
+                handles.push(target.device.handle());
+                sizes.push(device_size(band_len));
+                if let Some(status) = status.as_deref() {
+                    handles.push(status.device.handle());
+                    sizes.push(device_size(STATUS_BYTES));
+                }
+                backend.recorder.dispatch_kernel(
+                    kernel,
+                    &handles,
+                    &sizes,
+                    &push,
+                    job.groups(band),
+                )?;
+                stamp(backend, 2)?;
+                // SAFETY: as for the uploads above.
+                unsafe { record_download(backend, target, band_len) }?;
+                if let Some(status) = status.as_deref_mut() {
+                    // SAFETY: as for the uploads above.
+                    unsafe { record_download(backend, status, STATUS_BYTES) }?;
+                }
+                stamp(backend, 3)?;
+                record = laps.lap();
+                Ok(())
+            });
+            run?;
+            count_band();
+            times_sum.record += record;
+            times_sum.submit_wait += laps.lap();
+
+            // A fault means some pixel of the band is wrong: none of its
+            // pixels reaches `out`.
+            let words = match status.as_deref() {
+                Some(status) => Some(status_words(
+                    // SAFETY: `run_page_held` returned, so the page that wrote `status` has
+                    // completed or been waited on.
+                    unsafe { host_view(self, status) }?
+                        .first_chunk::<STATUS_BYTES>()
+                        .ok_or_else(|| {
+                            BackendError::msg("render_page: the status buffer is short")
+                        })?,
+                )),
+                None => None,
             };
+            // SAFETY: as for `status` above.
+            let pixels = unsafe { host_view(self, target) }?;
+            job.finish(pixels, words.as_ref(), out, stride, band)?;
+            held_sum += held;
+            times_sum.read += laps.lap();
+            if let Some(clock) = clock {
+                let [device_upload, device_raster, device_download] = clock.intervals()?;
+                times_sum.device_upload += device_upload;
+                times_sum.device_raster += device_raster;
+                times_sum.device_download += device_download;
+            }
+        }
+        self.page_clock.record(held_sum);
+        if let Some(times) = times {
+            *times = times_sum;
         }
         drop(scratch);
         Ok(())
@@ -314,6 +342,7 @@ impl VulkanBackend {
         // SAFETY: the three buffers are this call's own, and `run_page`
         // returns only once the page has completed or been waited on.
         crate::backend::GpuBackend::run_page(self, |backend| {
+            // SAFETY: see the comment on `run_page` above.
             unsafe { record_upload(backend, input, operands.len()) }?;
             backend
                 .recorder
@@ -333,9 +362,13 @@ impl VulkanBackend {
                 &push,
                 (n.div_ceil(64), 1, 1),
             )?;
+            // SAFETY: as above.
             unsafe { record_download(backend, output, quotients_len) }?;
+            // SAFETY: as above.
             unsafe { record_download(backend, status, STATUS_BYTES) }
         })?;
+        // SAFETY: `run_page` returned, so the page that wrote `output` has completed or been waited
+        // on.
         let quotients = unsafe { host_view(self, output) }?[..quotients_len]
             .as_chunks::<4>()
             .0
@@ -346,6 +379,7 @@ impl VulkanBackend {
                 crate::backend::kernel_status::join(u32::from_ne_bytes(lo), u32::from_ne_bytes(hi))
             })
             .collect();
+        // SAFETY: as for `output` above.
         let status = unsafe { host_view(self, status) }?
             .first_chunk::<STATUS_BYTES>()
             .ok_or_else(|| BackendError::msg("floor_div_probe: the status buffer is short"))?;
@@ -385,16 +419,18 @@ mod tests {
     }
 
     #[test]
-    fn the_page_range_check_sizes_the_word_page() {
+    fn the_page_range_check_sizes_the_packed_page() {
         let Some(backend) = test_backend() else {
             return;
         };
         let max = usize::try_from(backend.device.max_storage_buffer_range)
             .expect("u32 fits usize on supported targets");
-        // A row of `n` pixels whose packed samples fit the range and whose
-        // device words do not.
-        for (packed, n) in [(3, max / 4 + 1), (6, max / 8 + 1)] {
-            assert!(n * packed <= max, "{n} pixels of {packed} bytes fit");
+        // A row of `n` pixels whose packed samples exceed the range.
+        for (packed, n) in [(3, max / 3 + 1), (6, max / 6 + 1)] {
+            assert!(
+                n * packed > max,
+                "{n} pixels of {packed} bytes exceed the range"
+            );
             let (_, len) = if packed == 3 {
                 device_page_bytes::<u8>(n, 1)
             } else {
@@ -404,14 +440,15 @@ mod tests {
             let err = backend
                 .device
                 .check_storage_range("render_page pixels", super::device_size(len))
-                .expect_err("the word page exceeds the range");
+                .expect_err("the page exceeds the range");
             assert!(
                 matches!(err, BackendError::DeviceLimit { need, .. } if need == super::device_size(len)),
                 "{err}"
             );
         }
-        assert_eq!(device_page_bytes::<u8>(5, 7), Some((20, 140)));
-        assert_eq!(device_page_bytes::<u16>(5, 7), Some((40, 280)));
+        assert_eq!(device_page_bytes::<u8>(5, 7), Some((16, 112)));
+        assert_eq!(device_page_bytes::<u16>(5, 7), Some((32, 224)));
+        assert_eq!(device_page_bytes::<u8>(4, 1), Some((12, 12)));
         assert_eq!(device_page_bytes::<u8>(usize::MAX / 2, 1), None);
     }
 

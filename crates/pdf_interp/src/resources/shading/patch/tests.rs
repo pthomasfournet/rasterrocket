@@ -355,7 +355,7 @@ fn continued_outline_shares_the_flagged_edge() {
 /// the shared edge, so the patch is the square `[3, 6] × [0, 3]`.
 #[test]
 fn a_flag_1_record_continues_from_the_shared_edge() {
-    let mut sh = Dictionary::new();
+    let mut sh = pdf::Dictionary::new();
     for (k, v) in [
         ("BitsPerCoordinate", 8),
         ("BitsPerComponent", 8),
@@ -402,9 +402,10 @@ fn a_flag_1_record_continues_from_the_shared_edge() {
     let decode = [0.0, 255.0, 0.0, 255.0, 0.0, 1.0];
     // page_h = 0: device y is the negated shading y.
     let ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    let format = VertexFormat::parse(&sh, 6, &decode, &ctm, 0.0).expect("format");
+    let sh = crate::resources::DictView::new(&doc, &sh);
+    let format = VertexFormat::parse(sh, 6, &decode, &ctm, 0.0).expect("format");
     let mut sink = TriangleSink::new();
-    decode_patch_mesh(&sh, &data, &source, &format, PatchKind::Coons, &mut sink);
+    decode_patch_mesh(sh, &data, &source, &format, PatchKind::Coons, &mut sink);
     let tris = sink.finish();
     assert_eq!(tris.len(), 4, "two uniform patches, two triangles each");
     let corners = |t: &[GouraudVertex; 3]| t.map(|v| [v.x, -v.y]);

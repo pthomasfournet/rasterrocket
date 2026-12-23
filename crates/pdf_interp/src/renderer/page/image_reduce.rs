@@ -461,6 +461,17 @@ impl Plan {
     /// Resample `src`, `src_w × src_h` pixels of `bpp` samples, into
     /// `out_w × out_h`.  `None` when `src` is not exactly that size.
     pub(super) fn resample<S: Sample>(&self, src: &[S], bpp: usize) -> Option<Vec<S>> {
+        raster::vectorised(Resample {
+            plan: self,
+            src,
+            bpp,
+        })
+    }
+
+    /// [`Self::resample`], inlined into the caller's vector tier.
+    #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+    #[inline(always)]
+    fn resample_rows<S: Sample>(&self, src: &[S], bpp: usize) -> Option<Vec<S>> {
         let (w, h) = (self.src_w as usize, self.src_h as usize);
         let row_len = w.checked_mul(bpp)?;
         if src.len() != row_len.checked_mul(h)? {
@@ -503,6 +514,8 @@ impl Plan {
     /// Make output row `out` from `acc`, the vertical pass's row carrying
     /// `frac` fraction bits over the samples `span`: through the column
     /// filter, or rounded where the columns are kept.
+    #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+    #[inline(always)]
     fn finish_row<S: Sample>(
         &self,
         acc: &mut [S::Wide],
@@ -532,8 +545,26 @@ impl Plan {
     }
 }
 
+/// [`Plan::resample`] of `src`, `bpp` samples per pixel, as a kernel of
+/// the host's vector tier.
+struct Resample<'a, S> {
+    plan: &'a Plan,
+    src: &'a [S],
+    bpp: usize,
+}
+
+impl<S: Sample> raster::Kernel for Resample<'_, S> {
+    type Output = Option<Vec<S>>;
+    #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+    #[inline(always)]
+    fn run(self) -> Self::Output {
+        self.plan.resample_rows(self.src, self.bpp)
+    }
+}
+
 /// `acc[x] += weight * row[x]` over a whole row.
-#[inline]
+#[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+#[inline(always)]
 fn accumulate_row<S: Sample>(acc: &mut [S::Wide], row: &[S], weight: u32) {
     let weight = <S::Wide as Wide>::of(weight);
     for (a, &v) in acc.iter_mut().zip(row) {
@@ -543,7 +574,8 @@ fn accumulate_row<S: Sample>(acc: &mut [S::Wide], row: &[S], weight: u32) {
 
 /// `round(v / 2^shift)` as a sample; the filter's sums never exceed
 /// `MAX << shift`.
-#[inline]
+#[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+#[inline(always)]
 fn round_shift<S: Sample>(v: S::Wide, shift: u32) -> S {
     let w = <S::Wide as Wide>::of;
     S::from_wide(((v + w(1 << (shift - 1))) >> shift).min(S::max_wide()))
@@ -554,6 +586,7 @@ fn round_shift<S: Sample>(v: S::Wide, shift: u32) -> S {
 ///
 /// The common shapes — one channel up to twelve taps, three channels up to
 /// eight — run a fully unrolled loop.
+#[inline(always)]
 fn reduce_row<S: Sample>(
     row: &[S::Wide],
     cols: &AxisFilter,
@@ -587,7 +620,8 @@ fn reduce_row<S: Sample>(
 }
 
 /// [`reduce_row`] for `N` channels and a filter `T` taps wide.
-#[inline]
+#[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+#[inline(always)]
 fn reduce_row_fixed<S: Sample, const N: usize, const T: usize>(
     row: &[S::Wide],
     cols: &AxisFilter,

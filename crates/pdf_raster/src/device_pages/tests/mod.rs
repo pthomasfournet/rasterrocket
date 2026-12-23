@@ -7,6 +7,8 @@ mod capture;
 mod scheduler;
 
 use gpu::backend::BackendError;
+#[cfg(feature = "cuda")]
+use gpu::backend::cuda::CudaBackend;
 #[cfg(all(windows, feature = "d3d12"))]
 use gpu::backend::d3d12::D3d12Backend;
 #[cfg(feature = "vulkan")]
@@ -60,6 +62,8 @@ impl Api for VulkanBackend {
             SessionDevicePages::Vulkan(pages) => pages,
             #[cfg(all(windows, feature = "d3d12"))]
             SessionDevicePages::D3d12(_) => panic!("Direct3D 12 GPU pages, not Vulkan"),
+            #[cfg(feature = "cuda")]
+            SessionDevicePages::Cuda(_) => panic!("CUDA GPU pages, not Vulkan"),
         }
     }
 
@@ -85,6 +89,8 @@ impl Api for D3d12Backend {
             SessionDevicePages::D3d12(pages) => pages,
             #[cfg(feature = "vulkan")]
             SessionDevicePages::Vulkan(_) => panic!("Vulkan GPU pages, not Direct3D 12"),
+            #[cfg(feature = "cuda")]
+            SessionDevicePages::Cuda(_) => panic!("CUDA GPU pages, not Direct3D 12"),
         }
     }
 
@@ -94,6 +100,35 @@ impl Api for D3d12Backend {
 
     fn lost_device() -> BackendError {
         gpu::backend::d3d12::device_removed_error("Signal")
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Api for CudaBackend {
+    const REQUIRE: &'static str = "PDF_RASTER_REQUIRE_CUDA";
+
+    fn select_from_env(config: &mut SessionConfig) {
+        config.cuda_device = SessionConfig::cuda_device_from_env();
+    }
+
+    fn pages(pages: &SessionDevicePages) -> &DevicePages<Self> {
+        match pages {
+            SessionDevicePages::Cuda(pages) => pages,
+            #[cfg(feature = "vulkan")]
+            SessionDevicePages::Vulkan(_) => panic!("Vulkan GPU pages, not CUDA"),
+            #[cfg(all(windows, feature = "d3d12"))]
+            SessionDevicePages::D3d12(_) => panic!("Direct3D 12 GPU pages, not CUDA"),
+        }
+    }
+
+    fn session_pages(pages: DevicePages<Self>) -> SessionDevicePages {
+        SessionDevicePages::Cuda(pages)
+    }
+
+    fn lost_device() -> BackendError {
+        gpu::backend::cuda::context_lost_error(
+            "cuStreamSynchronize failed: CUDA_ERROR_LAUNCH_FAILED",
+        )
     }
 }
 
@@ -237,7 +272,8 @@ macro_rules! scheduler_tests {
                 a_cancelled_recording_is_not_rendered_again,
                 concurrent_pages_all_render_on_the_device,
                 a_wide_page_renders_on_the_cpu_and_warns_once,
-                a_banded_page_renders_on_the_cpu_and_is_counted,
+                a_banded_page_is_offered_to_the_device,
+                a_banded_page_no_device_takes_renders_in_bands,
                 gpu_pages_need_vector_antialiasing,
                 held_pages_push_claims_to_the_other_device,
                 a_failed_device_leaves_the_others_in_service,
@@ -265,6 +301,13 @@ scheduler_tests!(
         concurrent_pages_spread_over_two_devices,
         a_lost_device_retires_and_the_page_renders_on_the_cpu,
     ]
+);
+
+#[cfg(feature = "cuda")]
+scheduler_tests!(
+    cuda,
+    gpu::backend::cuda::CudaBackend,
+    [a_lost_device_retires_and_the_page_renders_on_the_cpu]
 );
 
 #[cfg(all(windows, feature = "d3d12"))]

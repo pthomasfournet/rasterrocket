@@ -101,6 +101,20 @@ impl PartialEq for Transfer {
 impl Eq for Transfer {}
 
 impl Transfer {
+    /// Bytes the transfer holds on the heap: its functions, which other
+    /// transfers may share, and its 16-bit tables once made.
+    fn heap_bytes(&self) -> usize {
+        use pdf::Derived as _;
+        let table = |t: &OnceLock<Box<[u16]>>| t.get().map_or(0, |t| size_of_val(&**t));
+        self.functions
+            .iter()
+            .flatten()
+            .map(|f| size_of::<Function>() + f.heap_bytes())
+            .sum::<usize>()
+            + table(&self.rgb16)
+            + table(&self.ink16)
+    }
+
     /// The tables of the red, green, blue and gray functions, in that
     /// order, and the functions themselves, `None` for the identity.
     fn new(tables: &[[u8; 256]; 4], functions: [Option<Arc<Function>>; 4]) -> Self {
@@ -264,6 +278,16 @@ pub(crate) fn ext_gstate_transfer(doc: &Document, d: &Dictionary) -> Option<Tran
     let setting = match obj {
         Object::Reference(id) => {
             struct Cached(Option<TransferSetting>);
+            impl pdf::Derived for Cached {
+                fn heap_bytes(&self) -> usize {
+                    match &self.0 {
+                        Some(TransferSetting::Functions(t)) => {
+                            size_of::<Transfer>() + t.heap_bytes()
+                        }
+                        Some(TransferSetting::Identity) | None => 0,
+                    }
+                }
+            }
             doc.derived(*id, || {
                 let target = doc.get_object(*id).ok()?;
                 let target = target.as_ref();

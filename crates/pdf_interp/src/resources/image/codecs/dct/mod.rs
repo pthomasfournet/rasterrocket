@@ -4,7 +4,12 @@
 #[cfg(feature = "cache")]
 use crate::resources::image::ImageData;
 use crate::resources::image::colorspace::{Layout, Samples};
+use crate::resources::image::error::{Codec, DecodeError};
 
+#[cfg(test)]
+mod color_transform_tests;
+#[cfg(test)]
+mod draft_tests;
 #[cfg(test)]
 mod repair_tests;
 mod stream;
@@ -19,6 +24,28 @@ use gpu::cache::{
 
 // ── DCTDecode (JPEG) ──────────────────────────────────────────────────────────
 
+/// The fraction of its size a `DCTDecode` image of `width × height`
+/// samples is decoded at, under a draft, for a draw over `draw_size`
+/// device pixels, as its denominator: the largest of 8, 4 and 2 that
+/// divides both dimensions and leaves the image no smaller than the draw
+/// along either axis, else 1.  A dimension the denominator does not divide
+/// would leave a last column or row that averages the frame's padding.
+pub(crate) fn dct_scale_denominator(width: u32, height: u32, draw_size: Option<(u32, u32)>) -> u8 {
+    let Some((draw_w, draw_h)) = draw_size else {
+        return 1;
+    };
+    [8_u8, 4, 2]
+        .into_iter()
+        .find(|&d| {
+            let d = u32::from(d);
+            width.is_multiple_of(d)
+                && height.is_multiple_of(d)
+                && width / d >= draw_w
+                && height / d >= draw_h
+        })
+        .unwrap_or(1)
+}
+
 /// Decode a `DCTDecode` (JPEG) stream.
 ///
 /// `pdf_w` and `pdf_h` from the PDF stream dict are used only for a size sanity
@@ -29,6 +56,27 @@ use gpu::cache::{
 /// them: an Adobe JPEG that stores inverted ink carries `/Decode [1 0 1 0 1
 /// 0 1 0]`, which the colour conversion applies, so no inversion is implied
 /// by the JPEG itself.  A YCCK stream is converted to CMYK here.
+///
+/// `reduce_for`, the device-pixel extent of the draw under a
+/// [`JpegDraft`](crate::resources::image::JpegDraft) that allows it, asks,
+/// on the CPU, for a decode at a fraction of the frame's size when the
+/// frame has the dictionary's dimensions (see [`dct_scale_denominator`]).
+/// Such a decode is neither looked up in nor kept by the device image
+/// cache.
+///
+/// `color_transform` is the `/ColorTransform` entry of the filter's
+/// parameters ([`color_transform`]).  A stream with an Adobe APP14 segment
+/// takes its colour transform from that segment.  Without one, a
+/// `/ColorTransform` of 0 makes three components RGB, unconverted, and a
+/// non-zero one makes four components YCCK.  Otherwise the decoder decides:
+/// three components are YCbCr and four CMYK, the entry's defaults of 1 and
+/// 0, except that three components identified `R`, `G`, `B` with no JFIF
+/// segment are RGB.
+///
+/// # Errors
+/// [`DecodeError::Codec`] for a stream without a usable frame header, of
+/// a component count other than 1, 3 or 4, or that the decoder refuses;
+/// [`DecodeError::OverBudget`] for a frame over the decode budget.
 #[expect(
     clippy::too_many_lines,
     reason = "GPU dispatch paths (nvjpeg, vaapi) plus the CPU decode path are each short; \
@@ -53,8 +101,10 @@ pub(in crate::resources::image) fn decode_dct(
         )
     )]
     ctx: &mut crate::resources::image::ImageDecodeCtx<'_>,
+    color_transform: Option<bool>,
+    reduce_for: Option<(u32, u32)>,
     #[cfg(feature = "cache")] cache_ctx: Option<&DctCacheCtx<'_>>,
-) -> Option<Samples> {
+) -> Result<Samples, DecodeError> {
     use zune_core::bytestream::ZCursor;
     use zune_core::colorspace::ColorSpace as ZColorSpace;
     use zune_core::options::DecoderOptions;
@@ -68,8 +118,24 @@ pub(in crate::resources::image) fn decode_dct(
     #[cfg(feature = "vaapi")]
     let vaapi = ctx.vaapi;
 
+    // A stream whose input colour space `/ColorTransform` may replace is
+    // decoded on the CPU alone: the device decoders resolve the colour space
+    // from the stream, and the image cache shares samples between streams of
+    // equal bytes, whatever their parameters.
+    #[cfg(any(feature = "cache", feature = "nvjpeg", feature = "vaapi"))]
+    let host_only = color_transform.is_some_and(|transform| {
+        jpeg_sof(data).is_some_and(|sof| forced_input(sof.components, transform).is_some())
+    });
+
+    // The denominator of the decode's scale: the frame's dimensions must
+    // be the dictionary's, which every draw of the image shares.
+    let denominator = jpeg_sof(data)
+        .filter(|sof| (u32::from(sof.width), u32::from(sof.height)) == (pdf_w, pdf_h))
+        .map_or(1, |_| dct_scale_denominator(pdf_w, pdf_h, reduce_for));
+
     #[cfg(feature = "cache")]
-    let cache_ctx = cache_ctx.filter(|ctx| !ctx.draw_reduces(data));
+    let cache_ctx =
+        cache_ctx.filter(|ctx| !host_only && denominator == 1 && !ctx.draw_reduces(data));
 
     // Device-image-cache fast path: if a cache is wired in and the encoded
     // bytes are already cached (cross-document content-hash dedup),
@@ -81,7 +147,7 @@ pub(in crate::resources::image) fn decode_dct(
     #[cfg(feature = "cache")]
     let cache_miss_hash: Option<ContentHash> = match cache_ctx {
         Some(ctx) => match try_decode_dct_cached_lookup(data, pdf_w, pdf_h, ctx) {
-            Ok(img) => return Some(img),
+            Ok(img) => return Ok(img),
             Err(hash) => Some(hash),
         },
         None => None,
@@ -101,7 +167,7 @@ pub(in crate::resources::image) fn decode_dct(
     // see the constant's docs). The expect is on the per-call site; the
     // threshold itself is not a constant truth.
     #[cfg(feature = "nvjpeg")]
-    if let Some(dec) = gpu {
+    if let Some(dec) = gpu.filter(|_| !host_only) {
         let is_eligible = matches!(
             jpeg_variant,
             Some(gpu::JpegVariant::Baseline | gpu::JpegVariant::Progressive)
@@ -115,7 +181,7 @@ pub(in crate::resources::image) fn decode_dct(
             && area_above_threshold
             && let Some(img) = decode_dct_gpu_path(data, pdf_w, pdf_h, dec)
         {
-            return Some(img);
+            return Ok(img);
         }
     }
 
@@ -125,6 +191,7 @@ pub(in crate::resources::image) fn decode_dct(
     // the VapiJpegDecoder, eliminating Mesa driver contention across Rayon workers.
     #[cfg(feature = "vaapi")]
     if let Some(handle) = vaapi
+        && !host_only
         && matches!(jpeg_variant, Some(gpu::JpegVariant::Baseline))
         && {
             #[expect(
@@ -136,30 +203,32 @@ pub(in crate::resources::image) fn decode_dct(
         }
         && let Some(img) = decode_dct_queue_path(data, pdf_w, pdf_h, handle)
     {
-        return Some(img);
+        return Ok(img);
     }
 
     // ── CPU path ──────────────────────────────────────────────────────────────
     let Some(sof) = jpeg_sof(data) else {
-        log::warn!("image: DCTDecode: not a valid JPEG stream");
-        return None;
+        return Err(DecodeError::codec(Codec::Dct, "not a valid JPEG stream"));
     };
     if stream::height_unknown(sof.height) {
         // The repair takes such a frame's height from `/Height` when the
         // widths agree; otherwise the line count, and with it the extent of
         // the image the page maps the samples onto, is unknown.
-        log::warn!(
-            "image: DCTDecode: frame height {:#06X} (unknown) and width {} differs from /Width {pdf_w}",
-            sof.height,
-            sof.width
-        );
-        return None;
+        return Err(DecodeError::codec(
+            Codec::Dct,
+            format!(
+                "frame height {:#06X} (unknown) and width {} differs from /Width {pdf_w}",
+                sof.height, sof.width
+            ),
+        ));
     }
     let components = match sof.components {
         n @ (1 | 3 | 4) => n,
         n => {
-            log::warn!("image: DCTDecode: unexpected component count {n}");
-            return None;
+            return Err(DecodeError::codec(
+                Codec::Dct,
+                format!("unexpected component count {n}"),
+            ));
         }
     };
     // The frame header's dimensions, not the dictionary's, size the decode,
@@ -168,10 +237,8 @@ pub(in crate::resources::image) fn decode_dct(
     // The coefficients a decoder holds whole (a progressive frame, a
     // sequential one coded in several scans) get what the samples leave.
     let (sof_w, sof_h) = (u32::from(sof.width), u32::from(sof.height));
-    if let Err(e) = crate::resources::image::decode_budget(sof_w, sof_h, usize::from(components)) {
-        log::warn!("image: DCTDecode: {e}");
-        return None;
-    }
+    crate::resources::image::decode_budget(sof_w, sof_h, usize::from(components))
+        .map_err(|e| DecodeError::OverBudget(format!("DCTDecode: {e}")))?;
     let coefficient_budget = crate::resources::image::MAX_DECODED_BYTES.saturating_sub(
         crate::resources::image::decoded_bytes(sof_w, sof_h, usize::from(components)),
     );
@@ -194,25 +261,35 @@ pub(in crate::resources::image) fn decode_dct(
         .set_strict_mode(false);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
     decoder.set_max_coefficient_bytes(usize::try_from(coefficient_budget).unwrap_or(usize::MAX));
+    decoder.set_scale_denominator(denominator);
 
-    // An Adobe APP14 transform other than 0 marks a four-component stream as
-    // YCCK. The decoder has no YCCK → CMYK mapping, so request YCCK unchanged
-    // and convert it below.
-    let ycck = components == 4 && {
+    // The decoder resolves the input colour space from the headers; with no
+    // Adobe APP14 segment, `/ColorTransform` may replace it.
+    if components > 1 {
         decoder
             .decode_headers()
-            .map_err(|e| log::warn!("image: DCTDecode header error: {e}"))
-            .ok()?;
-        decoder.input_colorspace() == Some(ZColorSpace::YCCK)
-    };
+            .map_err(|e| DecodeError::codec(Codec::Dct, format!("header error: {e}")))?;
+        if decoder.adobe_transform().is_none()
+            && let Some(input) =
+                color_transform.and_then(|transform| forced_input(components, transform))
+        {
+            decoder
+                .set_input_colorspace(input)
+                .map_err(|e| DecodeError::codec(Codec::Dct, format!("/ColorTransform: {e}")))?;
+        }
+    }
+
+    // An Adobe APP14 transform other than 0, or a `/ColorTransform` other
+    // than 0, marks a four-component stream as YCCK. The decoder has no
+    // YCCK → CMYK mapping, so request YCCK unchanged and convert it below.
+    let ycck = components == 4 && decoder.input_colorspace() == Some(ZColorSpace::YCCK);
     if ycck {
         decoder.set_options(options.jpeg_set_out_colorspace(ZColorSpace::YCCK));
     }
 
     let mut pixels = decoder
         .decode()
-        .map_err(|e| log::warn!("image: DCTDecode decode error: {e}"))
-        .ok()?;
+        .map_err(|e| DecodeError::codec(Codec::Dct, format!("decode error: {e}")))?;
     let intact_rows = decoder.intact_rows();
     let partial = (intact_rows < usize::from(sof.height)).then(|| {
         format!(
@@ -225,16 +302,17 @@ pub(in crate::resources::image) fn decode_dct(
         ycck_to_adobe_cmyk(&mut pixels);
     }
 
-    let jpeg_info = decoder.info().or_else(|| {
-        log::warn!("image: DCTDecode: JPEG info unavailable after decode");
-        None
-    })?;
-    let jw = u32::from(jpeg_info.width);
-    let jh = u32::from(jpeg_info.height);
+    // The decoded size: the frame's, or a fraction of it.
+    let (jw, jh) = decoder
+        .scaled_dimensions()
+        .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
+        .ok_or_else(|| DecodeError::codec(Codec::Dct, "JPEG info unavailable after decode"))?;
 
     if jw == 0 || jh == 0 {
-        log::warn!("image: DCTDecode: JPEG reported zero dimensions {jw}×{jh}");
-        return None;
+        return Err(DecodeError::codec(
+            Codec::Dct,
+            format!("JPEG reported zero dimensions {jw}×{jh}"),
+        ));
     }
 
     // Validate the pixel buffer length against the dimensions used below.
@@ -244,17 +322,20 @@ pub(in crate::resources::image) fn decode_dct(
         .checked_mul(jh as usize)
         .and_then(|n| n.checked_mul(usize::from(components)));
     if expected_pixels.is_none_or(|e| pixels.len() < e) {
-        log::warn!(
-            "image: DCTDecode: pixel buffer length {} inconsistent with \
-             {jw}×{jh}×{components} — skipping",
-            pixels.len()
-        );
-        return None;
+        return Err(DecodeError::codec(
+            Codec::Dct,
+            format!(
+                "pixel buffer length {} inconsistent with {jw}×{jh}×{components}",
+                pixels.len()
+            ),
+        ));
     }
 
-    if jw != pdf_w || jh != pdf_h {
+    if (u32::from(sof.width), u32::from(sof.height)) != (pdf_w, pdf_h) {
         log::debug!(
-            "image: DCTDecode: PDF dict says {pdf_w}×{pdf_h}, JPEG reports {jw}×{jh} — using JPEG dims"
+            "image: DCTDecode: PDF dict says {pdf_w}×{pdf_h}, JPEG reports {}×{} — using JPEG dims",
+            sof.width,
+            sof.height
         );
     }
 
@@ -263,7 +344,7 @@ pub(in crate::resources::image) fn decode_dct(
         // An incomplete decode is not cached: a later hit would draw it
         // without reporting that the page is incomplete.
         cpu.partial = partial;
-        return Some(cpu);
+        return Ok(cpu);
     }
 
     // Insert into the cache so the next render of this PDF
@@ -272,9 +353,38 @@ pub(in crate::resources::image) fn decode_dct(
     // the hash from the lookup-miss path to skip a second BLAKE3.
     #[cfg(feature = "cache")]
     if let (Some(ctx), Some(hash)) = (cache_ctx, cache_miss_hash) {
-        return Some(try_decode_dct_cached_insert(cpu, hash, ctx));
+        return Ok(try_decode_dct_cached_insert(cpu, hash, ctx));
     }
-    Some(cpu)
+    Ok(cpu)
+}
+
+/// The `/ColorTransform` entry of a `DCTDecode` filter's parameters `parms`
+/// (PDF 32000-1 §7.4.8, Table 13): whether the encoder transformed the
+/// colour components, `None` when the entry is absent or not a number.
+/// The dictionary and the entry may be indirect.
+pub(in crate::resources::image) fn color_transform(
+    doc: &pdf::Document,
+    parms: Option<&pdf::Object>,
+) -> Option<bool> {
+    let parms = doc.resolve(parms?).ok()?;
+    let parms = crate::resources::DictView::new(doc, parms.as_dict()?);
+    parms.i64(b"ColorTransform").map(|transform| transform != 0)
+}
+
+/// The input colour space a `/ColorTransform` of `transform` gives a
+/// stream of `components` without an Adobe APP14 segment, where it differs
+/// from the one the decoder resolves: RGB for three untransformed
+/// components, YCCK for four transformed ones.
+const fn forced_input(
+    components: u8,
+    transform: bool,
+) -> Option<zune_core::colorspace::ColorSpace> {
+    use zune_core::colorspace::ColorSpace;
+    match (components, transform) {
+        (3, false) => Some(ColorSpace::RGB),
+        (4, true) => Some(ColorSpace::YCCK),
+        _ => None,
+    }
 }
 
 /// Device-image-cache plumbing for `decode_dct`.  When set, [`decode_dct`]

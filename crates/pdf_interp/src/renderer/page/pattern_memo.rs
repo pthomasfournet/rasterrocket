@@ -17,7 +17,7 @@
 //! the canvas's ink setup, which decide the ink they hold.  A raster
 //! rendered while the page's work budget ran out is not kept.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -144,6 +144,9 @@ impl RasterKey {
 pub(super) struct TilingCell {
     pub(super) desc: TilingDescriptor,
     pub(super) ops: Vec<Operator<'static>>,
+    /// The rendering intents the content marks under (see
+    /// [`crate::PageDiagnostics::content_intents`]), once it has run.
+    pub(super) intents: Cell<Option<crate::IntentSet>>,
 }
 
 /// A rasterised tiling cell.
@@ -368,11 +371,12 @@ impl PageRenderer<'_> {
         region: Option<PixelRect>,
     ) -> Result<Rc<ShadingPattern>, Unresolved> {
         let canvas = self.shading_canvas(region);
-        let kind = self.canvas.kind();
-        let pattern_ctm = self.pattern_ctm;
+        let kind = self.target.canvas.kind().painted();
+        let pattern_ctm = self.stream.pattern_ctm;
         let separator = self.separator(false);
         let key = PlacedKey::new(
-            self.resources
+            self.stream
+                .resources
                 .pattern_key(name)
                 .ok_or(Unresolved::Skipped)?,
             &pattern_ctm,
@@ -380,9 +384,11 @@ impl PageRenderer<'_> {
             (kind, &separator),
             self.default_spaces_context(),
         );
-        let (resources, ink_map) = (&self.resources, &self.ink_map);
+        let (resources, ink_map) = (&self.stream.resources, &self.target.ink_map);
         let mut cause = Unresolved::Skipped;
-        self.pattern_memo
+        self.page
+            .memos
+            .pattern
             .borrow_mut()
             .shading_pattern(key, &canvas, |whole| {
                 let canvas = Canvas {
@@ -413,10 +419,11 @@ impl PageRenderer<'_> {
         region: Option<PixelRect>,
     ) -> Result<Rc<ResolvedShading>, Unresolved> {
         let canvas = self.shading_canvas(region);
-        let kind = self.canvas.kind();
+        let kind = self.target.canvas.kind().painted();
         let separator = self.separator(false);
         let key = PlacedKey::new(
-            self.resources
+            self.stream
+                .resources
                 .shading_key(name)
                 .ok_or(Unresolved::Skipped)?,
             ctm,
@@ -424,9 +431,11 @@ impl PageRenderer<'_> {
             (kind, &separator),
             self.default_spaces_context(),
         );
-        let (resources, ink_map) = (&self.resources, &self.ink_map);
+        let (resources, ink_map) = (&self.stream.resources, &self.target.ink_map);
         let mut cause = Unresolved::Skipped;
-        self.pattern_memo
+        self.page
+            .memos
+            .pattern
             .borrow_mut()
             .shading(key, &canvas, |whole| {
                 let canvas = Canvas {
@@ -468,7 +477,7 @@ impl PageRenderer<'_> {
         Canvas {
             width: f64::from(self.page_width),
             height: f64::from(self.page_height),
-            depth: self.canvas.kind().depth(),
+            depth: self.target.canvas.kind().depth(),
             target: self.colour_target(),
             region: Some(region),
         }
@@ -478,10 +487,11 @@ impl PageRenderer<'_> {
     /// image resolved here takes; `None` when the resources in effect have
     /// none.
     pub(super) fn default_spaces_context(&self) -> Option<ObjectId> {
-        self.resources.has_default_spaces().then(|| {
-            self.resources
+        self.stream.resources.has_default_spaces().then(|| {
+            self.stream
+                .resources
                 .color_space_source()
-                .unwrap_or_else(|| self.resources.resource_context_id())
+                .unwrap_or_else(|| self.stream.resources.resource_context_id())
         })
     }
 
@@ -489,26 +499,30 @@ impl PageRenderer<'_> {
     /// content parsed, from the memo when kept.  A tiling pattern is a
     /// stream, so only an indirect one resolves.
     pub(super) fn memo_tiling_cell(&self, name: &[u8]) -> Option<Rc<TilingCell>> {
-        let Some(ResourceKey::Object(id)) = self.resources.pattern_key(name) else {
+        let Some(ResourceKey::Object(id)) = self.stream.resources.pattern_key(name) else {
             return None;
         };
-        let context = self.resources.identity();
-        self.pattern_memo.borrow_mut().cell(id, context, || {
-            self.resources.tiling_pattern(name).map(|desc| {
+        let context = self.stream.resources.identity();
+        self.page.memos.pattern.borrow_mut().cell(id, context, || {
+            self.stream.resources.tiling_pattern(name).map(|desc| {
                 // The cell's inline images name colour spaces from the
                 // pattern's own resources, or the parent context's when it
                 // has none.
                 let cell_resources = if desc.has_own_resources {
-                    self.resources.for_context(desc.stream_id)
+                    self.stream.resources.for_context(desc.stream_id)
                 } else {
-                    self.resources.inherited()
+                    self.stream.resources.inherited()
                 };
                 let components = |name: &[u8]| cell_resources.inline_image_components(name);
                 let ops = crate::content::parse_with(&desc.content, Some(&components))
                     .into_iter()
                     .map(Operator::into_owned)
                     .collect();
-                Rc::new(TilingCell { desc, ops })
+                Rc::new(TilingCell {
+                    desc,
+                    ops,
+                    intents: Cell::new(None),
+                })
             })
         })
     }
@@ -521,12 +535,14 @@ impl PageRenderer<'_> {
         key: RasterKey,
         render: impl FnOnce(&mut Self) -> Option<CellRaster>,
     ) -> Option<CellRaster> {
-        if let Some(kept) = self.pattern_memo.borrow().raster(&key) {
+        if let Some(kept) = self.page.memos.pattern.borrow().raster(&key) {
             return Some(kept);
         }
         let raster = render(self)?;
-        if self.budget_exceeded.is_none() {
-            self.pattern_memo
+        if self.page.watchdog.budget_exceeded.is_none() {
+            self.page
+                .memos
+                .pattern
                 .borrow_mut()
                 .insert_raster(key, raster.clone());
         }
@@ -636,7 +652,7 @@ mod tests {
         };
         let (gray, rgb) = (resources("DeviceGray"), resources("DeviceRGB"));
         let mut renderer = PageRenderer::new(1, 1, &doc, (4, 0));
-        let page = renderer.resources.inherited();
+        let page = renderer.stream.resources.inherited();
         let image_len = |renderer: &PageRenderer<'_>| {
             let cell = renderer.memo_tiling_cell(b"P").expect("cell");
             match cell.ops.first() {
@@ -644,16 +660,16 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         };
-        renderer.resources = page.with_resources((10, 0), gray.as_dict().unwrap());
+        renderer.stream.resources = page.with_resources((10, 0), gray.as_dict().unwrap());
         assert_eq!(image_len(&renderer), 1);
-        renderer.resources = page.with_resources((11, 0), rgb.as_dict().unwrap());
+        renderer.stream.resources = page.with_resources((11, 0), rgb.as_dict().unwrap());
         assert_eq!(image_len(&renderer), 3);
 
         // Sets built over dictionaries share their font-cache context, not
         // their cells.
-        renderer.resources = page.with_resources((0, 0), gray.as_dict().unwrap());
+        renderer.stream.resources = page.with_resources((0, 0), gray.as_dict().unwrap());
         assert_eq!(image_len(&renderer), 1);
-        renderer.resources = page.with_resources((0, 0), rgb.as_dict().unwrap());
+        renderer.stream.resources = page.with_resources((0, 0), rgb.as_dict().unwrap());
         assert_eq!(image_len(&renderer), 3);
     }
 

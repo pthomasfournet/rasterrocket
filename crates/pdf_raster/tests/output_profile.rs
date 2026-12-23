@@ -59,6 +59,7 @@ fn planes(canvas: BandBitmap<'_>) -> (Vec<u32>, Vec<u32>) {
         BandBitmap::Gray16(b) => of(b),
         BandBitmap::Cmyk8(b) => of(b),
         BandBitmap::Cmyk16(b) => of(b),
+        _ => panic!("unexpected band format"),
     }
 }
 

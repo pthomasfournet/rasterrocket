@@ -7,6 +7,10 @@
 //! alpha channel.  `Mono1` returns [`EncodeError::UnsupportedMode`].  A
 //! resolution, when given, is written as a `pHYs` chunk.
 //!
+//! Rows are compressed as they are written, each with the filter
+//! `row_filter` chooses for it, so an image written whole and one written
+//! in bands give the same bytes.
+//!
 //! PNG is lossless and carries transparency; prefer it to PPM when the bitmap
 //! has an alpha plane.
 
@@ -39,8 +43,8 @@ use crate::{EncodeError, pack_bilevel_row};
 ///
 /// # Errors
 ///
-/// Returns [`EncodeError::UnsupportedMode`] for `Mono1` bitmaps, or when the
-/// pixel buffer size overflows `usize`; [`EncodeError::InvalidInput`] for a
+/// Returns [`EncodeError::UnsupportedMode`] for `Mono1` bitmaps;
+/// [`EncodeError::InvalidInput`] for a
 /// profile of another colour space than the image's, or a resolution
 /// outside what `pHYs` holds (see [`pixels_per_metre`]).
 /// Returns [`EncodeError::Io`] or [`EncodeError::PngEncoder`] on failure.
@@ -81,24 +85,21 @@ pub fn write_png_bilevel<W: Write>(
         ));
     }
     icc::check(icc, RowLayout::Bilevel)?;
-    let row_bytes = RowLayout::Bilevel.row_bytes(luma.width);
-    let mut buf = vec![
-        0u8;
-        row_bytes.checked_mul(luma.height as usize).ok_or(
-            EncodeError::UnsupportedMode("image too large: pixel buffer would overflow usize")
-        )?
-    ];
-    for (y, row) in (0..luma.height).zip(buf.chunks_exact_mut(row_bytes)) {
-        pack_bilevel_row(&luma.row_bytes(y)[..luma.width as usize], row);
-        black_is_zero(row, luma.width);
-    }
     let mut writer = png_encoder(
         out,
         (luma.width, luma.height),
         (::png::ColorType::Grayscale, ::png::BitDepth::One),
         Header { dpi, icc },
     )?;
-    writer.write_image_data(&buf)?;
+    let mut row = vec![0u8; RowLayout::Bilevel.row_bytes(luma.width)];
+    let mut rows = FilteredRows::new(&mut writer, row.len(), 1)?;
+    for y in 0..luma.height {
+        pack_bilevel_row(&luma.row_bytes(y)[..luma.width as usize], &mut row);
+        black_is_zero(&mut row, luma.width);
+        rows.push(&row)?;
+    }
+    rows.finish()?;
+    writer.finish()?;
     Ok(())
 }
 
@@ -160,32 +161,114 @@ fn png_encoder<W: Write>(
     let mut encoder = ::png::Encoder::with_info(out, info)?;
     encoder.set_color(color);
     encoder.set_depth(depth);
-    // Deflate level 1 keeps encode time low across hundreds of pages.  Set
-    // before the filter: `set_compression`/`set_deflate_compression` also
-    // pick a filter, so choosing the filter afterwards is what makes it stick.
-    encoder.set_deflate_compression(::png::DeflateCompression::Level(1));
-    // Adaptive picks a filter per row rather than committing to one for the
-    // whole image, which matters because page renders are not homogeneous:
-    // measured over 21 rendered pages at 150 dpi, `Up` is 8.0% smaller than
-    // Paeth on scanned content but only 1.0% smaller on text/vector, while
-    // Adaptive is 0.9% and 3.1% smaller respectively.  Adaptive is the only
-    // filter that never loses to Paeth on either content type, for ~2% more
-    // encode time.
-    encoder.set_filter(::png::Filter::Adaptive);
+    // Deflate level 2: the lowest level that builds Huffman trees for the
+    // data; level 1 codes every block with the fixed trees.  The filter of
+    // each row is set as the row is written (see `row_filter`).
+    encoder.set_deflate_compression(::png::DeflateCompression::Level(2));
     Ok(encoder.write_header()?)
 }
 
-/// `width × height × channels` bytes, or an error when that overflows `usize`.
-fn image_len<P: Pixel<Sample = u8>>(
-    bitmap: &Bitmap<P>,
-    channels: usize,
-) -> Result<usize, EncodeError> {
-    (bitmap.width as usize)
-        .checked_mul(bitmap.height as usize)
-        .and_then(|px| px.checked_mul(channels))
-        .ok_or(EncodeError::UnsupportedMode(
-            "image too large: pixel buffer would overflow usize",
+/// The most data an `IDAT` chunk holds: the compressed stream is cut into
+/// chunks of this size as it is produced.
+const IDAT_CHUNK: usize = 1 << 18;
+
+/// A row in which at least `1 / NOISE` of the bytes equal neither the byte
+/// above nor the byte one pixel to the left is filtered adaptively.
+const NOISE: usize = 16;
+
+/// The filter of `row`, whose previous row is `prev` (zero before the first
+/// row), of `bpp` bytes per pixel (one below eight bits).
+///
+/// A row equal to the one above is written `Up`, all zeros.  A row whose
+/// bytes otherwise nearly all repeat the byte above or the byte one pixel
+/// to the left (rendered text, line art, flat colour) is written `Up` when
+/// more of them equal the byte above than the byte to the left, unfiltered
+/// otherwise: either form leaves deflate the repeats as matches.  A row
+/// where neither predicts more than `1 − 1 / NOISE` of the bytes
+/// (photographs, scans) takes the adaptive choice, the filter of least
+/// absolute sum.
+fn row_filter(prev: &[u8], row: &[u8], bpp: usize) -> ::png::Filter {
+    if row == prev {
+        return ::png::Filter::Up;
+    }
+    let above = equal_bytes(row, prev);
+    let left = equal_bytes(row.get(bpp..).unwrap_or_default(), row);
+    let predicted = above.max(left);
+    if (row.len() - predicted) * NOISE >= row.len() {
+        ::png::Filter::Adaptive
+    } else if above > left {
+        ::png::Filter::Up
+    } else {
+        ::png::Filter::NoFilter
+    }
+}
+
+/// The number of indices at which `a` and `b` hold the same byte, over the
+/// shorter of the two.  Each block of 255 bytes is counted in a `u8`,
+/// which cannot overflow, so the count runs in byte-wide vector lanes.
+fn equal_bytes(a: &[u8], b: &[u8]) -> usize {
+    a.chunks(255)
+        .zip(b.chunks(255))
+        .map(|(a, b)| {
+            usize::from(
+                a.iter()
+                    .zip(b)
+                    .fold(0u8, |n, (x, y)| n.wrapping_add(u8::from(x == y))),
+            )
+        })
+        .sum()
+}
+
+/// The image data of a PNG, written row by row, each row filtered as
+/// [`row_filter`] chooses.
+struct FilteredRows<'a, W: Write> {
+    stream: ::png::StreamWriter<'a, W>,
+    /// The last row written, unfiltered; zero before the first row.
+    prev: Vec<u8>,
+    /// Bytes per pixel in filtering: one below eight bits.
+    bpp: usize,
+}
+
+impl<W: Write> FilteredRows<'_, W> {
+    /// The image data of `writer`, of rows of `row_len` bytes and `bpp`
+    /// bytes per pixel.
+    fn new(
+        writer: &mut ::png::Writer<W>,
+        row_len: usize,
+        bpp: usize,
+    ) -> Result<FilteredRows<'_, W>, EncodeError> {
+        Ok(FilteredRows::of_stream(
+            writer.stream_writer_with_size(IDAT_CHUNK)?,
+            row_len,
+            bpp,
         ))
+    }
+}
+
+impl<'a, W: Write> FilteredRows<'a, W> {
+    /// The image data written through `stream`, as [`FilteredRows::new`].
+    fn of_stream(stream: ::png::StreamWriter<'a, W>, row_len: usize, bpp: usize) -> Self {
+        Self {
+            stream,
+            prev: vec![0; row_len],
+            bpp,
+        }
+    }
+
+    /// Write the next row, of the row length.
+    fn push(&mut self, row: &[u8]) -> io::Result<()> {
+        debug_assert_eq!(row.len(), self.prev.len(), "a row of another length");
+        self.stream
+            .set_filter(row_filter(&self.prev, row, self.bpp));
+        self.stream.write_all(row)?;
+        self.prev.copy_from_slice(row);
+        Ok(())
+    }
+
+    /// End the image data.
+    fn finish(self) -> Result<(), EncodeError> {
+        Ok(self.stream.finish()?)
+    }
 }
 
 /// Write a colour bitmap as PNG RGB, or RGBA when it has an alpha plane.
@@ -201,22 +284,27 @@ fn write_png_rgb<P: Pixel<Sample = u8>, W: Write>(
     } else {
         (3, ::png::ColorType::Rgb)
     };
-    let mut buf = Vec::with_capacity(image_len(bitmap, channels)?);
-    let mut rgb = vec![0u8; w * 3];
-    for y in 0..bitmap.height {
-        source.convert(bitmap.row_bytes(y), &mut rgb);
-        match bitmap.alpha_row(y) {
-            Some(alpha) => raster::push_with_alpha::<u8, 3>(&rgb, Some(alpha), &mut buf),
-            None => buf.extend_from_slice(&rgb),
-        }
-    }
     let mut writer = png_encoder(
         out,
         (bitmap.width, bitmap.height),
         (color_type, ::png::BitDepth::Eight),
         header,
     )?;
-    writer.write_image_data(&buf)?;
+    let mut rgb = vec![0u8; w * 3];
+    let mut rgba = Vec::with_capacity(w * channels);
+    let mut rows = FilteredRows::new(&mut writer, w * channels, channels)?;
+    for y in 0..bitmap.height {
+        source.convert(bitmap.row_bytes(y), &mut rgb);
+        if let Some(alpha) = bitmap.alpha_row(y) {
+            rgba.clear();
+            raster::push_with_alpha::<u8, 3>(&rgb, Some(alpha), &mut rgba);
+            rows.push(&rgba)?;
+        } else {
+            rows.push(&rgb)?;
+        }
+    }
+    rows.finish()?;
+    writer.finish()?;
     Ok(())
 }
 
@@ -227,10 +315,10 @@ fn write_png_gray<P: Pixel<Sample = u8>, W: Write>(
     out: W,
     header: Header<'_>,
 ) -> Result<(), EncodeError> {
-    let color_type = if bitmap.has_alpha() {
-        ::png::ColorType::GrayscaleAlpha
+    let (channels, color_type) = if bitmap.has_alpha() {
+        (2, ::png::ColorType::GrayscaleAlpha)
     } else {
-        ::png::ColorType::Grayscale
+        (1, ::png::ColorType::Grayscale)
     };
     let mut writer = png_encoder(
         out,
@@ -238,16 +326,21 @@ fn write_png_gray<P: Pixel<Sample = u8>, W: Write>(
         (color_type, ::png::BitDepth::Eight),
         header,
     )?;
-    if !bitmap.has_alpha() {
-        writer.write_image_data(&crate::live_bytes(bitmap))?;
-        return Ok(());
-    }
     let w = bitmap.width as usize;
-    let mut buf = Vec::with_capacity(image_len(bitmap, 2)?);
+    let mut gray_alpha = Vec::with_capacity(w * channels);
+    let mut rows = FilteredRows::new(&mut writer, w * channels, channels)?;
     for y in 0..bitmap.height {
-        raster::push_with_alpha::<u8, 1>(&bitmap.row_bytes(y)[..w], bitmap.alpha_row(y), &mut buf);
+        let gray = &bitmap.row_bytes(y)[..w];
+        if let Some(alpha) = bitmap.alpha_row(y) {
+            gray_alpha.clear();
+            raster::push_with_alpha::<u8, 1>(gray, Some(alpha), &mut gray_alpha);
+            rows.push(&gray_alpha)?;
+        } else {
+            rows.push(gray)?;
+        }
     }
-    writer.write_image_data(&buf)?;
+    rows.finish()?;
+    writer.finish()?;
     Ok(())
 }
 
@@ -302,6 +395,18 @@ impl PngColor {
         }
     }
 
+    /// Bytes per pixel in filtering: one below eight bits.
+    const fn filter_bpp(self) -> usize {
+        match self {
+            Self::Bilevel | Self::Gray => 1,
+            Self::GrayAlpha | Self::Gray16 => 2,
+            Self::Rgb => 3,
+            Self::Rgba | Self::GrayAlpha16 => 4,
+            Self::Rgb16 => 6,
+            Self::Rgba16 => 8,
+        }
+    }
+
     const fn bit_depth(self) -> ::png::BitDepth {
         match self {
             Self::Bilevel => ::png::BitDepth::One,
@@ -320,7 +425,7 @@ impl PngColor {
 /// the same image written in bands give the same bytes, and a
 /// [`PngColor::Bilevel`] image those of [`write_png_bilevel`].
 pub struct PngWriter<W: Write + 'static> {
-    stream: ::png::StreamWriter<'static, Recording<W>>,
+    stream: FilteredRows<'static, Recording<W>>,
     sink: Rc<RefCell<Sink<W>>>,
     color: PngColor,
     width: u32,
@@ -386,7 +491,11 @@ impl<W: Write + 'static> PngWriter<W> {
             Header { dpi, icc },
         )?;
         Ok(Self {
-            stream: writer.into_stream_writer()?,
+            stream: FilteredRows::of_stream(
+                writer.into_stream_writer_with_size(IDAT_CHUNK)?,
+                color.layout().row_bytes(width),
+                color.filter_bpp(),
+            ),
             sink,
             color,
             width,
@@ -411,7 +520,7 @@ impl<W: Write + 'static> PngWriter<W> {
             if self.color == PngColor::Bilevel {
                 black_is_zero(&mut self.row, self.width);
             }
-            self.stream.write_all(&self.row)?;
+            self.stream.push(&self.row)?;
         }
         Ok(())
     }
@@ -679,6 +788,78 @@ mod tests {
                 "{dpi}"
             );
         }
+    }
+
+    /// Rows that repeat the row above are written `Up`, rows that repeat
+    /// the pixel to the left unfiltered, and rows that neither predicts
+    /// well enough adaptively; the whole and the banded writers give the
+    /// same bytes, which decode to the image.
+    #[test]
+    fn rows_are_filtered_by_what_predicts_them() {
+        let above = [7, 9].repeat(32);
+        assert_eq!(row_filter(&above, &above, 1), ::png::Filter::Up);
+        assert_eq!(row_filter(&above, &[5; 64], 1), ::png::Filter::NoFilter);
+        assert_eq!(
+            row_filter(&[0; 64], &[1, 2].repeat(32), 2),
+            ::png::Filter::NoFilter
+        );
+        let noise: Vec<u8> = (0..64u32)
+            .map(|i| (i * 97 % 251).to_le_bytes()[0])
+            .collect();
+        assert_eq!(row_filter(&above, &noise, 1), ::png::Filter::Adaptive);
+        // One byte in sixteen predicted by neither neighbour is noise; fewer
+        // is not.
+        let mut row = above.clone();
+        for x in [10, 20, 30] {
+            row[x] = 100;
+        }
+        assert_eq!(row_filter(&above, &row, 1), ::png::Filter::Up);
+        row[40] = 100;
+        assert_eq!(row_filter(&above, &row, 1), ::png::Filter::Adaptive);
+        let long: Vec<u8> = (0..1000u32).map(|i| u8::from(i % 3 == 0)).collect();
+        assert_eq!(equal_bytes(&long, &[1; 1000]), 334);
+        assert_eq!(equal_bytes(&long, &long[..700]), 700);
+
+        let (w, h) = (97u32, 61u32);
+        let mut bmp: Bitmap<Rgb8> = Bitmap::new(w, h, 1, false);
+        let mut state = 0x2545_F491u32;
+        for y in 0..h {
+            for (x, px) in bmp
+                .row_bytes_mut(y)
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *px = match y / 20 {
+                    0 => [255, 255, if x % 13 < 3 { 0 } else { 255 }],
+                    1 => [u8::try_from(x % 7).unwrap() * 30, 0, 200],
+                    _ => state.to_le_bytes()[..3].try_into().unwrap(),
+                };
+            }
+        }
+        let mut whole = Vec::new();
+        write_png(&bmp, Some((300.0, 300.0)), &mut whole, None).unwrap();
+        let mut banded = PngWriter::new(
+            Vec::new(),
+            (w, h),
+            PngColor::Rgb,
+            Some((300.0, 300.0)),
+            None,
+        )
+        .unwrap();
+        for y in 0..h {
+            let mut row: Bitmap<Rgb8> = Bitmap::new(w, 1, 1, false);
+            row.row_bytes_mut(0)
+                .copy_from_slice(&bmp.row_bytes(y)[..w as usize * 3]);
+            banded.push(RowImage::Rgb(&row)).unwrap();
+        }
+        assert_eq!(banded.finish().unwrap(), whole);
+        let want: Vec<u8> = (0..h)
+            .flat_map(|y| bmp.row_bytes(y)[..w as usize * 3].to_vec())
+            .collect();
+        assert_eq!(decode_png(&whole), (w, h, want));
     }
 
     /// A bilevel image is gray of bit depth 1, 0 for black, the padding

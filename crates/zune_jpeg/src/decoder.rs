@@ -161,6 +161,13 @@ pub struct JpegDecoder<T> {
     /// **The callee must uphold a contract**. See [`choose_idct_4x4_func`].
     pub(crate) idct_4x4_func: IDCTPtr,
     pub(crate) idct_1x1_func: IDCTPtr,
+    /// The size asked for, as the denominator of the fraction of the
+    /// frame's size: 1, 2, 4 or 8 (see [`Self::set_scale_denominator`]).
+    pub(crate) scale_request: u8,
+    /// Samples along a side of a decoded block of a component sampled at
+    /// the frame's highest rate: 8, or 4, 2 or 1 in a decode at a reduced
+    /// size.  Set when a decode starts.
+    pub(crate) block: usize,
     // Color convert function which acts on 16 YCbCr values
     pub(crate) color_convert_16: ColorConvert16Ptr,
     /// A conversion of 32 pixels at a time to the output colour space, when
@@ -254,6 +261,8 @@ where
             idct_func: choose_idct_func(&options),
             idct_4x4_func: choose_idct_4x4_func(&options),
             idct_1x1_func: choose_idct_1x1_func(&options),
+            scale_request: 1,
+            block: 8,
             color_convert_16: color_convert,
             color_convert_32: None,
             input_colorspace: ColorSpace::YCbCr,
@@ -338,9 +347,10 @@ where
     #[must_use]
     pub fn output_buffer_size(&self) -> Option<usize> {
         return if self.headers_decoded {
+            let (width, height) = self.scaled_size();
             Some(
-                usize::from(self.width())
-                    .checked_mul(usize::from(self.height()))?
+                width
+                    .checked_mul(height)?
                     .checked_mul(self.options.jpeg_get_out_colorspace().num_components())?,
             )
         } else {
@@ -388,6 +398,47 @@ where
         } else {
             None
         };
+    }
+    /// The colour transform of the stream's Adobe APP14 segment (0, 1 or 2).
+    ///
+    /// # Returns
+    /// - `Some(transform)`: the headers were decoded and hold an Adobe
+    ///   APP14 segment
+    /// - `None`: the stream has no Adobe APP14 segment, or the headers
+    ///   were not decoded
+    #[must_use]
+    pub fn adobe_transform(&self) -> Option<u8> {
+        if self.headers_decoded {
+            self.adobe_transform
+        } else {
+            None
+        }
+    }
+    /// Replaces the input colour space resolved from the headers, so the
+    /// samples are taken as `colorspace` when they are converted to the
+    /// output colour space.
+    ///
+    /// Takes effect for a decode that follows; the headers must have been
+    /// decoded ([`decode_headers`](Self::decode_headers)).
+    ///
+    /// # Errors
+    /// The headers were not decoded, or `colorspace` has a number of
+    /// components other than the frame's.
+    pub fn set_input_colorspace(&mut self, colorspace: ColorSpace) -> Result<(), DecodeErrors> {
+        if !self.headers_decoded {
+            return Err(DecodeErrors::FormatStatic(
+                "The input colour space is set after the headers are decoded",
+            ));
+        }
+        if colorspace.num_components() != self.components.len() {
+            return Err(DecodeErrors::Format(format!(
+                "Input colour space {colorspace:?} has {} components, the frame {}",
+                colorspace.num_components(),
+                self.components.len()
+            )));
+        }
+        self.input_colorspace = colorspace;
+        Ok(())
     }
     /// Decides the input colour space from the frame's component count,
     /// the Adobe APP14 transform and the component identifiers, in that
@@ -1196,6 +1247,11 @@ where
         if self.h_max == self.v_max && self.h_max == 1 {
             return;
         }
+        // A decode at a reduced size has every component on the frame's
+        // sample grid, by the size of its blocks.
+        if self.block != 8 {
+            return;
+        }
 
         for comp in &mut self.components {
             let hs = self.h_max / comp.horizontal_sample;
@@ -1232,6 +1288,125 @@ where
             comp.up_sampler = samp_factor;
         }
     }
+    /// Asks for the image at `1 / denominator` of the frame's size along
+    /// each axis, `denominator` being 1, 2, 4 or 8 (any other value is
+    /// taken as 1).  Call it before decoding.
+    ///
+    /// Each block is transformed to `8 / denominator` samples a side, each
+    /// the mean of the square of samples it stands for in the transform
+    /// to 8 × 8 (before that transform's rounding and clamping).  A
+    /// component sampled at `1 / r` of the frame's highest rate along both
+    /// axes has blocks `r` times that size, so that every component is
+    /// decoded on one grid and none is up-sampled; its samples are those
+    /// of its own blocks averaged `denominator / r` a side, or transformed
+    /// in full when that is 1.  The decoded image is therefore not the
+    /// full decode averaged: the chroma of a subsampled frame is not
+    /// up-sampled first, and no sample is clamped before it is averaged.
+    ///
+    /// The frame is decoded in full whatever was asked for when a
+    /// component is sampled at different fractions of the highest rate
+    /// along the two axes (4:2:2, 4:4:0), or at too low a rate for its
+    /// blocks to stay within 8 samples: [`Self::scale_denominator`] tells,
+    /// once the headers are read.  A frame whose width or height is not a
+    /// multiple of the denominator has a last column or row that averages
+    /// the encoder's padding with the image.
+    pub fn set_scale_denominator(&mut self, denominator: u8) {
+        self.scale_request = match denominator {
+            2 | 4 | 8 => denominator,
+            _ => 1,
+        };
+    }
+
+    /// The denominator the decode uses: the one given to
+    /// [`Self::set_scale_denominator`] when the frame can be decoded at
+    /// that size, else 1.  Meaningful once the headers are read.
+    #[must_use]
+    pub fn scale_denominator(&self) -> u8 {
+        match self.base_block() {
+            4 => 2,
+            2 => 4,
+            1 => 8,
+            _ => 1,
+        }
+    }
+
+    /// The width and height of the decoded image: the frame's divided by
+    /// [`Self::scale_denominator`], rounded up.  `None` before the headers
+    /// are read.
+    #[must_use]
+    pub fn scaled_dimensions(&self) -> Option<(usize, usize)> {
+        self.headers_decoded.then(|| self.scaled_size())
+    }
+
+    /// See [`Self::scaled_dimensions`].
+    pub(crate) fn scaled_size(&self) -> (usize, usize) {
+        let block = self.base_block();
+        (
+            (usize::from(self.info.width) * block).div_ceil(8),
+            (usize::from(self.info.height) * block).div_ceil(8),
+        )
+    }
+
+    /// Samples along a side of a decoded block of a component sampled at
+    /// the frame's highest rate: 8 for a decode in full, else
+    /// `8 / scale_request` when the frame's sampling factors allow it.
+    pub(crate) fn base_block(&self) -> usize {
+        let block = 8 / usize::from(self.scale_request.max(1));
+        if block == 8 {
+            return 8;
+        }
+        let h_max = self
+            .components
+            .iter()
+            .map(|c| c.horizontal_sample)
+            .max()
+            .unwrap_or(1);
+        let v_max = self
+            .components
+            .iter()
+            .map(|c| c.vertical_sample)
+            .max()
+            .unwrap_or(1);
+        // A frame of one component is decoded as unsampled whatever its
+        // factors (see `reset_params`).
+        if self.components.len() == 1 {
+            return block;
+        }
+        // Gray out of a YCbCr frame decodes its first component alone.
+        let luma_only = self.options.jpeg_get_out_colorspace() == ColorSpace::Luma
+            && self.input_colorspace == ColorSpace::YCbCr;
+        let decoded = if luma_only { 1 } else { self.components.len() };
+        for component in &self.components[..decoded] {
+            let (h, v) = (component.horizontal_sample, component.vertical_sample);
+            if h == 0 || v == 0 || h_max % h != 0 || v_max % v != 0 {
+                return 8;
+            }
+            let ratio = h_max / h;
+            if ratio != v_max / v || block * ratio > 8 {
+                return 8;
+            }
+        }
+        block
+    }
+
+    /// The width of a decoded row and the samples a row of each component
+    /// buffer holds.
+    pub(crate) fn output_row_layout(&self) -> (usize, usize) {
+        if self.block == 8 {
+            let width = usize::from(self.info.width);
+            (
+                width,
+                crate::misc::calculate_padded_width(width, self.info.sample_ratio),
+            )
+        } else {
+            // Every component is decoded on the same grid.
+            (
+                self.scaled_size().0,
+                self.components.first().map_or(0, |c| c.width_stride),
+            )
+        }
+    }
+
     #[must_use]
     /// Get the width of the image as a u16
     ///
@@ -1250,6 +1425,9 @@ where
 
     /// Get image dimensions as a tuple of width and height
     /// or `None` if the image hasn't been decoded.
+    ///
+    /// These are the frame's, whatever size the image is decoded at (see
+    /// [`Self::scaled_dimensions`]).
     ///
     /// # Returns
     /// - `Some(width,height)`: Image dimensions

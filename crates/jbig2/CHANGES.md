@@ -15,15 +15,16 @@ unless the entry says otherwise.
   newer crates.io releases and RustSec advisories after that base. Bring
   wanted upstream changes over by hand and update `UPSTREAM.toml`.
 
-- `Cargo.toml`: `rust-version` is inherited from the workspace (1.100), so
-  every crate of the repository builds with the same minimum toolchain;
-  the other workspace-inherited fields are resolved to values; `publish =
-  false`; `hayro-ccitt` resolved to the local fork in `crates/ccitt`;
-  upstream's workspace lint set is not inherited, so the crate is linted
-  with clippy's defaults plus upstream's `too_many_arguments` allowance.
-  The pattern-shift table in `decode/pattern.rs` iterates a pattern's
-  rows by slice rather than by index (clippy's `needless_range_loop`
-  from Rust 1.100); behaviour is unchanged.
+- `Cargo.toml`: `rust-version` is upstream's, 1.92, so clippy's MSRV-gated
+  lints judge upstream's code by the toolchain it was written for (the
+  repository's own crates declare 1.100); the other workspace-inherited
+  fields are resolved to values; `publish = false`; `hayro-ccitt` resolved
+  to the local fork in `crates/ccitt`; upstream's workspace lint set is not
+  inherited, so the crate is linted with clippy's defaults plus upstream's
+  `too_many_arguments` allowance. The pattern-shift table in
+  `decode/pattern.rs` iterates a pattern's rows by slice rather than by
+  index (clippy's `needless_range_loop` from Rust 1.100); behaviour is
+  unchanged.
 
 - `examples/` dropped; `LICENSE-APACHE`, `LICENSE-MIT`: upstream's
   symlinks to its repository root replaced by the files themselves.
@@ -99,6 +100,10 @@ is opened with `Page::new_embedded`.
   wrong context. Output changes only for patterns 128 or more pixels
   wide. Tests: `decode::pattern::tests`,
   `halftone::patterns_at_least_128_pixels_wide`.
+- `Globals::heap_bytes` (new public method) reports the bytes the decoded
+  global segments hold in their symbol and pattern bitmaps, so a caller
+  keeping decoded globals can hold them under a byte budget. Decoding is
+  unchanged.
 
 ## Upstream fixes brought over
 

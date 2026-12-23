@@ -63,7 +63,8 @@ rasterrocket-color
   │           Windows only: the local zone's UTC offset)
   │
   └── bench  (benchmark binaries: bench (fill throughput vs vello_cpu), contest_v11,
-              os_bench, paint_trace, page_gpu_bench; not linked by rasterrocket-cli)
+              os_bench, ocr_stages, paint_trace, page_gpu_bench; not linked
+              by rasterrocket-cli)
 
 Crates with no workspace dependency:
 
@@ -72,7 +73,7 @@ rasterrocket-parser  (in-tree lazy mmap PDF parser; used by rasterrocket-interp)
 rasterrocket-camera  (camera-capture page cleanup on 8-bit gray: crop, rectify,
                       spread split, dewarp; std only; used by the CLI)
 
-pdf_bridge  (unused in render path; poppler reference baseline only)
+pdf_bridge  (poppler wrapper; nothing depends on it)
 ```
 
 `rasterrocket-color` and `rasterrocket-render` are the foundation. Nothing above them has knowledge of PDF.
@@ -90,8 +91,8 @@ PDF bytes on disk
     ▼ rasterrocket_parser::Document  (in-tree lazy mmap parser)
 rasterrocket_interp::open()
     │
-    ▼ Vec<Operator>
-rasterrocket_interp::parse_page_content()    content tokenizer → operator decode (operands borrow the content)
+    ▼ content::Operators  (an iterator: the content is decoded as it is executed)
+PageRenderer::execute_page_content()         content tokenizer → operator decode (operands borrow the content)
     │
     ▼ PageCanvas  (blank, sized by PageGeometry::size_px or a band's window):
     │             Bitmap<Rgb8> / Bitmap<Rgb16>, or an ink canvas
@@ -103,7 +104,7 @@ rasterrocket_interp::PageRenderer::try_with_page_group_in(&PageView::whole(..), 
     │                                 previous page (PageBuffer); initial CTM
     ▼
 PageRenderer::execute(ops)           dispatch loop:
-    ├── path ops  ──────────────────▶ raster::fill / stroke / eo_fill
+    ├── path ops  ──────────────────▶ raster::fill / fill_area / stroke
     ├── text ops  ──────────────────▶ font::FontFace → GlyphBitmap
     │                                 raster::fill_glyph
     ├── image ops ──────────────────▶ resources::resolve_image
@@ -124,7 +125,7 @@ PageRenderer::execute(ops)           dispatch loop:
     │
     │   (with SessionConfig::gpu_pages, a qualifying page is recorded as
     │    gpu::page::PageCommands instead and rendered by
-    │    PageDevice::render_page (Vulkan or Direct3D 12) into the same
+    │    PageDevice::render_page (Vulkan, Direct3D 12 or CUDA) into the same
     │    canvas; see §3.6)
     │
     ▼ PageRenderer::try_finish_keeping(transparent)
@@ -171,7 +172,7 @@ Single source of truth for pixel types and colour math. No SIMD, no I/O.
   over `S::MAX` and a wide product type (`u32`, `u64`), conversions between
   depths; `SampleDepth` (`Eight`, `Sixteen`)
 - Concrete: `Rgb8`, `Gray8`, `Cmyk8`, `DeviceN8`, and at 16 bits `Rgb16`,
-  `Gray16`, `Cmyk16`, `DeviceN16`; `AnyColor`
+  `Gray16`, `Cmyk16`, `DeviceN16`
 - `PixelMode` enum — `Mono1 | Mono8 | Rgb8 | Bgr8 | Xbgr8 | Cmyk8 | DeviceN8 |
   Mono16 | Rgb16 | DeviceN16 | Cmyk16`
 - `TransferLut` — `[u8; 256]` newtype for transfer functions
@@ -233,10 +234,16 @@ that follows a `moveto` replaces it, a closed one-point subpath is kept, and a
 segment after a closepath starts a subpath at the closed one's first point
 (`Path::closed_subpath_start`). Stroke expansion
 produces a fill path from
-the outline — strokes and fills share a single rasterizer. The geometry
-stages are public on their own: `fill::aa_fill_coverage` (the coverage
-tables an antialiased fill composites), `aa_stroke_coverage` (that of a
-stroke's outline) and `hairline_runs` (the pixel runs of a zero-width
+the outline — strokes and fills share a single rasterizer. The outline is
+built in the path's space, mapped to device space by the stroke's matrix and
+then moved by `StrokeParams::shift`, a translation in device pixels; its
+curves (round caps and joins) are flattened and its edges scanned there.
+`StrokeParams::flatness` is a distance in the path's space: the path is
+flattened to it there, and the outline in device space to the same distance
+under the matrix's area scale `√|det|`. The geometry
+stages are public on their own: `fill::aa_fill_outlines` (the outlines
+an antialiased fill rasterises), `aa_stroke_outline` (that of a
+stroke) and `hairline_runs` (the pixel runs of a zero-width
 stroke), so a caller can scan-convert exactly as `fill` and `stroke` do and
 composite elsewhere.
 
@@ -249,18 +256,43 @@ each row gives every pixel the exact fraction of its area inside the outline
 under the non-zero or even-odd rule, as a byte `round(255 · area)`. Moving an
 outline and its window by whole pixels moves the coverage exactly, and a
 pixel's coverage does not depend on the window, so tiles and bands of a page
-match the whole-page render. A `CoverageTable` holds a region's coverage as
+match the whole-page render. A dropped `AreaRaster` leaves its vectors to
+the thread's next one. A `CoverageTable` holds a region's coverage as
 per-row spans, each fully covered or carrying one byte per pixel. With
 vector antialiasing off, paths are scan-converted at pixel centres by
 `XPathScanner`.
+
+**Clip** (`clip/`)
+A `Clip` is a rectangle intersected with a list of path regions, coverage
+tables when antialiased and `XPathScanner`s otherwise. An axis-aligned
+rectangular path narrows the rectangle; any other path adds a region over the
+rectangle and narrows the rectangle to the whole pixels the region passes, so
+every fill, stroke, glyph, image and shading drawn under the clip iterates
+that box rather than the one before the path. The bounds are whole pixels, so
+no pixel's coverage changes.
 
 Three compositing pipeline variants, selected at paint time by `PipeState::no_transparency()` / `use_aa_path()`, each generic over the sample type, so one formula serves 8- and 16-bit canvases (coverage stays 8-bit and is widened exactly at the boundary):
 
 | Variant | When |
 |---|---|
 | `simple` | `a_input=255`, Normal blend, no soft mask, no group |
-| `aa` | Shape byte present, Normal blend, no soft mask, no group correction |
+| `aa` | Shape byte present, or `a_input<255` without one (at a shape of 255, which composites as `general` does), Normal blend, no soft mask, no group correction |
 | `general` | Everything else — soft mask, blend modes, transparency groups |
+
+A solid paint on an 8-bit RGB canvas without an alpha or painted-channels
+plane, under `Normal` without a group backdrop and painting every channel
+(`pipe::opaque_rgb8_paint`), is recognised once per glyph and once per
+antialiased fill: its rows go straight to the `aa` kernel through a
+`SolidRgb8Over`, and a fill's fully covered runs at full opacity to the
+solid fill the `simple` pipe uses, without the per-span dispatch.
+
+The pipe composites the source as given and applies no transfer function. The
+interpreter maps every source through the transfer function in effect before
+it reaches the pipe: a solid colour once, a pattern's spans as the pattern
+yields them (`TransferredRgb` on an RGB canvas, `InkPattern` and
+`TransferredInk` on an ink canvas, `renderer/page/canvas.rs`), so the function
+acts on the object's colour and never on the backdrop or on a pixel the
+object does not cover.
 
 **Transparency groups**
 `begin_group` / `paint_group` composite a group back into its parent with the
@@ -269,8 +301,12 @@ only within the group's region (its `/BBox` ∩ clip ∩ page); the renderer kee
 a pool of transparent bitmaps, one per nesting level, and `paint_group`
 composites and clears that region only, so per-group cost scales with the
 region. Every group accumulates its own colour and alpha from transparent; a
-non-isolated group also keeps a copy of the backdrop under it, which blend
-modes inside the group consult (ISO 32000-2 §11.4.7). In a knockout group
+non-isolated group also has the backdrop under it, which blend modes and
+overprinting paints inside the group consult (ISO 32000-2 §11.4.7). The
+parent is not painted while the group is open, so the backdrop
+(`renderer/page/target.rs`, `LazyBackdrop`) holds the parent's canvas and is
+copied (`Backdrop::copy`) only on its first read; a group whose content reads
+none copies nothing. In a knockout group
 (`/K true`, §11.4.6.2) the interpreter paints each object onto its region
 cleared to transparent and merges the result with the group as it was,
 interpolating by the object's shape (`renderer/page/knockout.rs`), so every
@@ -322,8 +358,23 @@ blend_solid_rgb8 / blend_solid_gray8  (movdir64b → AVX2 → NEON → scalar)
 composite_aa_rgb8_opaque              (AVX-512 → AVX2 → scalar)
 unpack_mono_row                       (SSE2 → NEON → scalar)
 ```
+`SolidRgb8Over` is `composite_aa_rgb8_opaque` for many spans of one paint
+(a glyph, a fill): it selects the tier and builds the tier's colour vectors
+once.  Under AVX2 a span below 32 pixels takes the tier's scalar loop,
+compiled for AVX2.
+The `movdir64b` fill takes spans over 256 pixels only while the page
+canvases being painted (`raster::CanvasInFlight`, held by each page
+renderer) exceed twice the last-level cache, read from sysfs; with fewer
+the canvases stay cached and the AVX2 stores are faster, and where the
+cache size is unknown the tier is not used.
 The 8-bit kernels are reached through the sample's byte view; 16-bit
 canvases take the generic scalar code.
+A kernel whose soundness rests on the CPU's features alone (the composite
+and glyph-unpack tiers here, the CMYK→RGB blocks, the gray conversion of
+finished pages) is a safe `#[target_feature]` function: the call after the
+dispatcher's runtime feature test is its only `unsafe`.  The deskew row
+kernels stay `unsafe fn`, since their gather offsets are in bounds only
+for the row parameters built for their source.
 
 ### 3.3 `rasterrocket-font`
 
@@ -426,6 +477,12 @@ cached as `Arc<Object>`.
   every position in the file. `read_xref` returns that base with the table
   and `Document::body()` exposes the file from the header on, so offsets
   are applied as written.
+- **Parsed objects** (`object_cache.rs`). An object is parsed once and kept
+  by number. A stream object holds a copy of its undecoded body, so stream
+  objects are kept within 128 MiB of bodies (256 bytes charged for each
+  besides): past it the streams parsed first are dropped and parsed again
+  when next read, and a stream whose body alone exceeds it is not kept. An
+  object handed out lives as long as its holder.
 - **Object streams** (`objstm.rs`). Decoded containers are cached under a
   256 MiB aggregate budget, least recently used first out; an evicted
   container is decoded again within an allowance of four budgets (1 GiB),
@@ -458,8 +515,15 @@ cached as `Arc<Object>`.
   is interior exactly when it has `/Kids`.
 - **Derived values** (`derived.rs`). `Document::derived(id, make)` memoises
   a value that a higher layer computes from an object, keyed by object and
-  type, for the lifetime of the document. The interpreter uses it to parse
-  each `JBIG2Globals` stream once per document rather than once per image.
+  type; `Document::derived_from_content(key, make)` keys it by a SHA-256
+  digest of the content it derives from (`ContentKey`), so objects of equal
+  content share one value. Every value is weighed (`Derived::heap_bytes`)
+  at each request, and past `DERIVED_BUDGET` (64 MiB) the values least
+  recently requested are dropped, to be derived again on their next
+  request (`BudgetCache`, which the interpreter's font store uses too).
+  The interpreter uses it to parse each `JBIG2Globals` stream once per
+  document rather than once per image, and to compile each ICC profile
+  content once per document, however many streams carry it.
 - **Encryption** (`crypt/`). The Standard security handler (ISO 32000-2
   §7.6): revisions 2–4 derive the file key from the password with MD5 and
   check it against `/U` and `/O` (RC4); revisions 5 and 6 hash the password
@@ -503,7 +567,9 @@ output_profile.rs    — OutputProfile: a finished page converted to an RGB or
                        table
 output_profile/      — source.rs: the working space as the conversion's
                        source, the intent's adjustments folded in;
-                       separate.rs: a CMYK profile's separation table;
+                       convert.rs: the conversion, exact to a matrix/TRC
+                       destination, a grid over the working cube through a
+                       table one; separate.rs: a CMYK profile's separation table;
                        link.rs: one CMYK profile's ink converted to
                        another's; preserve.rs: black preservation in that
                        conversion (PreserveBlack); proof.rs: SoftProof, a
@@ -514,7 +580,10 @@ pcs.rs, pcs/         — the ICC profile connection space and ICC-absolute
                        colorimetry; black.rs: black points (ISO 18619);
                        grid.rs: GridTable, a conversion tabulated over the
                        device cube; lut.rs: ProfileLut, a profile's
-                       device ↔ PCS tables evaluated
+                       device ↔ PCS tables evaluated; model.rs:
+                       DeviceModel, one direction of a profile's device ↔
+                       PCS conversion, its table else its matrix/TRC model;
+                       accuracy.rs: the conversions against transicc
 working_space.rs     — WorkingSpace: the RGB space pages composite in (sRGB,
                        or the wide one of ROMM RGB primaries)
 separation.rs        — CanvasRequest (sRGB, overprint preview, CMYK) and the
@@ -565,6 +634,20 @@ renderer/
   bundled_fonts.rs   — Noto fallback faces compiled in (`bundled-fonts`)
   page/
     mod.rs           — PageRenderer: construction, execute(), finish()
+    target.rs        — PaintTarget: the canvas, working space, ink setup,
+                       ink map and group context paints land on, replaced
+                       whole by a soft mask's group and an other-space group
+    stream.rs        — StreamContext: the resources, pattern matrix, form and
+                       pattern depths, active forms and marked content of the
+                       content stream being executed, replaced whole by a form;
+                       with_resources runs a Type 3 glyph or an annotation's
+                       text in other resources and restores them
+    shared.rs        — PageShared: the page-wide state every renderer of a
+                       page carries (PageMemos, Watchdog, diagnostics, glyph
+                       census, trace, warned operators, optional content);
+                       for_child / fold_child for cells and glyphs (the
+                       watchdog, image filter counts and the failures a
+                       child can produce fold into the page's)
     canvas.rs        — PageCanvas: an RGB or an ink (DeviceN8 / DeviceN16)
                        bitmap at 8 or 16 bits; with_canvas! dispatch;
                        InkPattern converts sRGB sources (shadings, tiling
@@ -606,7 +689,8 @@ renderer/
     diagnostics.rs   — PageDiagnostics, DevicePage, ImageFailure, RenderAbort
     text_census.rs   — GlyphCounts: shown glyphs by text rendering mode, or
                        by why a glyph cannot mark the page
-    devices.rs       — GPU decoders, kernels and image cache of a renderer
+    devices.rs       — Devices: the GPU decoders, compute backends and image
+                       cache a renderer holds (none on a child renderer)
     text.rs          — show_text: a string's glyph layout, by code or by
                        shaped run
     text_layout.rs   — glyph positions of a shown string and of its shaped
@@ -623,7 +707,8 @@ renderer/
     annotations/
       mod.rs         — annotation appearance streams: /F flags, /OC,
                        appearance state, Algorithm 8.1 fit, NoRotate;
-                       synthesised appearances drawn as forms
+                       synthesised appearances drawn as forms, in
+                       resources built once per pass for each font
       markup.rs      — appearances synthesised for markup annotations
                        without /AP /N, from geometry and colours
       widget.rs      — appearances synthesised for form field widgets
@@ -668,7 +753,8 @@ resources/
   mod.rs             — PageResources; lazy resolve_*
   page_resources.rs  — the resource dictionaries in effect for a content
                        stream; named-resource lookup
-  dict_ext.rs        — typed accessors for `rasterrocket_parser::Dictionary`
+  dict_view.rs       — DictView: typed readers of a dictionary that follow
+                       indirect references in values and array elements
   ext_gstate.rs      — ExtGState dictionaries: the parameters `gs` sets
   black_generation.rs — BG / UCR black generation and undercolour removal
                        (§8.4.5, §10.4.2)
@@ -687,7 +773,10 @@ resources/
   colorspace/
     cal.rs           — CalGray / CalRGB through WhitePoint, Gamma, Matrix
     icc.rs           — ICCBased compiled once per document: matrix/TRC
-                       shaper or moxcms transform, else `/Alternate`
+                       shaper (black-point compensation and the absolute
+                       intent folded into its curves and matrix), or a
+                       gray, RGB, Lab, XYZ or CMYK device → PCS table
+                       tabulated on a grid, else `/Alternate`
     lab.rs           — Lab through Range and WhitePoint, Bradford-adapted
                        to D65
   icc_shaper.rs      — matrix/TRC ICC input profiles evaluated to sRGB
@@ -711,6 +800,8 @@ resources/
     dispatch.rs      — filter chain → samples → colour conversion (images
                        and masks)
     raw.rs           — raw / Flate samples expanded to one byte each
+    error.rs         — DecodeError: why an image's samples were not decoded
+                       (transport filters, filter, depth, budget, codec)
     bitpack.rs       — 1/2/4/16-bpc expansion
     codecs/          — dct/, jpx/ (device.rs: the nvJPEG2000 path),
                        ccitt.rs, jbig2.rs; JPX decodes at
@@ -735,8 +826,8 @@ once per image from the dictionary and the `/ColorSpace` resources in
 effect, converts them through the same `ColorSpace` conversions the fill
 operators use, so an image is drawn exactly as a fill of the same colour
 would be: `CalRGB` and `CalGray` parameters, Lab, ICC profiles (matrix/TRC
-as a shaper, any other through `moxcms`, an unusable one through its
-`/Alternate`), `Separation` / `DeviceN` tint transforms, `Indexed`
+as a shaper, a table-based one through a grid tabulated from its
+device → PCS table, an unusable one through its `/Alternate`), `Separation` / `DeviceN` tint transforms, `Indexed`
 palettes, and the `/Default*` space of a device space.  A one-component
 image converts through a 256-entry table with `/Decode` folded in, kept one
 byte per pixel when every entry is neutral; three- and four-component
@@ -773,7 +864,9 @@ sampled images (their tints resampled beside the sRGB samples) paint
 through the plan, so they write only their colorants' channels and leave
 the others to the overprint mask. A coloured tiling cell is rasterised on
 an ink child canvas, and the tile paints the union of the channels its
-paints wrote. An ICC-based CMYK solid colour paints the process ink that
+paints wrote at the pixels the cell covers (a paint that reaches none,
+outside the cell's `BBox` or clipped away, adds none), narrowed at each
+pixel to those written there when they differ. An ICC-based CMYK solid colour paints the process ink that
 reproduces the profile's sRGB colour (`color::cmyk::ink_reproducing`,
 memoised per page), keeping its zero components zero. Transfer functions
 act on ink as on the additive complement: red, green and blue on C, M and
@@ -799,7 +892,13 @@ blend modes composite at the canvas's depth.
 one renderer per band window over the whole content stream; `PageState`
 carries what one renderer decoded and resolved to the next, so each image is
 decoded once per page, spot slots are assigned as in the whole-page render,
-and the page reports one set of diagnostics.
+and the page reports one set of diagnostics. Every matrix a renderer holds
+maps into the whole page's device space, and a device coordinate is moved
+into the window by the window's integer origin, an exact subtraction for a
+point at or past that origin (`view::page_to_window`). A fill's path is
+moved point by point; a stroke is built under the whole page's matrix and
+its outline moved by the same integers (`PageRenderer::stroke_shape`), so
+its edges are rounded as the whole page's are.
 
 **Fonts** (`renderer/font_cache/` and its neighbours)
 
@@ -895,7 +994,10 @@ and the page reports one set of diagnostics.
   reaches the bitmap's margin runs directly instead.
 - **Sharing.** Descriptors, parsed programs, code → glyph tables and glyph
   bitmaps of indirect font dictionaries live in a `DocumentFonts` store
-  shared by every page of a document. Installed substitute and fallback
+  shared by every page of a document, which holds fonts up to
+  `DOCUMENT_FONT_BUDGET` (128 MiB) bytes and drops those least recently
+  selected past it; a dropped font is resolved again on its next
+  selection. Installed substitute and fallback
   programs are shared by every document of a font library, compiled-in
   substitutes process-wide.
 
@@ -993,7 +1095,7 @@ GpuBackend trait          (backend/mod.rs)
 ├── VulkanBackend         (backend/vulkan/) — ash 0.38 + gpu-allocator + slangc-compiled SPIR-V
 └── D3d12Backend          (backend/d3d12/)  — windows 0.62 + slangc → HLSL → dxc-compiled DXIL (Windows)
 
-PageDevice: GpuBackend    (backend/page_device.rs) — whole-page raster; VulkanBackend, D3d12Backend
+PageDevice: GpuBackend    (backend/page_device.rs) — whole-page raster; VulkanBackend, D3d12Backend, CudaBackend (`cuda` feature)
 ```
 
 The trait surface is `begin_page → record_* → submit_page → wait_page`
@@ -1012,18 +1114,31 @@ for Vulkan and `Option<Arc<D3d12Backend>>` for Direct3D 12 as parallel
 fields (`renderer/page/devices.rs`), and the image cache as the
 backend-erased `gpu::cache::ImageCache`.
 
-**`GpuCtx`** (CUDA) — one per process, holds the CUDA context and all compiled
-PTX kernels as `cudarc` modules.  Shared via `Arc<GpuCtx>`.  `cudarc` is pinned
-to the `cuda-13030` driver-API binding, so a CUDA 13.x driver is required.
+**`GpuCtx`** (CUDA) — one per device (`SessionConfig::cuda_device`, an
+ordinal or a name substring resolved to an ordinal before the registry
+lookup; device 0 without one), holds the CUDA context and all compiled
+PTX kernels as `cudarc` modules, one module per PTX file.  Shared via
+`Arc<GpuCtx>`.  `cudarc` is pinned to the `cuda-13030` driver-API binding,
+so a CUDA 13.x driver is required.  The CUDA blit's page buffers are lent
+from a pool on the context.  After any failed operation the context is
+synchronised; an error that leaves a CUDA context unusable (an illegal
+address, a launch failure or timeout, an uncorrectable ECC error) latches
+it lost (`GpuCtx::is_lost`, `gpu::lost`): its ICC conversion, blit, page
+buffers and `CudaBackend` then refuse work, the renderer converts and
+draws on the CPU, and a later session is not given the context.
 
 **`VulkanBackend`** — one per device, shared by every session naming it by any
 selector (`SessionConfig::vulkan_device`, an entry of `gpu_devices`, or none:
 a selector is resolved to its device index before the registry lookup, and a
 backend opened for the automatically ranked device on a device that already
-has one is dropped for the live one); loads the Vulkan instance, picks a device
+has one is dropped for the live one); uses the process's Vulkan instance
+(created by the first backend and never destroyed, so the loader stays
+loaded), picks a device
 (an index or a name substring when selected, otherwise ranked discrete >
 integrated > virtual > CPU), creates a single compute queue, and lazy-loads
-SPIR-V → `VkPipeline` per kernel.  Persistent `VkPipelineCache` blob at
+SPIR-V → `VkPipeline` per kernel.  Backends open and tear down one at a
+time across the process (`device::lifecycle`), never while another is
+opening or being destroyed.  Persistent `VkPipelineCache` blob at
 `$XDG_CACHE_HOME/rasterrocket/vulkan_pipeline_cache-<vendor>-<device>-<driver>-<uuid>.bin`
 across runs, one file per device and driver, replaced by rename.  Shared
 via `Arc<VulkanBackend>`.  The renderer dispatches the ICC grid conversion
@@ -1063,12 +1178,12 @@ an AMD Radeon iGPU and WARP 1.0.22 under Windows 11; untested on Intel
 adapters.
 
 **`PageDevice`** (`backend/page_device.rs`) is the whole-page interface the
-two page backends implement: device selection without opening
+three page backends implement: device selection without opening
 (`check_selector`, `resolve_devices`, `usable_gpus`; `open` opens one),
 `render_page` and `render_page_timed` (the latter returns `PageTimes`: the
 host stages, and the device stages measured by timestamps), `page_paths`
 (64-bit integers in kernels: `shaderInt64` on Vulkan, `Int64ShaderOps` on
-Direct3D 12), `page_mean` (an exponentially weighted mean of the time a page
+Direct3D 12, always on CUDA), `page_mean` (an exponentially weighted mean of the time a page
 raster holds the device, the newest weighing 1/8), and `retires_device`
 (every error but `DeviceLimit` and `OutOfMemory`, which concern the page
 alone). Concurrent `render_page` calls stage their inputs and read their
@@ -1076,7 +1191,18 @@ pixels in parallel, each in one of three buffer sets kept between pages,
 and run on the device one at a time. `rasterrocket` builds on it through
 `SessionDevice` (`device_init.rs`: the API's selector, registry and forcing
 policy) and `SessionDevicePages` (`device_pages/`: Vulkan under `Auto` and
-`ForceVulkan`, Direct3D 12 under `ForceD3d12`; §3.7).
+`ForceVulkan`, Direct3D 12 under `ForceD3d12`, CUDA under `ForceCuda`; §3.7).
+The CUDA page device (`backend/cuda/page.rs`) runs the same Slang kernels,
+compiled to CUDA C++ by `slangc` and to PTX by nvcc
+(`build_support/cuda_page_build.rs`), on the calling thread's stream.  A
+kernel reads its push constants' device address and each buffer's address
+and element count from the module constant `SLANG_globalParams`, at the
+offsets of `kernels/cuda_params.rs` (checked against slangc's reflection at
+build time); one constant serves every launch of a module, so a band writes
+it, launches and waits under the backend's page lock.  The device stages are
+timed by CUDA events.  A band's pixels are bounded by 4 GiB (the kernels'
+32-bit indices) and the device memory `cuMemGetInfo` reports free beside
+the inputs; `CUDA_ERROR_OUT_OF_MEMORY` is `BackendError::OutOfMemory`.
 
 **Backend start-up under `Auto`.**  A session under `BackendPolicy::Auto`
 initialises no GPU backend, image cache or nvJPEG decoder: it renders on the
@@ -1088,8 +1214,9 @@ their backend.
 
 **Kernel inventory** (`kernels/kernel_list.rs`).  Two kernel sources exist in
 **both** `.cu` (CUDA, compiled to PTX by `nvcc`) and `.slang` (compiled by
-`slangc` to SPIR-V under the `vulkan` feature, and to HLSL, then DXIL by
-`dxc`, under `d3d12`); `page_raster` exists in Slang only, compiled as
+`slangc` to SPIR-V under the `vulkan` feature, to HLSL, then DXIL by
+`dxc`, under `d3d12`, and the Slang-only kernels to CUDA C++, then PTX by
+nvcc, under `cuda`); `page_raster` exists in Slang only, compiled as
 `page_raster` and `page_raster_paths` (and, for the tests only,
 `page_raster_paths_poisoned`, with `FLOOR_DIV_POISON`), and the test-only
 `floor_div_probe` kernels check the 64-bit floor division (`floor_div.slang`) the paths
@@ -1110,7 +1237,7 @@ or the host evaluator and require byte-equal output; the page-device tests
 compare it with the host model of the page raster.
 
 **Page raster** (`gpu::page`, `backend/page_job.rs`, `backend/vulkan/page.rs`,
-`backend/d3d12/page.rs`; `PageDevice`).  A
+`backend/d3d12/page.rs`, `backend/cuda/page.rs`; `PageDevice`).  A
 `PageCommands` list holds a page as paint commands over an opaque RGB page
 of 8 or 16 bits per sample, each limited to an inclusive pixel rectangle and
 painted in push order: one colour at a constant alpha whose per-pixel
@@ -1177,7 +1304,11 @@ under that cfg with a clear error pointing at the build host.  Slang→SPIR-V
 compile is gated on `CARGO_FEATURE_VULKAN`.  Slang→HLSL→DXIL compile is gated
 on `CARGO_FEATURE_D3D12` (`build_support/dxil_build.rs`) and requires
 slangc 2026.20 and DXC 1.9.2609; another version, or a missing compiler,
-fails the build with the install commands.
+fails the build with the install commands.  Slang→CUDA C++→PTX is gated on
+`CARGO_FEATURE_CUDA` and a working nvcc (`build_support/cuda_page_build.rs`):
+nvcc compiles with `-fmad=false`, since slangc does not carry the `precise`
+qualifier of `floor_div.slang` into CUDA C++, and without nvcc the page
+PTX are placeholders too, so the CUDA page device fails to open.
 
 **Optional decoders** (feature-gated)
 - `nvjpeg` — `NvJpegDecoder`, TLS one-per-thread, primary `GPU_HYBRID`, fallback `DEFAULT`
@@ -1209,7 +1340,8 @@ RasterOptions::new(dpi)   // #[non_exhaustive]; fields: dpi, first_page, last_pa
                           // read_into_memory, font_dirs, system_fonts, image_budget,
                           // max_page_bytes, page_box, rotation, transparent_background,
                           // gray_alpha, depth, output_profile, intent,
-                          // black_point_compensation, preserve_black, proof, color, cancel
+                          // black_point_compensation, preserve_black, proof, color, cancel,
+                          // lookahead
 
 raster_pdf(path, opts) → impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)>
 raster_pdf_from_bytes(bytes, opts) → impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)>
@@ -1265,9 +1397,11 @@ packed, in `format`: gray, RGBA under `transparent_background`, CMYK under
 
 **Page budget and bands.** A render's canvas holds at most
 `SessionConfig::max_page_bytes` (default `DEFAULT_MAX_PAGE_BYTES`, 1.8 GB),
-counted by `CanvasLayout::bytes_per_px`: 3 bytes a pixel for 8-bit RGB, 4
-with alpha, 8 on an ink canvas (a CMYK page, or a page on the overprint
-preview), 9 with alpha, twice as many at 16 bits; no side exceeds
+counted by `CanvasLayout::bytes_per_px` (`RasterSession::canvas_layout`
+gives a page's layout; its `CanvasSamples` are the renderer's canvas kind
+without the depth): 3 bytes a pixel for 8-bit RGB, 4 with alpha, 8 on an
+ink canvas (a CMYK page, a page on the overprint preview, or one whose page
+group composites in CMYK), 9 with alpha, twice as many at 16 bits; no side exceeds
 `MAX_PX_SIDE` (2²⁴). `render_page_bands` renders a page as horizontal bands
 of `RenderParams::band_rows` rows, else as many as `SessionConfig::band_bytes`
 hold (default 64 MiB), each band a window of the page drawn by its own
@@ -1277,7 +1411,12 @@ for byte.
 **Output profile.** `SessionConfig::output_profile` converts each finished
 page, or band, to an RGB or gray ICC profile under the page's rendering
 intent (`RenderParams::intent`, else the one intent its content used, else
-relative colorimetric), with optional black-point compensation; a CMYK
+relative colorimetric), with optional black-point compensation: a
+matrix/TRC destination's model evaluated exactly (its colorant matrix
+composed with the working space's, each tone curve inverted at 16-bit
+precision), a table destination's PCS → device table evaluated in floating
+point at the nodes of a 64³ grid over the working cube and interpolated in
+its simplices (`output_profile/convert.rs`); a CMYK
 profile separates CMYK pages as they are painted instead, each paint under
 its own intent (`separation/press.rs`). A colour given in another CMYK
 profile converts to the output profile's ink through the PCS
@@ -1307,7 +1446,10 @@ finished ink converts to the display space (the working space, or an RGB or
 gray output profile) through the press's profile, under relative or
 absolute colorimetry (`output_profile/proof.rs`). Each press profile is
 read once per session and its proof tabulated on the first page that names
-it (`proof.rs`), shared by every page that does.
+it (`proof.rs`), shared by every page that does: a grid over the ink cube
+whose cells subdivide those of the press's CLUT, each node the press's
+device → PCS model and the display's PCS → device model
+(`pcs::model::DeviceModel`) evaluated in floating point.
 
 `PageDiagnostics::suggested_dpi(min, max)` — hint for re-rendering at native image
 resolution. Returns `None` for vector/text-only pages.
@@ -1365,10 +1507,11 @@ with its own operator budget. A device error retires that device for the
 session (later pages go to the session's other devices, or to the CPU once
 none is in service); a page beyond the device's limits, or the memory it
 has left, renders on the CPU and leaves it in service (`DevicePage::DeviceLimit`,
-counted apart from failures). `render_page_bands`
-renders on the CPU, so a page the CLI renders in bands (larger than
-`--band-mib`) does not reach a device; it is counted as ineligible,
-`"larger than one band"`, and the first such page warns. Pages are returned by index, so
+counted apart from failures). `render_page_bands` offers a page larger
+than one band (`--band-mib`) to the device whole (`device_pages::offer`),
+the device banding it to its own limits, and hands a page the device
+renders to its sink as one band; only a page the device declines is drawn
+in CPU bands, under the device's outcome. Pages are returned by index, so
 output order does not depend on where a page rendered;
 `PageDiagnostics::device_page` (`DevicePage`) records each page's outcome,
 and `RasterSession::device_page_counts` (`DevicePageCounts`) where every
@@ -1383,8 +1526,13 @@ configuration keeps it open across sessions.
 only thread blocked when it is full. The pages render on a private Rayon pool
 (`rasterrocket-render-N`, built once, never dropped) shared by every channel and
 running nothing else, so a consumer on any pool cannot starve a render or its
-deskew sweep. Typical use: `capacity=4`, Tesseract consumes from the other end
-while the next page renders.
+deskew sweep. The channel thread runs its pages through `ordered::run_in_order`
+(`pdf_raster/src/ordered.rs`): up to `RasterOptions::lookahead` pages past the
+first one not yet sent render at once (default two per pool thread), and the
+thread sends them in page order, so a channel holds at most `capacity +
+lookahead` rendered pages. The CLI's comic output and print spool use the same
+driver on their own pool. Typical use: `capacity=4`, Tesseract consumes from
+the other end while the next pages render.
 
 ### 3.8 `hayro-jpeg2000` (`crates/jpeg2000`)
 
@@ -1393,9 +1541,14 @@ files and upstream test suite (`cargo test -p hayro-jpeg2000 --features image`).
 It is not published, not released by `cargo release` (`release = false`), and
 changes are never sent upstream; `crates/jpeg2000/CHANGES.md` lists every
 local change. The local changes cut memory traffic under parallel decoding
-(strip-mined vertical IDWT, fused MCT and level shift, no redundant zeroing or
+(a line-based IDWT, fused MCT and level shift, no redundant zeroing or
 copying) and add `Image::decode_u8`, which fuses the inverse MCT into the
 8-bit output. Each keeps output byte-identical to the vendored baseline.
+The floating-point kernels (9-7 wavelet, irreversible component transform,
+sYCC and CIELAB conversions) round each product before its sum, where
+upstream fuses the two when the CPU or the build has the instruction, so a
+lossy image decodes to the same samples at every SIMD level and in every
+build.
 The fork adds an HTJ2K (ISO/IEC 15444-15) block decoder, which upstream
 lacks: an HT code-block yields the sign, magnitude and bitplane the Annex D
 decoder produces, so reconstruction and dequantisation are shared; a
@@ -1410,8 +1563,8 @@ allocated (`ValidationError::ImageTooLarge`).
 Local forks of the font-parsing crates, vendored like `crates/jpeg2000`: not
 published, not released by `cargo release`, never sent upstream, base recorded
 in each `UPSTREAM.toml`, every local change listed in each `CHANGES.md`.
-`crates/font_test_data` is a copy of upstream's test fonts, with the small
-build changes its `Cargo.toml` header lists, so both upstream test suites run (`cargo test -p read-fonts -p skrifa`). The local
+Their test suites take upstream's test fonts from the `font-test-data`
+crate (pinned to the release of the forks' base), so both run (`cargo test -p read-fonts -p skrifa`). The local
 changes make embedded PDF font programs load where upstream rejected them
 (Type 1 programs with an unknown `/Encoding`, a `%!PS-Adobe-3.0
 Resource-Font` header or single-token procedures such as `{3}`; sfnt
@@ -1437,14 +1590,18 @@ bits, and `ImageData::as_cpu` expands them to bytes only on first request.
 
 Local forks vendored in the same way (base in `UPSTREAM.toml`, every change
 in `CHANGES.md`). `zune-jpeg` decodes `DCTDecode` images, the JPEG pages of
-comic archives and, through a `[patch.crates-io]` entry, the JPEG strips the
-`tiff` crate reads. The fork decodes sequential frames coded in several
+comic archives and the JPEG-compressed strips and tiles of comic TIFF pages,
+which the comic crate decodes itself (the `tiff` crate is built without its
+`jpeg` feature, so no registry `zune-jpeg` enters the build). The fork decodes sequential frames coded in several
 scans and arithmetic-coded frames (SOF9, SOF10; the `arith` feature, on by
 default), reads and skips a DNL segment, and adds
 `JpegDecoder::intact_rows` (the rows decoded from intact scan data; the
 interpreter reports an image with fewer as partial) and
 `JpegDecoder::set_max_coefficient_bytes` (a bound on the coefficients a
-frame holds whole). `rav1d` decodes the AV1 pictures of AVIF comic pages
+frame holds whole), and `JpegDecoder::adobe_transform` and
+`JpegDecoder::set_input_colorspace`, with which the interpreter applies a
+`DCTDecode` filter's `/ColorTransform` to a stream without an Adobe `APP14`
+segment. `rav1d` decodes the AV1 pictures of AVIF comic pages
 through the fork's safe single-picture entry point `decode_still`
 (`still_layout` reads a stream's chroma layout without decoding); its
 `asm` feature builds the assembly kernels.
@@ -1454,7 +1611,9 @@ through the fork's safe single-picture entry point `decode_still`
 Binary entry point. Thin glue over `rasterrocket` + `rasterrocket-encode`.
 
 ```
-clap args → SessionConfig → open_session → rayon ThreadPool
+clap Args → Config::resolve (flags validated, --fax / --print presets,
+              output profile read) → Config + SessionConfig
+  → open_session → rayon ThreadPool
   → pool.install(|| per page: prescan_session,
                     render_page_bands (streamed outputs) or render_page_canvas,
                     tone (gray, mono, invert) per band,
@@ -1462,6 +1621,13 @@ clap args → SessionConfig → open_session → rayon ThreadPool
   → pool.broadcast(release_gpu_thread_state) // teardown before pool drops
   → main returns ExitCode                   // RAM-output guard and pool drop
 ```
+
+`Args` holds the flags as clap parsed them and is not changed afterwards;
+`Config` (`args/config.rs`) is built from it once, and what the presets
+settle (bilevel TIFF and the fax resolution under `--fax`, the per-page
+print resolution under `--print`, the output profile's ICC tag) is read
+from `Config`'s methods only.  A Windows printer's sheet, known once its
+job begins, travels with the print document (`print::Sheet`).
 
 All rendering is inside `pool.install()`. The broadcast teardown is the last thing
 that happens before the pool is dropped, ensuring GPU decoders are released while
@@ -1535,7 +1701,8 @@ iteration continues.
 archive/   zip.rs (.cbz), sevenz.rs (.cb7), tar.rs (.cbt), rar.rs (.cbr: RAR 1.3–7,
            decode only)
 decode/    jpeg.rs (zune-jpeg fork), png.rs, webp.rs, tiff.rs (every page of a
-           multi-page file, one per image file directory), jxl.rs (first frame),
+           multi-page file, one per image file directory; tiff/jpeg.rs: the
+           JPEG-compressed strips and tiles, by the zune-jpeg fork), jxl.rs (first frame),
            avif/ (container.rs: the HEIF item structure read here; AV1 pictures
            by the rav1d fork; color.rs: planes to 8-bit gray or RGB)
 turn.rs    the session's Rotation applied to each page image
@@ -1572,7 +1739,8 @@ bundled-fonts *     → bundled-fonts *    → bundled-fonts       →
 
 * on by default
 
-av1-asm *  (CLI only) → rasterrocket-comic/av1-asm  (rav1d assembly; x86 needs nasm)
+comic *    (CLI only) → rasterrocket-comic  (comic-archive input; refused without it)
+av1-asm    (CLI only) → comic + rasterrocket-comic/av1-asm  (rav1d assembly; x86 needs nasm)
 
 rasterrocket-render features (orthogonal, no cross-crate effect):
   simd-avx2        default on; enables blend/fill AVX2 paths
@@ -1636,6 +1804,16 @@ Tested on a Ryzen 9 9900X3D (AVX-512, and the AVX2 and scalar tiers), an
 Intel i7-8700K (the AVX2 and SSE tiers; no AVX-512) and an Apple A18 Pro
 (NEON), plus CI's GitHub-hosted runners. See the README's
 [Tested hardware](README.md#tested-hardware).
+
+The hosted x86-64 runners' CPU varies from run to run, and none is
+guaranteed to have AVX-512 or `movdir64b`. The CPU-only job prints the
+runner's CPU model and which of `avx512f`, `avx512bw`, `avx512vl`,
+`avx512vbmi` and `movdir64b` its `/proc/cpuinfo` lists, then runs the
+kernel tests of those tiers with their skip lines shown. Under
+`RR_REQUIRE_SIMD=1`, which that job sets, a kernel test that would skip
+for a feature `/proc/cpuinfo` lists fails (`tests/support/simd_tier.rs`),
+so a runner with a tier cannot pass without running its tests; a run on a
+runner without it says nothing about that tier.
 
 **x86-64 (Intel consumer)**
 - AVX2 is the ceiling on all Alder/Raptor/Arrow Lake. AVX-512 is architecturally
@@ -1711,8 +1889,9 @@ driver is still fully live; the TLS destructors find nothing to destroy.
 **Font engine**
 Each page renderer owns its `FontEngine`. What depends only on an indirect font
 dictionary (descriptor, parsed program, code → glyph table, face IDs) lives in
-the session's `DocumentFonts` store, a `Mutex`-guarded map of entries whose
-fields are `OnceLock`s, so it is resolved once per document; one `GlyphCache` per document
+the session's `DocumentFonts` store, a byte-budgeted map (`pdf::BudgetCache`,
+least recently selected dropped first) of entries whose fields are
+`OnceLock`s, so it is resolved once per document while held; one `GlyphCache` per document
 holds the glyph bitmaps of every page through `quick_cache::sync::Cache`
 (sharded, no write lock on read hits).
 
@@ -1735,6 +1914,8 @@ holds the glyph bitmaps of every page through `quick_cache::sync::Cache`
   a `PageBuffer` render's output buffer cannot hold the page; it is left
   untouched
 - `RasterError::PageBudgetExceeded` — operator budget or wall-clock deadline
+  (`BudgetExceeded::Render`, carrying the renderer's `RenderAbort`), or under
+  `strict` a form nested too deep (`BudgetExceeded::FormNesting`)
 - `RasterError::Cancelled` — stopped through a `CancelToken`
 - `RasterError::ImageDecodeFailed` / `RasterError::ContentDecodeFailed` —
   only under `strict`
@@ -1771,9 +1952,9 @@ holds the glyph bitmaps of every page through `quick_cache::sync::Cache`
 ## 8. Key design decisions
 
 **Everything in process.**
-Everything runs in-process, decryption included. The Poppler wrapper (`pdf_bridge`) is kept as a
-reference baseline for pixel-diff regression tests; it is never linked in the
-production render path.
+Everything runs in-process, decryption included. The Poppler wrapper (`pdf_bridge`) is kept in
+the workspace but nothing depends on it: the pixel comparisons (`tests/compare/`) run the
+reference renderers' own binaries, and it is never linked in the production render path.
 
 **Generic over pixel type.**
 `Bitmap<P>` and all fill functions are generic over `P: Pixel`. The compiler

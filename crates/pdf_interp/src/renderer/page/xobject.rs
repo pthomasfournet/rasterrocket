@@ -1,5 +1,6 @@
 //! `Do`: image and form `XObjects`, and the transparency groups of forms.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use raster::pipe::ChannelMask;
@@ -7,11 +8,12 @@ use raster::{transparency::GroupParams, types::BlendMode};
 
 use super::super::document_images::{self, ImageKey, Lookup, Outcome};
 use super::super::gstate::{ctm_multiply, ctm_transform};
-use super::canvas::{CanvasPipe, PageCanvas};
+use super::canvas::PageCanvas;
 use super::form_memo::{FormKey, KeptForm};
 use super::pixel_rect::PixelRect;
+use super::target::LazyBackdrop;
 use super::{GroupContext, MAX_FORM_DEPTH, PageRenderer};
-use crate::content::Operator;
+use crate::content::{Operator, Operators};
 use crate::resources::FormXObject;
 use crate::resources::image::ImageResolution;
 
@@ -58,38 +60,42 @@ impl PageRenderer<'_> {
     /// Image `XObjects` are blitted directly.  Form `XObjects` are executed
     /// recursively via [`Self::do_form_xobject`].
     pub(super) fn do_xobject(&mut self, name: &[u8]) {
-        if let Some(oc) = self.resources.xobject_optional_content(name)
+        if let Some(oc) = self.stream.resources.xobject_optional_content(name)
             && !self.oc_visible(&oc)
         {
             self.trace_hidden(name);
             return;
         }
         // Try Form first (cheap dict lookup, no pixel decoding).
-        if let Some((id, own_resources)) = self.resources.form_xobject_entry(name) {
+        if let Some((id, own_resources)) = self.stream.resources.form_xobject_entry(name) {
             let key = (
                 id,
                 (!own_resources)
-                    .then(|| self.resources.color_space_source())
+                    .then(|| self.stream.resources.color_space_source())
                     .flatten(),
             );
-            let kept = self.form_memo.borrow().get(&key);
+            let kept = self.page.memos.form.borrow().get(&key);
             if let Some(kept) = kept {
                 self.run_form_xobject(&kept.form, FormContent::Kept(&kept.ops));
                 return;
             }
-            if let Some(form) = self.resources.form_from_stream_id(id) {
+            if let Some(form) = self.stream.resources.form_from_stream_id(id) {
                 self.run_form_xobject(&form, FormContent::Stream(key));
                 return;
             }
         }
-        self.record_intent(self.resources.xobject_intent(name));
+        if self.draw_as_text_layer(name) {
+            return;
+        }
+        self.record_intent(self.stream.resources.xobject_intent(name));
         self.trace_image_xobject(name);
         let draw_size = image_draw_size(&self.gstate.current().ctm);
-        let key = self.resources.xobject_id(name).map(|id| ImageKey {
+        let key = self.stream.resources.xobject_id(name).map(|id| ImageKey {
             id,
             context: self.default_spaces_context(),
-            depth: self.canvas.kind().depth(),
-            target: self.painting_target(self.resources.xobject_intent(name)),
+            depth: self.target.canvas.kind().depth(),
+            target: self.painting_target(self.stream.resources.xobject_intent(name)),
+            draft: self.jpeg_draft,
         });
         let Some(key) = key else {
             let (resolution, _) = self.decode_image_xobject(name, draw_size);
@@ -99,7 +105,9 @@ impl PageRenderer<'_> {
         // Decode the image only when neither this page nor, for an image
         // other pages draw too, the document holds a decode.
         let memoized = self
-            .image_memo
+            .page
+            .memos
+            .image
             .borrow()
             .get(key, draw_size, self.keeps_tints());
         if let Some(decoded) = memoized {
@@ -110,7 +118,9 @@ impl PageRenderer<'_> {
             return;
         }
         let failed = self
-            .image_memo
+            .page
+            .memos
+            .image
             .borrow()
             .failure(key, draw_size)
             .map(str::to_owned);
@@ -138,7 +148,7 @@ impl PageRenderer<'_> {
         draw_size: Option<(u32, u32)>,
     ) -> bool {
         let (document, page) = {
-            let memo = self.image_memo.borrow();
+            let memo = self.page.memos.image.borrow();
             (Arc::clone(memo.document()), memo.page())
         };
         let Lookup::Shared(cell) = document.lookup(key, page) else {
@@ -169,11 +179,20 @@ impl PageRenderer<'_> {
             Outcome::Image {
                 image,
                 draw_size: made,
-            } if document_images::serves(&image, made, draw_size, self.keeps_tints()) => {
+            } if document_images::serves(
+                &image,
+                key.draft,
+                made,
+                draw_size,
+                self.keeps_tints(),
+            ) =>
+            {
                 if let Some(reason) = &image.partial {
                     self.record_partial_image(Some(name), reason.clone());
                 }
-                self.image_memo
+                self.page
+                    .memos
+                    .image
                     .borrow_mut()
                     .insert_shared(key, draw_size, &image, kept);
                 self.draw_image_xobject(name, &image);
@@ -224,54 +243,55 @@ impl PageRenderer<'_> {
     ) -> (ImageResolution, bool) {
         #[cfg(test)]
         IMAGE_DECODES.with(|n| n.set(n.get() + 1));
-        let curtailed = self.tint_budget.curtailments();
+        let curtailed = self.page.memos.tint.curtailments();
         #[cfg(feature = "nvjpeg2k")]
         let nvjpeg2k = self.nvjpeg2k_offered(name, draw_size);
         let request = crate::resources::ImageRequest { name, draw_size };
         #[cfg(feature = "gpu-icc")]
         let icc_counts = crate::resources::image::DeviceIccCounts::default();
         let keep_tints = self.keeps_tints();
-        let target = self.painting_target(self.resources.xobject_intent(name));
+        let target = self.painting_target(self.stream.resources.xobject_intent(name));
         let mut ctx = crate::resources::image::ImageDecodeCtx {
-            doc: self.resources.doc(),
-            color_spaces: self.resources.color_space_dict(),
-            tint_budget: Some(&self.tint_budget),
+            doc: self.stream.resources.doc(),
+            color_spaces: self.stream.resources.color_space_dict(),
+            tint_budget: Some(&self.page.memos.tint),
             #[cfg(feature = "nvjpeg")]
-            nvjpeg: self.nvjpeg.as_mut(),
+            nvjpeg: self.devices.nvjpeg.as_mut(),
             #[cfg(feature = "vaapi")]
-            vaapi: self.vaapi_jpeg_queue.as_ref(),
+            vaapi: self.devices.vaapi_jpeg_queue.as_ref(),
             #[cfg(feature = "nvjpeg2k")]
             nvjpeg2k: nvjpeg2k
                 .then(|| {
-                    let threshold = self.nvjpeg2k_supply.jpx_threshold();
+                    let threshold = self.devices.nvjpeg2k_supply.jpx_threshold();
                     crate::resources::image::DeviceJpx::new(
-                        &mut self.nvjpeg2k,
-                        self.nvjpeg2k_supply.source(),
+                        &mut self.devices.nvjpeg2k,
+                        self.devices.nvjpeg2k_supply.source(),
                         threshold,
                     )
                 })
                 .flatten(),
             #[cfg(feature = "gpu-icc")]
             icc: crate::resources::image::IccHandles {
-                gpu_ctx: self.gpu_ctx.as_ref(),
+                gpu_ctx: self.devices.gpu_ctx.as_ref(),
                 #[cfg(feature = "vulkan")]
-                vk_backend: self.vk_backend.as_deref(),
+                vk_backend: self.devices.vk_backend.as_deref(),
                 #[cfg(all(windows, feature = "d3d12"))]
-                d3d12_backend: self.d3d12_backend.as_deref(),
+                d3d12_backend: self.devices.d3d12_backend.as_deref(),
                 counts: Some(&icc_counts),
             },
             #[cfg(feature = "cache")]
-            image_cache: self.cache_state.as_ref().map(|cs| &cs.cache),
+            image_cache: self.devices.cache_state.as_ref().map(|cs| &cs.cache),
             #[cfg(feature = "cache")]
-            doc_id: self.cache_state.as_ref().map(|cs| cs.doc_id),
+            doc_id: self.devices.cache_state.as_ref().map(|cs| cs.doc_id),
             keep_tints,
             target,
-            depth: self.canvas.kind().depth(),
+            depth: self.target.canvas.kind().depth(),
+            jpeg_draft: self.jpeg_draft,
         };
-        let resolution = self.resources.image(request, &mut ctx);
+        let resolution = self.stream.resources.image(request, &mut ctx);
         #[cfg(feature = "gpu-icc")]
-        self.diag.add_device_icc(&icc_counts);
-        (resolution, self.tint_budget.curtailments() == curtailed)
+        self.page.diag.add_device_icc(&icc_counts);
+        (resolution, self.page.memos.tint.curtailments() == curtailed)
     }
 
     /// Dispatch on an [`ImageResolution`] returned from
@@ -299,7 +319,9 @@ impl PageRenderer<'_> {
                 match memo_key {
                     Some((key, draw_size)) => {
                         let decoded = self
-                            .image_memo
+                            .page
+                            .memos
+                            .image
                             .borrow_mut()
                             .insert(key, draw_size, decoded, share);
                         self.draw_image_xobject(name, &decoded);
@@ -309,7 +331,9 @@ impl PageRenderer<'_> {
             }
             ImageResolution::DecodeFailed(msg) => {
                 if let Some((key, draw_size)) = memo_key {
-                    self.image_memo
+                    self.page
+                        .memos
+                        .image
                         .borrow_mut()
                         .insert_failure(key, draw_size, msg.clone());
                 }
@@ -360,16 +384,16 @@ impl PageRenderer<'_> {
             self.refuse_device("transparency group");
             return;
         }
-        if self.form_depth >= MAX_FORM_DEPTH {
+        if self.stream.form_depth >= MAX_FORM_DEPTH {
             self.record_form_too_deep(form.resources_id);
             return;
         }
         // Propagate an already-tripped budget: a recursive form call after
         // the outer execute() set budget_exceeded must not execute further.
-        if self.budget_exceeded.is_some() {
+        if self.page.watchdog.budget_exceeded.is_some() {
             return;
         }
-        if self.active_forms.contains(&form.resources_id) {
+        if self.stream.active_forms.contains(&form.resources_id) {
             log::warn!(
                 "rasterrocket-interp: Form XObject ({}, {}) invokes itself — recursive Do skipped",
                 form.resources_id.0,
@@ -377,7 +401,6 @@ impl PageRenderer<'_> {
             );
             return;
         }
-        self.active_forms.push(form.resources_id);
         self.trace_form(form);
 
         // Capture the parent's compositing state before saving, so the group is
@@ -388,7 +411,6 @@ impl PageRenderer<'_> {
 
         // Save graphics state (equivalent to `q`).
         self.gstate.save();
-        self.form_depth += 1;
 
         // Concatenate the form's Matrix onto the current CTM.
         // PDF §8.10.1: the form's /Matrix maps form space to the parent user
@@ -399,15 +421,14 @@ impl PageRenderer<'_> {
         let old_ctm = self.gstate.current().ctm;
         let form_ctm = ctm_multiply(&form.matrix, &old_ctm);
         self.gstate.current_mut().ctm = form_ctm;
-        let parent_pattern_ctm = std::mem::replace(&mut self.pattern_ctm, form_ctm);
+        // The form executes in a stream context of its own: its resources,
+        // one form deeper, with the form active; the parent's context is
+        // restored whole when the form ends.
+        let parent_stream = self.replace_stream(self.stream.for_form(form, form_ctm));
         // PDF §8.10.1: the form's BBox, in form space, clips its content.
         if let Some(bbox) = form.bbox {
             self.clip_to_user_rect(&bbox, true);
         }
-
-        // Switch to the form's resource context, keeping the parent for restore.
-        let child_resources = self.resources.for_form(form);
-        let parent_resources = std::mem::replace(&mut self.resources, child_resources);
 
         // Transparency group: render into an intermediate bitmap, then
         // composite it back onto the page.  A group bitmap the allocator
@@ -434,8 +455,15 @@ impl PageRenderer<'_> {
         // its objects knock out one another when it is a knockout group,
         // whatever the enclosing group is.
         let mut switched = None;
+        let mut held = None;
         let parent_group = group.as_mut().zip(target.as_ref()).map(|(g, target)| {
             switched = self.enter_form_group(g, target);
+            let backdrop = if switched.is_none() && !g.isolated() {
+                held = Some(self.hold_parent_as_backdrop(g));
+                held.clone()
+            } else {
+                g.take_backdrop().map(|b| Rc::new(LazyBackdrop::made(b)))
+            };
             let (x0, y0, x1, y1) = g.region();
             let gs = self.gstate.current_mut();
             gs.fill_alpha = 255;
@@ -447,16 +475,22 @@ impl PageRenderer<'_> {
                 .clip_to_rect(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1));
             let space = form.transparency.and_then(|tg| tg.space);
             let context = GroupContext {
-                backdrop: g.take_backdrop().map(Arc::new),
+                backdrop,
                 knockout: form.transparency.is_some_and(|tg| tg.knockout),
-                gray: self.group_gray(target, space, self.group.gray.as_ref()),
+                gray: self.group_gray(target, space, self.target.group.gray.as_ref()),
             };
-            std::mem::replace(&mut self.group, context)
+            std::mem::replace(&mut self.target.group, context)
         });
 
         // Parse and execute the form's content stream.  Its `Q`s cannot
         // pop the state saved above.
         self.execute_form_content(form, source);
+
+        // The parent's canvas held by the group's backdrop returns to the
+        // group, to be exchanged with the group's content.
+        if let (Some(g), Some(held)) = (group.as_mut(), held) {
+            Self::release_parent(g, &held);
+        }
 
         // Swap the group bitmap back and composite it as one object of the
         // parent group, using the parent's opacity/blend (captured before
@@ -465,7 +499,7 @@ impl PageRenderer<'_> {
             .zip(target)
             .and_then(|(g, target)| self.leave_form_group(g, &target, switched));
         if let Some(parent_group) = parent_group {
-            self.group = parent_group;
+            self.target.group = parent_group;
         }
         if let Some(g) = group {
             // The group's paints recorded the channels their colours carry.
@@ -475,11 +509,10 @@ impl PageRenderer<'_> {
                 None,
                 ChannelMask::new(0),
             );
-            let pipe = CanvasPipe::of(&paint);
             let (x0, y0, x1, y1) = g.region();
             let region = PixelRect::new(x0, y0, x1, y1);
             let composite = |r: &mut Self| {
-                let bitmap = r.canvas.paint_group(g, &pipe);
+                let bitmap = r.target.canvas.paint_group(g, &paint);
                 r.group_pool.push(bitmap);
             };
             self.paint_knocking_out(region, parent_fill_alpha, |r| match group_mask {
@@ -488,42 +521,41 @@ impl PageRenderer<'_> {
             });
         }
 
-        // Restore resources and graphics state.
-        self.resources = parent_resources;
-        self.pattern_ctm = parent_pattern_ctm;
-        self.form_depth -= 1;
-        let _ = self.active_forms.pop();
+        // Restore the parent's stream context and graphics state.
+        self.stream = parent_stream;
         self.gstate.restore();
         self.trace_close(Some("form end"));
     }
 
     /// Execute the operators of `form` from `source`, in the resources and
     /// graphics state already set up for it; a stream form parsed for the
-    /// second time is kept in the page's form memo.
+    /// second time is kept in the page's form memo when its operators fit
+    /// there.  A form that is not kept is executed as it is parsed.
     fn execute_form_content(&mut self, form: &FormXObject, source: FormContent<'_>) {
-        let kept;
-        let parsed;
-        let ops: &[Operator<'_>] = if let FormContent::Kept(ops) = source {
-            ops
-        } else {
-            let components = |name: &[u8]| self.resources.inline_image_components(name);
-            let ops = crate::content::parse_with(&form.content, Some(&components));
-            match source {
-                FormContent::Stream(key) if self.form_memo.borrow_mut().repeated(key) => {
-                    let form = KeptForm {
-                        form: form.without_content(),
-                        ops: ops.into_iter().map(Operator::into_owned).collect(),
-                    };
-                    kept = self.form_memo.borrow_mut().insert(key, form);
-                    &kept.ops
-                }
-                _ => {
-                    parsed = ops;
-                    &parsed
-                }
+        if let FormContent::Kept(ops) = source {
+            self.execute_content_stream(ops);
+            return;
+        }
+        // The resources in effect, apart from the renderer the operators
+        // are executed on.
+        let resources = self.stream.resources.inherited();
+        let components = |name: &[u8]| resources.inline_image_components(name);
+        let operators = || Operators::new(&form.content).with_inline_components(Some(&components));
+        if let FormContent::Stream(key) = source
+            && self.page.memos.form.borrow_mut().repeated(key)
+        {
+            let ops = self.page.memos.form.borrow_mut().collect(key, operators());
+            if let Some(ops) = ops {
+                let form = KeptForm {
+                    form: form.without_content(),
+                    ops,
+                };
+                let kept = self.page.memos.form.borrow_mut().insert(key, form);
+                self.execute_content_stream(&kept.ops);
+                return;
             }
-        };
-        self.execute_content_stream(ops);
+        }
+        self.execute_nested_stream(|r| r.execute_stream(operators()));
     }
 
     /// A transparent canvas of the current canvas's kind and size for a
@@ -532,7 +564,7 @@ impl PageRenderer<'_> {
     /// refuses a fresh one.  Pooled canvases of another kind or size stay
     /// in the pool.
     pub(super) fn group_bitmap(&mut self) -> Option<PageCanvas> {
-        let (kind, (width, height)) = (self.canvas.kind(), self.canvas.dims());
+        let (kind, (width, height)) = (self.target.canvas.kind(), self.target.canvas.dims());
         self.group_pool
             .iter()
             .rposition(|b| b.kind() == kind && b.dims() == (width, height))

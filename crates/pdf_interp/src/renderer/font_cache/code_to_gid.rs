@@ -797,7 +797,9 @@ mod tests {
             substitute: true,
             fallback: None,
             fallback_faces: Vec::new(),
-            fallback_glyphs: HashMap::new(),
+            fallback_glyphs: crate::renderer::font_cache::fallback_glyphs::FallbackGlyphs::new(
+                false,
+            ),
             vertical_fallbacks: vertical.vertical_fallbacks,
             vertical_faces: HashMap::new(),
         };

@@ -13,6 +13,9 @@
 //! order once all are done.  The written document can be handed to the
 //! system's fax service through its submission command, `lp` or `sendfax`.
 
+use std::ffi::OsString;
+use std::path::Path;
+
 use color::Gray8;
 use encode::{RowImage, TiffCompression, TiffPage, TiffWriter};
 use raster::Bitmap;
@@ -132,7 +135,7 @@ impl FaxDocument {
     /// # Errors
     ///
     /// No page was added, or the file could not be written.
-    pub(crate) fn write(self, path: &str) -> Result<(), RenderError> {
+    pub(crate) fn write(self, path: &Path) -> Result<(), RenderError> {
         let mut writer = TiffWriter::fax_document();
         for page in self.pages.take_sorted() {
             writer.push_page(page);
@@ -170,12 +173,18 @@ pub(crate) fn parse_number(s: &str) -> Result<String, String> {
 /// The program and arguments that submit the fax document at `path` to
 /// `number`: `lp` to the print queue `queue` when one is named, its phone
 /// option carrying the number, else `sendfax` without a cover page.
-fn submission(path: &str, number: &str, queue: Option<&str>) -> (&'static str, Vec<String>) {
+fn submission(path: &Path, number: &str, queue: Option<&str>) -> (&'static str, Vec<OsString>) {
     queue.map_or_else(
         || {
             (
                 "sendfax",
-                ["-n", "-d", number, "--", path].map(str::to_owned).to_vec(),
+                vec![
+                    "-n".into(),
+                    "-d".into(),
+                    number.into(),
+                    "--".into(),
+                    path.into(),
+                ],
             )
         },
         |queue| {
@@ -198,7 +207,7 @@ fn submission(path: &str, number: &str, queue: Option<&str>) -> (&'static str, V
 /// # Errors
 ///
 /// See [`deliver::submit`].
-pub(crate) fn submit(path: &str, number: &str, queue: Option<&str>) -> Result<(), String> {
+pub(crate) fn submit(path: &Path, number: &str, queue: Option<&str>) -> Result<(), String> {
     let (program, argv) = submission(path, number, queue);
     deliver::submit(
         program,
@@ -235,6 +244,8 @@ mod tests {
     use color::Gray8;
     use raster::Bitmap;
 
+    use std::path::Path;
+
     use super::{FAX_WIDTH, fit_width, layout, parse_number, pieces, submission};
 
     #[test]
@@ -253,15 +264,15 @@ mod tests {
 
     #[test]
     fn a_named_queue_submits_through_lp_else_through_sendfax() {
-        let (program, argv) = submission("out.tif", "5550100", Some("Fax"));
+        let (program, argv) = submission(Path::new("out.tif"), "5550100", Some("Fax"));
         assert_eq!(program, "lp");
         assert_eq!(argv, ["-d", "Fax", "-o", "phone=5550100", "--", "out.tif"]);
-        let (program, argv) = submission("out.tif", "5550100", None);
+        let (program, argv) = submission(Path::new("out.tif"), "5550100", None);
         assert_eq!(program, "sendfax");
         assert_eq!(argv, ["-n", "-d", "5550100", "--", "out.tif"]);
         // A spaced number reaches lp as one option value.
         let dial = parse_number("+1 555 0100").unwrap();
-        let (_, argv) = submission("out.tif", &dial, Some("Fax"));
+        let (_, argv) = submission(Path::new("out.tif"), &dial, Some("Fax"));
         assert_eq!(argv[3], "phone=+15550100");
     }
 

@@ -36,7 +36,7 @@
 //! (column-vector convention.)
 
 use crate::path::adjust::{XPathAdjust, stroke_adjust_point};
-use crate::path::flatten::{CurveData, flatten_curve};
+use crate::path::flatten::flatten_curve;
 use crate::path::{Path, PathFlags, PathPoint, StrokeAdjustHint};
 use crate::types::floor_i32;
 use bitflags::bitflags;
@@ -159,8 +159,6 @@ pub struct XPath {
     /// Whether every subpath is closed, its first segment flagged
     /// [`XPathFlags::SUBPATH`].
     closed: bool,
-    /// Lazily allocated (~25 KB) scratch for Bezier subdivision.
-    curve_data: Option<CurveData>,
 }
 
 impl XPath {
@@ -170,7 +168,6 @@ impl XPath {
         Self {
             segs: Vec::new(),
             closed: false,
-            curve_data: None,
         }
     }
 
@@ -212,7 +209,6 @@ impl XPath {
         let mut xpath = Self {
             segs: Vec::new(),
             closed: close_subpaths,
-            curve_data: None,
         };
 
         // Transform every path point into device space.
@@ -262,15 +258,7 @@ impl XPath {
                         let p3 = tpts[i + 2];
                         flat_pts.clear();
                         if xpath.segs.len() < MAX_FLATTENED_SEGMENTS {
-                            flatten_curve(
-                                p0,
-                                p1,
-                                p2,
-                                p3,
-                                flatness_sq,
-                                &mut flat_pts,
-                                &mut xpath.curve_data,
-                            );
+                            flatten_curve(p0, p1, p2, p3, flatness_sq, &mut flat_pts);
                         } else {
                             if !budget_spent {
                                 log::warn!(

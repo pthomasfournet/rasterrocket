@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use color::SampleDepth;
 use encode::{PdfPage, PdfPageEncoder, RowImage, RowLayout};
 
-use crate::args::Args;
+use crate::args::Config;
 use crate::cleanup::{Page, SpreadHalf};
 use crate::render::{PageCollector, RenderError};
 
@@ -79,10 +79,10 @@ pub(crate) enum Duplex {
 /// The job name for the input `input`: its file name, `rrocket` for
 /// standard input, with control characters replaced by spaces and cut to
 /// [`MAX_TITLE_BYTES`] on a character boundary.
-pub(crate) fn job_title(input: &str) -> String {
-    let name = Path::new(input)
+pub(crate) fn job_title(input: &Path) -> String {
+    let name = input
         .file_name()
-        .filter(|_| input != "-")
+        .filter(|_| input != Path::new("-"))
         .map_or_else(|| "rrocket".into(), |name| name.to_string_lossy());
     let mut title: String = name
         .chars()
@@ -233,30 +233,82 @@ pub(crate) type PrintSpool = Spool<cups::Document>;
 #[cfg(windows)]
 pub(crate) type PrintSpool = Spool<windows::Job>;
 
-/// Begin the print job `args` asks for.  On Windows this opens the printer
-/// and starts the job, and records the printer's sheet in `args` for the
-/// resolution of each page (see [`Args::page_dpi`]).
+/// The sheet a print job's pages are fitted to: on Windows the printable
+/// areas of the printer's sheet; elsewhere none, the job's document
+/// holding each page at its own size.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Sheet {
+    #[cfg(windows)]
+    surfaces: Option<gdi::Surfaces>,
+}
+
+impl Sheet {
+    /// The sheet of the printer `spool` prints on.
+    pub(crate) const fn of(spool: &PrintSpool) -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                surfaces: Some(spool.out.surfaces()),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = spool;
+            Self {}
+        }
+    }
+
+    /// The print resolution `dpi` of a page of `page_pts` fitted to the
+    /// sheet.  On a Windows printer it is at most the printer's
+    /// resolution, times the page's fit scale
+    /// ([`gdi::Surfaces::render_dpi`]); for a page whose printed size is
+    /// known only once it is rendered (`reshapes`) it is the printer's
+    /// resolution alone ([`gdi::Surfaces::device_dpi`]), and the page is
+    /// scaled to its place.  Without a sheet it is `dpi`.
+    #[cfg_attr(
+        not(windows),
+        expect(
+            clippy::unused_self,
+            clippy::missing_const_for_fn,
+            reason = "only a Windows sheet changes the resolution"
+        )
+    )]
+    pub(crate) fn fit_dpi(self, page_pts: (f64, f64), dpi: f64, reshapes: bool) -> f64 {
+        #[cfg(windows)]
+        {
+            self.surfaces.map_or(dpi, |surfaces| {
+                if reshapes {
+                    surfaces.device_dpi(dpi)
+                } else {
+                    surfaces.render_dpi(page_pts, dpi)
+                }
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (page_pts, reshapes);
+            dpi
+        }
+    }
+}
+
+/// Begin the print job `config` asks for.  On Windows this opens the
+/// printer and starts the job; the printer's sheet ([`Sheet::of`]) fits
+/// the resolution of each page (see [`Config::print_page_dpi`]).
 ///
 /// # Errors
 ///
 /// The job could not be begun: on Linux and macOS the spool file could not
 /// be made; on Windows the printer could not be opened or cannot print the
 /// job as asked.
-#[cfg_attr(
-    not(windows),
-    expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "on Windows the job records the printer's sheet in `args`"
-    )
-)]
-pub(crate) fn begin(args: &mut Args) -> Result<PrintSpool, String> {
+pub(crate) fn begin(config: &Config) -> Result<PrintSpool, String> {
     #[cfg(not(windows))]
     {
-        cups::begin(args)
+        cups::begin(config)
     }
     #[cfg(windows)]
     {
-        windows::begin(args, None)
+        windows::begin(config, None)
     }
 }
 
@@ -266,14 +318,14 @@ pub(crate) fn begin(args: &mut Args) -> Result<PrintSpool, String> {
 /// # Errors
 ///
 /// No page was written, or the job was refused.
-pub(crate) fn complete(spool: PrintSpool, args: &Args) -> Result<(), String> {
+pub(crate) fn complete(spool: PrintSpool, config: &Config) -> Result<(), String> {
     #[cfg(not(windows))]
     {
-        cups::complete(spool, args)
+        cups::complete(spool, config)
     }
     #[cfg(windows)]
     {
-        let _ = args;
+        let _ = config;
         spool.out.finish()
     }
 }
@@ -322,12 +374,12 @@ impl<W: PageOut> Spool<W> {
 
     /// Render `pages`, strictly ascending page numbers, with `render` on
     /// `pool` into `sink`, appending a page to the spool once it and every
-    /// page before it are done (see [`crate::pool::run_in_order`], which
+    /// page before it are done (see [`pdf_raster::ordered::run_in_order`], which
     /// bounds the encoded pages held in memory).  Once a page fails, a
     /// render unwinds or the spool cannot be written, no further page is
     /// begun: pages already queued are skipped, and pages rendering finish.
     /// So too once the run is interrupted (see [`crate::interrupt`],
-    /// [`crate::pool::run_in_order_until`]), the spool's error then of kind
+    /// [`pdf_raster::ordered::run_in_order_until`]), the spool's error then of kind
     /// [`io::ErrorKind::Interrupted`].
     ///
     /// Returns the pages that failed, with their errors, and the spool's
@@ -348,8 +400,9 @@ impl<W: PageOut> Spool<W> {
         );
         let (mut errors, mut write_error) = (Vec::new(), None);
         let interrupted = self.interrupted;
-        let unreported = crate::pool::run_in_order_until(
+        let unreported = pdf_raster::ordered::run_in_order_until(
             pool,
+            pdf_raster::ordered::default_window(pool),
             pages,
             render,
             |index, failed| {
@@ -452,6 +505,7 @@ fn printer_list(queues: &[&str], default: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::path::Path;
 
     use color::Gray8;
     use encode::PdfPage;
@@ -461,8 +515,8 @@ mod tests {
         PageOut, PageSink, Spool, job_title, parse_printer, printer_list, write_printer_list,
     };
     use crate::cleanup::{Page, SpreadHalf};
-    use crate::pool::JOBS_AHEAD_PER_THREAD;
     use crate::render::RenderError;
+    use pdf_raster::ordered::JOBS_AHEAD_PER_THREAD;
 
     /// The image sizes of the pages sent, in order, the job sent `passes`
     /// times; a pass closed between two is recorded as `(0, 0)`.
@@ -555,11 +609,11 @@ mod tests {
 
     #[test]
     fn titles_are_file_names_without_control_characters_within_255_bytes() {
-        assert_eq!(job_title("/docs/report.pdf"), "report.pdf");
-        assert_eq!(job_title("-"), "rrocket");
-        assert_eq!(job_title("a\nb\x1b.pdf"), "a b .pdf");
+        assert_eq!(job_title(Path::new("/docs/report.pdf")), "report.pdf");
+        assert_eq!(job_title(Path::new("-")), "rrocket");
+        assert_eq!(job_title(Path::new("a\nb\x1b.pdf")), "a b .pdf");
         let long = "é".repeat(200);
-        let title = job_title(&long);
+        let title = job_title(Path::new(&long));
         assert!(title.len() <= 255 && title.chars().all(|c| c == 'é'));
     }
 

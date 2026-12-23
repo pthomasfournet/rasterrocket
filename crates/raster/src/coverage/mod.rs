@@ -225,25 +225,88 @@ pub struct AreaRaster {
     row_start: Vec<u32>,
     /// Scratch: one row's coverage bytes.
     line: Vec<u8>,
+    /// Scratch: the next free slot of each row in `sorted`.
+    cursor: Vec<u32>,
+}
+
+/// The vectors of an [`AreaRaster`], kept on a thread between rasterisers.
+#[derive(Default)]
+struct Buffers {
+    cells: Vec<Cell>,
+    sorted: Vec<Cell>,
+    row_start: Vec<u32>,
+    line: Vec<u8>,
+    cursor: Vec<u32>,
+}
+
+impl Buffers {
+    /// The bytes the vectors hold allocated.
+    const fn capacity_bytes(&self) -> usize {
+        (self.cells.capacity() + self.sorted.capacity()) * size_of::<Cell>()
+            + (self.row_start.capacity() + self.cursor.capacity()) * size_of::<u32>()
+            + self.line.capacity()
+    }
+}
+
+/// Vectors holding more than this many bytes are freed with their
+/// rasteriser rather than kept for the next.
+const RETAINED_BYTES: usize = 4 << 20;
+
+thread_local! {
+    /// The vectors of the calling thread's last dropped rasteriser, empty.
+    static SPARE_BUFFERS: std::cell::Cell<Option<Buffers>> = const { std::cell::Cell::new(None) };
+}
+
+impl Drop for AreaRaster {
+    /// Keep the vectors, emptied, for the thread's next rasteriser.
+    fn drop(&mut self) {
+        let mut buffers = Buffers {
+            cells: std::mem::take(&mut self.cells),
+            sorted: std::mem::take(&mut self.sorted),
+            row_start: std::mem::take(&mut self.row_start),
+            line: std::mem::take(&mut self.line),
+            cursor: std::mem::take(&mut self.cursor),
+        };
+        if buffers.capacity_bytes() > RETAINED_BYTES {
+            return;
+        }
+        buffers.cells.clear();
+        // A thread being torn down keeps nothing.
+        let _ = SPARE_BUFFERS.try_with(|spare| spare.set(Some(buffers)));
+    }
 }
 
 impl AreaRaster {
     /// A rasteriser over the pixels `[x0, x1] × [y0, y1]`; an inverted range
     /// gives an empty window.
+    ///
+    /// The vectors of the thread's last dropped rasteriser are reused.
     #[must_use]
     pub fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
         let span = |a: i32, b: i32| {
             i32::try_from((i64::from(b) - i64::from(a) + 1).max(0)).unwrap_or(i32::MAX)
         };
+        let Buffers {
+            cells,
+            sorted,
+            row_start,
+            line,
+            cursor,
+        } = SPARE_BUFFERS
+            .try_with(std::cell::Cell::take)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         Self {
             x0,
             y0,
             width: span(x0, x1),
             height: span(y0, y1),
-            cells: Vec::new(),
-            sorted: Vec::new(),
-            row_start: Vec::new(),
-            line: Vec::new(),
+            cells,
+            sorted,
+            row_start,
+            line,
+            cursor,
         }
     }
 
@@ -314,24 +377,26 @@ impl AreaRaster {
         // x on the boundary at the top of each row from `first_row` on.
         let top = first_row * ONE;
         let mut boundary = Dda::new(xa, (top - ya, dx), dy, ONE * dx);
+        // Each row after the first is entered where the row above was left.
+        let mut enter = if ya >= top {
+            (xa, ya - top)
+        } else {
+            (boundary.value(), 0)
+        };
         for row in first_row..=last_row {
             let row_top = row * ONE;
-            let (x_top, fy_top) = if ya >= row_top {
-                (xa, ya - row_top)
-            } else {
-                (boundary.value(), 0)
-            };
             boundary.advance();
-            let (x_bot, fy_bot) = if yb <= row_top + ONE {
+            let leave = if yb <= row_top + ONE {
                 (xb, yb - row_top)
             } else {
                 (boundary.value(), ONE)
             };
-            if x_top <= x_bot {
-                self.hline(row, (x_top, fy_top), (x_bot, fy_bot), sign);
+            if enter.0 <= leave.0 {
+                self.hline(row, enter, leave, sign);
             } else {
-                self.hline(row, (x_bot, fy_bot), (x_top, fy_top), -sign);
+                self.hline(row, leave, enter, -sign);
             }
+            enter = (leave.0, 0);
         }
     }
 
@@ -376,21 +441,92 @@ impl AreaRaster {
             let y0 = if xr <= 0 { yr } else { boundary.value() };
             self.deposit(0, ey, sign * (y0 - yl), 0);
         }
-        for cell in start..=last_cell {
-            let cell_left = cell * ONE;
-            let (x_in, y_in) = if xl >= cell_left {
-                (xl, yl)
-            } else {
-                (cell_left, boundary.value())
-            };
+        if start > last_cell {
+            return;
+        }
+        // The first cell in the window, the only one that can continue the
+        // previous deposit.
+        let start_left = start * ONE;
+        let (x_in, y_in) = if first_cell >= 0 {
+            (xl, yl)
+        } else {
+            (start_left, boundary.value())
+        };
+        boundary.advance();
+        let (x_out, mut y) = if start == end_cell {
+            (xr, yr)
+        } else {
+            (start_left + ONE, boundary.value())
+        };
+        let cover = sign * (y - y_in);
+        self.deposit(start, ey, cover, cover * (x_in + x_out - 2 * start_left));
+        if start == last_cell {
+            return;
+        }
+        // The later cells lie inside the window, each right of the one
+        // before, so no bounds test is needed, and once this segment has
+        // deposited in the row no later cell continues a deposit.  Those
+        // before `end_cell` are crossed side to side, with area
+        // `cover · ONE`; the one holding the segment's right end is left at
+        // `(xr, yr)`.
+        debug_assert!(
+            (0..i64::from(self.height)).contains(&ey) && last_cell < w,
+            "hline: cells outside the window"
+        );
+        let crossed_end = if last_cell == end_cell {
+            last_cell
+        } else {
+            last_cell + 1
+        };
+        let mut cell = start + 1;
+        let mut deposited = cover != 0;
+        while !deposited && cell < crossed_end {
             boundary.advance();
-            let (x_out, y_out) = if xr <= cell_left + ONE {
-                (xr, yr)
+            let next = boundary.value();
+            let cover = sign * (next - y);
+            self.deposit(cell, ey, cover, cover * ONE);
+            deposited = cover != 0;
+            y = next;
+            cell += 1;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "start < last_cell < width ≤ i32::MAX"
+        )]
+        self.cells.reserve((last_cell - start) as usize);
+        for cell in cell..crossed_end {
+            boundary.advance();
+            let next = boundary.value();
+            self.push_inside(cell, ey, sign * (next - y), ONE);
+            y = next;
+        }
+        if last_cell == end_cell {
+            let (cover, width) = (sign * (yr - y), xr - end_cell * ONE);
+            if deposited {
+                self.push_inside(end_cell, ey, cover, width);
             } else {
-                (cell_left + ONE, boundary.value())
-            };
-            let cover = sign * (y_out - y_in);
-            self.deposit(cell, ey, cover, cover * (x_in + x_out - 2 * cell_left));
+                self.deposit(end_cell, ey, cover, cover * width);
+            }
+        }
+    }
+
+    /// Append the deposit of cover `cover` and area `cover · width` to the
+    /// cell `(ex, ey)` inside the window, right of every earlier deposit of
+    /// the segment in its row; nothing for zero cover.
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ex < width and ey < height fit i32; |cover| ≤ ONE and 0 < width ≤ ONE"
+    )]
+    fn push_inside(&mut self, ex: i64, ey: i64, cover: i64, width: i64) {
+        if cover != 0 {
+            self.cells.push(Cell {
+                x: ex as i32,
+                y: ey as i32,
+                cover: cover as i32,
+                area: (cover * width) as i32,
+            });
         }
     }
 
@@ -467,13 +603,12 @@ impl AreaRaster {
                 area: 0,
             },
         );
-        {
-            let mut cursor: Vec<u32> = self.row_start[..n_rows].to_vec();
-            for c in &self.cells {
-                let slot = &mut cursor[c.y as usize];
-                self.sorted[*slot as usize] = *c;
-                *slot += 1;
-            }
+        self.cursor.clear();
+        self.cursor.extend_from_slice(&self.row_start[..n_rows]);
+        for c in &self.cells {
+            let slot = &mut self.cursor[c.y as usize];
+            self.sorted[*slot as usize] = *c;
+            *slot += 1;
         }
         self.cells.clear();
         let width = self.width as usize;

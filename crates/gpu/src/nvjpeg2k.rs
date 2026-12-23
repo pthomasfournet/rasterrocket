@@ -3,7 +3,7 @@
 //! Wraps the NVIDIA nvJPEG2000 library (installed at
 //! `/usr/lib/x86_64-linux-gnu/libnvjpeg2k/13/`) to decode JPEG 2000 bitstreams
 //! on the GPU, then copies the finished planar component planes back to host
-//! memory via `cudaMemcpy2D`.
+//! memory via `cuMemcpy2D`.
 //!
 //! PDF's `JPXDecode` filter embeds either raw `.j2k` codestreams or full JP2
 //! container files; `nvjpeg2kStreamParse` auto-detects both.
@@ -17,8 +17,8 @@
 //!
 //! | | nvJPEG | nvJPEG2000 |
 //! |---|---|---|
-//! | Output memory | Host pinned (`cuMemAllocHost`) | Device (`cudaMalloc`) |
-//! | Copy to host | `to_vec()` directly | `cudaMemcpy2D` per component |
+//! | Output memory | Host pinned (`cuMemAllocHost`) | Device (`cuMemAlloc`) |
+//! | Copy to host | `to_vec()` directly | `cuMemcpy2D` per component |
 //! | Image layout | Interleaved (RGBRGB…) | Planar — one ptr per component |
 //! | Handle create | `nvjpegCreateEx(backend, …)` | `nvjpeg2kCreateSimple` |
 //! | Backends | HARDWARE or DEFAULT | DEFAULT only |
@@ -40,21 +40,24 @@ use std::ptr;
 
 // ── CUDA driver API ───────────────────────────────────────────────────────────
 
+use cudarc::driver::sys;
+
 use crate::cuda::{
-    CUstream, DeviceBuf, cuCtxSetCurrent, cuDevicePrimaryCtxRelease, cuStreamDestroy,
-    cuStreamSynchronize, init_primary_ctx_and_stream,
+    CUcontext, CUstream, DeviceBuf, code, init_primary_ctx_and_stream, release_primary,
+    set_current, stream_destroy, stream_synchronize,
 };
 
 mod ffi;
 
 use ffi::{
-    CUDAMEMCPY_D2H, NVJPEG2K_STATUS_BAD_JPEG, NVJPEG2K_STATUS_IMPLEMENTATION_NOT_SUPPORTED,
+    NVJPEG2K_STATUS_BAD_JPEG, NVJPEG2K_STATUS_IMPLEMENTATION_NOT_SUPPORTED,
     NVJPEG2K_STATUS_SUCCESS, NVJPEG2K_UINT8, NVJPEG2K_UINT16, Nvjpeg2kImage,
-    Nvjpeg2kImageComponentInfo, Nvjpeg2kImageInfo, cudaMemcpy2D, nvjpeg2k_shim_create_simple,
-    nvjpeg2k_shim_decode, nvjpeg2k_shim_decode_state_create, nvjpeg2k_shim_decode_state_destroy,
-    nvjpeg2k_shim_destroy, nvjpeg2k_shim_stream_create, nvjpeg2k_shim_stream_destroy,
-    nvjpeg2k_shim_stream_get_image_component_info, nvjpeg2k_shim_stream_get_image_info,
-    nvjpeg2k_shim_stream_parse, nvjpeg2kDecodeState_t, nvjpeg2kHandle_t, nvjpeg2kStream_t,
+    Nvjpeg2kImageComponentInfo, Nvjpeg2kImageInfo, nvjpeg2k_shim_create_simple,
+    nvjpeg2k_shim_decode_interleaved, nvjpeg2k_shim_decode_state_create,
+    nvjpeg2k_shim_decode_state_destroy, nvjpeg2k_shim_destroy, nvjpeg2k_shim_stream_create,
+    nvjpeg2k_shim_stream_destroy, nvjpeg2k_shim_stream_get_image_component_info,
+    nvjpeg2k_shim_stream_get_image_info, nvjpeg2k_shim_stream_parse, nvjpeg2kDecodeState_t,
+    nvjpeg2kHandle_t, nvjpeg2kStream_t,
 };
 
 // ── Error type ────────────────────────────────────────────────────────────────
@@ -82,12 +85,8 @@ pub enum NvJpeg2kError {
     Nvjpeg2kStatus(i32),
     /// CUDA driver API error (`CUresult`).
     CudaError(i32),
-    /// CUDA runtime API error (`cudaError_t`).
-    ///
-    /// From `cudaMalloc` or `cudaMemcpy2D`.  Common codes (shared with driver):
-    /// - 2: `cudaErrorMemoryAllocation`
-    /// - 35: `cudaErrorInsufficientDriver`
-    /// - 100: `cudaErrorNoDevice`
+    /// An allocation of the decode's device buffers or their copy to the
+    /// host failed, with the driver's `CUresult` (2: out of memory).
     CudartError(i32),
     /// Component count is not 1 (Gray) or 3 (RGB); CMYK, Gray+Alpha, LAB, and
     /// N-channel images fall through to the CPU JPEG 2000 path.
@@ -143,7 +142,7 @@ impl std::fmt::Display for NvJpeg2kError {
                 };
                 write!(f, "CUDA driver error {code} ({name})")
             }
-            Self::CudartError(code) => write!(f, "CUDA runtime error {code}"),
+            Self::CudartError(code) => write!(f, "CUDA memory error {code}"),
             Self::UnsupportedComponents(n) => {
                 write!(
                     f,
@@ -298,9 +297,10 @@ impl NvJpeg2k {
     /// CMYK, LAB, and N-channel images fall through to the CPU path.
     ///
     /// Sub-sampled images (chroma components narrower/shorter than the image)
-    /// are also rejected — bare `nvjpeg2kDecode` writes each component at its
-    /// native dimensions without upsampling, which would break the planar→RGB
-    /// interleave.  Call-site falls back to CPU for these.
+    /// are also rejected: interleaved output requires every component at the
+    /// image's dimensions, and the library up-samples only sYCC chroma, by
+    /// a conversion the CPU decoder does not make.  Call-site falls back to
+    /// CPU for these.
     ///
     /// The samples are the components as reconstructed, at their own
     /// precision, `0 ..= 2^p − 1`; they are not scaled to the width of
@@ -406,61 +406,42 @@ impl NvJpeg2k {
             if status != NVJPEG2K_STATUS_SUCCESS {
                 return Err(NvJpeg2kError::Nvjpeg2kStatus(status));
             }
-            // Guard degenerate component dimensions — a zero-width or zero-height
-            // component would cause empty device allocations and then panic on
-            // RGB interleave indexing.
+            // A zero-width or zero-height component has no samples to
+            // interleave.
             if ci.component_width == 0 || ci.component_height == 0 {
                 return Err(NvJpeg2kError::ZeroDimension {
                     width: ci.component_width,
                     height: ci.component_height,
                 });
             }
-            // nvjpeg2kDecode (without nvjpeg2kDecodeParamsSetRGBOutput) writes each
-            // component at its native dimensions — sub-sampled chroma components are
-            // NOT upsampled to the full image size.  Attempting to interleave
-            // mis-sized planes would index out of bounds.  Fall through to the CPU
-            // JPEG 2000 path which handles sub-sampling correctly.
+            // Interleaved output requires every component at the image's
+            // dimensions; a sub-sampled one falls through to the CPU
+            // JPEG 2000 path, which up-samples it.
             if ci.component_width != w || ci.component_height != h {
                 return Err(NvJpeg2kError::SubSampledComponents);
             }
             comp_infos.push(ci);
         }
 
-        // Allocate one device buffer per component.
-        // pitch = component_width (= image width, validated above) samples of
-        // `S`.  The caller sets the pitch in the Nvjpeg2kImage struct; the
-        // library writes exactly at the pitch we specify.
-        //
-        // comp_infos has exactly nc entries (the loop above pushes exactly nc times).
-        // pixel_ptrs[i] aliases dev_bufs[i].ptr (a device pointer owned by DeviceBuf).
-        // dev_bufs must not be dropped before nvjpeg2k_shim_decode completes.
-        // Both live until end of this scope, so no use-after-free is possible.
-        // Vec capacity == nc means no reallocation occurs during push, so
-        // as_mut_ptr() into pixel_ptrs/pitches is stable across the decode call.
-        let mut dev_bufs: Vec<DeviceBuf> = Vec::with_capacity(nc as usize);
-        let mut pixel_ptrs: Vec<*mut c_void> = Vec::with_capacity(comp_infos.len());
-        let mut pitches: Vec<usize> = Vec::with_capacity(comp_infos.len());
-        for ci in &comp_infos {
-            // component_width/height == image_width/height (guarded in Phase 3).
-            // u32 values ≤ image dimensions; usize is at least 32 bits on all targets.
-            let pitch = (ci.component_width as usize)
-                .checked_mul(size_of::<S>())
-                .ok_or(NvJpeg2kError::Overflow)?;
-            let size = pitch
-                .checked_mul(ci.component_height as usize)
-                .ok_or(NvJpeg2kError::Overflow)?;
-            let buf = DeviceBuf::alloc(size).map_err(NvJpeg2kError::CudartError)?;
-            pixel_ptrs.push(buf.ptr);
-            pitches.push(pitch);
-            dev_bufs.push(buf);
-        }
+        // One device buffer holds the decoded image, its components
+        // interleaved: `nc` samples of `S` per pixel, rows packed at
+        // `pitch` bytes.  `nc` ≤ 3 and the dimensions are `u32`, so the
+        // products are checked only against `usize` overflow.
+        let pitch = (w as usize)
+            .checked_mul(nc as usize)
+            .and_then(|n| n.checked_mul(size_of::<S>()))
+            .ok_or(NvJpeg2kError::Overflow)?;
+        let size = pitch
+            .checked_mul(h as usize)
+            .ok_or(NvJpeg2kError::Overflow)?;
+        let dev_buf = DeviceBuf::alloc(size).map_err(NvJpeg2kError::CudartError)?;
 
         // ── Phase 4: build Nvjpeg2kImage and decode ───────────────────────────
-        // pixel_ptrs and pitches Vecs are pre-sized to nc (≤ 3); no reallocation
-        // occurs between construction and nvjpeg2kDecode, so as_mut_ptr() is stable.
-
-        // nc is u32; validated ≤ 3 in Phase 2.  u32 → u32 cast is a no-op but
-        // the field type matches the C ABI declaration.
+        // Interleaved output reads entry 0 of each array; every entry names
+        // the one buffer, so a reader of entry `i < nc` finds a valid one.
+        // Both arrays outlive the decode call, the buffer the stream sync.
+        let mut pixel_ptrs = [dev_buf.ptr(); 3];
+        let mut pitches = [pitch; 3];
         let mut img = Nvjpeg2kImage {
             pixel_data: pixel_ptrs.as_mut_ptr(),
             pitch_in_bytes: pitches.as_mut_ptr(),
@@ -468,12 +449,14 @@ impl NvJpeg2k {
             num_components: nc,
         };
 
-        // SAFETY: handle, decode_state, j2k_stream are valid; img pointers are
-        // valid for the duration of the call; cu_stream is owned by the caller.
-        // nvjpeg2kDecode enqueues GPU work asynchronously — caller must sync.
-        // Uses the shim to catch C++ exceptions thrown by the library.
+        // SAFETY: handle, decode_state and j2k_stream are valid and the
+        // stream freshly parsed; `img` and the arrays it points to live
+        // across the call, and its buffer holds `pitch * h` bytes, the
+        // interleaved image of the parsed dimensions; cu_stream is owned by
+        // the caller.  The decode is enqueued asynchronously and the shim
+        // catches C++ exceptions.
         let status = unsafe {
-            nvjpeg2k_shim_decode(
+            nvjpeg2k_shim_decode_interleaved(
                 self.handle,
                 self.decode_state,
                 self.j2k_stream,
@@ -483,10 +466,10 @@ impl NvJpeg2k {
         };
 
         // Synchronise unconditionally, even on error: partial GPU work may have
-        // been enqueued and could write into `dev_bufs` after we free them unless
+        // been enqueued and could write into `dev_buf` after it is freed unless
         // we wait for the stream to drain.
         // SAFETY: cu_stream is valid.
-        let sync_code = unsafe { cuStreamSynchronize(cu_stream) };
+        let sync_code = unsafe { stream_synchronize(cu_stream) };
 
         if status != NVJPEG2K_STATUS_SUCCESS {
             // Decode failed.  Report any additional stream sync failure via the
@@ -505,99 +488,23 @@ impl NvJpeg2k {
             return Err(NvJpeg2kError::CudaError(sync_code));
         }
 
-        // ── Phase 5: copy component planes device → host, then interleave ─────
-        Self::copy_and_interleave(&comp_infos, &dev_bufs, w, h, color_space)
-    }
-
-    /// Copy device planes to host and produce packed, interleaved samples.
-    ///
-    /// For Gray (1 component) the output is the single plane straight.
-    /// For RGB (3 components) the planes are interleaved:
-    /// `R[0] G[0] B[0]  R[1] G[1] B[1]  …`.
-    fn copy_and_interleave<S: Jpeg2kSample>(
-        comp_infos: &[Nvjpeg2kImageComponentInfo],
-        dev_bufs: &[DeviceBuf],
-        width: u32,
-        height: u32,
-        color_space: Jpeg2kColorSpace,
-    ) -> Result<DecodedJpeg2k<S>> {
-        let nc = comp_infos.len();
-
-        // Invariant: nc matches color_space (1 for Gray, 3 for Rgb).
-        // These assertions are cheap (one match per decode) and guard against
-        // future refactoring bugs that could cause silent data corruption if the
-        // interleave logic received the wrong number of planes.
-        match color_space {
-            Jpeg2kColorSpace::Gray => {
-                assert_eq!(nc, 1, "Gray requires exactly 1 component plane");
-            }
-            Jpeg2kColorSpace::Rgb => {
-                assert_eq!(nc, 3, "Rgb requires exactly 3 component planes");
-            }
+        // ── Phase 5: copy the interleaved image device → host ─────────────────
+        let mut data = vec![S::zeroed(); size / size_of::<S>()];
+        // SAFETY: dev_buf holds `size` bytes written by the decode, complete
+        // since the stream was synchronised; `data` holds `size / size_of::<S>()`
+        // samples, `size` bytes, since `size` is a multiple of
+        // `size_of::<S>()`.  The copy is synchronous with respect to the host.
+        let r = code(unsafe {
+            sys::cuMemcpyDtoH_v2(data.as_mut_ptr().cast::<c_void>(), dev_buf.dptr, size)
+        });
+        if r != 0 {
+            return Err(NvJpeg2kError::CudartError(r));
         }
-
-        // Allocate host planes (one per component) and copy device → host.
-        // All components have the same dimensions as the image (validated in
-        // Phase 3).  The pitch passed to nvjpeg2kDecode is the component width
-        // in samples of `S`, so the device layout is tightly packed.
-        let mut host_planes: Vec<Vec<S>> = Vec::with_capacity(nc);
-        for (ci, buf) in comp_infos.iter().zip(dev_bufs.iter()) {
-            // component_width/height == image_width/height (Phase 3 invariant).
-            let cw = ci.component_width as usize;
-            let ch = ci.component_height as usize;
-            let plane_len = cw.checked_mul(ch).ok_or(NvJpeg2kError::Overflow)?;
-            let pitch = cw * size_of::<S>();
-            let mut host = vec![S::zeroed(); plane_len];
-
-            // SAFETY: buf.ptr is valid device memory of exactly pitch*ch bytes,
-            // allocated in Phase 3 and written by nvjpeg2kDecode.
-            // host.as_mut_ptr() is valid for plane_len samples == pitch*ch bytes.
-            // The CUDA stream was synchronised by cuStreamSynchronize in decode()
-            // immediately before this function is called — the GPU write is complete.
-            let code = unsafe {
-                cudaMemcpy2D(
-                    host.as_mut_ptr().cast::<c_void>(),
-                    pitch, // destination pitch (host, tightly packed)
-                    buf.ptr.cast::<c_void>(),
-                    pitch, // source pitch (the pitch we told nvjpeg2k to use)
-                    pitch, // width in bytes to copy per row
-                    ch,    // number of rows
-                    CUDAMEMCPY_D2H,
-                )
-            };
-            if code != 0 {
-                return Err(NvJpeg2kError::CudartError(code));
-            }
-            host_planes.push(host);
-        }
-
-        let data = match color_space {
-            // For Gray: exactly one plane; take it without shifting the Vec.
-            Jpeg2kColorSpace::Gray => host_planes.swap_remove(0),
-            Jpeg2kColorSpace::Rgb => {
-                // Interleave three planar buffers (R, G, B) into packed RGBRGB…
-                // All three planes hold width×height samples (validated in Phase 3).
-                let total = (width as usize)
-                    .checked_mul(height as usize)
-                    .and_then(|n| n.checked_mul(3))
-                    .ok_or(NvJpeg2kError::Overflow)?;
-                let mut interleaved = vec![S::zeroed(); total];
-                let (plane_r, plane_g, plane_b) =
-                    (&host_planes[0], &host_planes[1], &host_planes[2]);
-                interleaved
-                    .as_chunks_mut::<3>()
-                    .0
-                    .iter_mut()
-                    .zip(plane_r.iter().zip(plane_g.iter().zip(plane_b.iter())))
-                    .for_each(|(px, (&rv, (&gv, &bv)))| *px = [rv, gv, bv]);
-                interleaved
-            }
-        };
 
         Ok(DecodedJpeg2k {
             data,
-            width,
-            height,
+            width: w,
+            height: h,
             color_space,
             precisions: comp_infos.iter().map(|c| c.precision).collect(),
         })
@@ -657,7 +564,7 @@ pub struct NvJpeg2kDecoder {
     /// Raw CUDA device handle (i32 ordinal).
     device: i32,
     /// Retained primary context for `device`.
-    cu_ctx: *mut c_void,
+    cu_ctx: CUcontext,
     /// CUDA stream created in `cu_ctx`.
     stream: CUstream,
 }
@@ -696,9 +603,9 @@ impl NvJpeg2kDecoder {
             // Rebind context first: nvjpeg2kCreateSimple may have pushed its own
             // internal context, leaving the primary context no longer current.
             unsafe {
-                let _ = cuCtxSetCurrent(init.cu_ctx);
-                let _ = cuStreamDestroy(init.stream);
-                let _ = cuDevicePrimaryCtxRelease(init.device);
+                let _ = set_current(init.cu_ctx);
+                let _ = stream_destroy(init.stream);
+                let _ = release_primary(init.device);
             }
         })?;
 
@@ -725,7 +632,7 @@ impl NvJpeg2kDecoder {
     /// - [`NvJpeg2kError::UnsupportedComponents`] or
     ///   [`NvJpeg2kError::SubSampledComponents`] if the image geometry is not
     ///   supported by the GPU path (falls back to CPU at the call site).
-    /// - [`NvJpeg2kError::CudartError`] if `cudaMemcpy2D` fails during D→H copy.
+    /// - [`NvJpeg2kError::CudartError`] if the D→H copy fails.
     pub fn decode_sync(&mut self, data: &[u8]) -> Result<DecodedJpeg2k> {
         self.decode_sync_as(data)
     }
@@ -745,13 +652,13 @@ impl NvJpeg2kDecoder {
     fn decode_sync_as<S: Jpeg2kSample>(&mut self, data: &[u8]) -> Result<DecodedJpeg2k<S>> {
         // Rebind primary context — necessary when called across thread-pool threads.
         // SAFETY: cu_ctx is valid for the lifetime of this struct.
-        let r = unsafe { cuCtxSetCurrent(self.cu_ctx) };
+        let r = unsafe { set_current(self.cu_ctx) };
         if r != 0 {
             return Err(NvJpeg2kError::CudaError(r));
         }
 
         // decode() handles both the async GPU work and the stream synchronise
-        // internally (sync is required before cudaMemcpy2D).
+        // internally (sync is required before the copy to the host).
         self.dec.decode(data, self.stream)
     }
 }
@@ -764,18 +671,18 @@ impl Drop for NvJpeg2kDecoder {
         // SAFETY: cu_ctx is valid; we hold the primary-context retain.
         unsafe {
             // 1. Bind context so CUDA calls below land in the right context.
-            let _ = cuCtxSetCurrent(self.cu_ctx);
+            let _ = set_current(self.cu_ctx);
 
             // 2. Destroy nvJPEG2000 handle/state/stream (ManuallyDrop — runs Drop<NvJpeg2k>).
             ManuallyDrop::drop(&mut self.dec);
 
             // 3. Destroy the CUDA stream.
             if !self.stream.is_null() {
-                let _ = cuStreamDestroy(self.stream);
+                let _ = stream_destroy(self.stream);
             }
 
             // 4. Release our retain of the primary context.
-            let _ = cuDevicePrimaryCtxRelease(self.device);
+            let _ = release_primary(self.device);
         }
     }
 }

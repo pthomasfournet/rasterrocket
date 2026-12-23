@@ -18,9 +18,14 @@ unless the entry says otherwise.
 
 - Kept: the Rust sources (`src/**/*.rs`), the assembly sources the `asm`
   feature builds (`src/x86/*.asm`, `src/ext/x86/x86inc.asm`,
-  `src/arm/**/*.S` and the header they include, `src/arm/asm-offsets.h`),
-  `build.rs`, `COPYING`, `README.md`, `THANKS.md`, and `doc/PATENTS` as
-  `PATENTS`.
+  `src/arm/asm.S`, `src/arm/64/*.S` and the header they include,
+  `src/arm/asm-offsets.h`), `build.rs`, `COPYING`, `README.md`,
+  `THANKS.md`, and `doc/PATENTS` as `PATENTS`.
+
+- Removed: the 32-bit ARM assembly (`src/arm/32/`, 31,143 lines), for a
+  target the workspace does not support.  `build.rs` stops with a message
+  when the `asm` feature is enabled for 32-bit ARM; the Rust kernels serve
+  that target.
 
 - Left out, none of it part of the library build: the C sources and headers
   of dav1d the port was made from (`*.c`, `*.h`, the `ppc`, `riscv`,
@@ -35,12 +40,13 @@ unless the entry says otherwise.
   the vendored files are already formatted and stable `rustfmt` leaves them
   unchanged).
 
-- `Cargo.toml`: `rust-version` is inherited from the workspace (1.100);
-  `publish = false`; the workspace declaration (the crate was its own
-  workspace root, with `tools`), the `exclude` list and the build profiles
-  are gone, a member's profiles being ignored; the library is an `rlib`
-  alone (upstream also builds a `staticlib` for C callers); no bench
-  target.
+- `Cargo.toml`: `rust-version` is upstream's, 1.85, so clippy's MSRV-gated
+  lints judge upstream's code by the toolchain it was written for (the
+  repository's own crates declare 1.100); `publish = false`; the workspace
+  declaration (the crate was its own workspace root, with `tools`), the
+  `exclude` list and the build profiles are gone, a member's profiles being
+  ignored; the library is an `rlib` alone (upstream also builds a
+  `staticlib` for C callers); no bench target.
 
 - `Cargo.toml`: the build dependencies `cc` and `nasm-rs` and the
   dependency `raw-cpuid` are optional and enabled by the `asm` feature,

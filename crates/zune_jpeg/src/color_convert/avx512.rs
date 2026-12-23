@@ -118,10 +118,17 @@ mod tests {
     use crate::color_convert::avx::ycbcr_to_rgb_avx2;
     use crate::color_convert::scalar::ycbcr_to_rgb_inner_16_scalar;
 
-    fn supported() -> bool {
-        is_x86_feature_detected!("avx512f")
-            && is_x86_feature_detected!("avx512bw")
-            && is_x86_feature_detected!("avx512vbmi")
+    /// Whether the CPU has the kernels' features, through
+    /// [`tier_present`](crate::simd_tier::tier_present) for `test`.
+    fn supported(test: &str) -> bool {
+        crate::simd_tier::tier_present(
+            test,
+            &[
+                ("avx512f", is_x86_feature_detected!("avx512f")),
+                ("avx512bw", is_x86_feature_detected!("avx512bw")),
+                ("avx512vbmi", is_x86_feature_detected!("avx512vbmi")),
+            ],
+        )
     }
 
     /// Every Cb/Cr pair, at luma values across the range and past it, with
@@ -130,7 +137,7 @@ mod tests {
     /// halves, and writes exactly 96 bytes.
     #[test]
     fn matches_scalar_and_avx2() {
-        if !supported() {
+        if !supported("color_convert::avx512::matches_scalar_and_avx2") {
             return;
         }
         let avx2 = is_x86_feature_detected!("avx2");

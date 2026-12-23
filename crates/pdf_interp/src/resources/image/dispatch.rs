@@ -8,21 +8,26 @@
 
 use std::borrow::Cow;
 
-use pdf::{Object, Stream};
+use pdf::{Document, Object, Stream};
 
-use crate::resources::dict_ext::DictExt as _;
+use crate::resources::DictView;
 
-use super::codecs::{JpxOptions, decode_ccitt, decode_dct, decode_jbig2, decode_jpx};
+use super::codecs::{
+    JpxOptions, dct_color_transform, decode_ccitt, decode_dct, decode_jbig2, decode_jpx,
+};
 use super::colorspace::{ImageColour, KeySamples, Samples};
+use super::error::{Codec, DecodeError};
 use super::filters::{image_filter_chain, is_transport_filter, terminal_decode_parms};
 use super::raw::{apply_stencil_decode, decode_raw};
 use super::smask::{colour_key_mask, colour_key_mask_with};
-use super::{ImageDecodeCtx, ImageDescriptor, ImageFilter, ImageTints, decode_budget};
+use super::{ImageDecodeCtx, ImageDescriptor, ImageFilter, ImageTints, JpegDraft, decode_budget};
 
 /// An image stream and the geometry its dictionary declares.
 pub(super) struct ImageStream<'a> {
     /// The stream: its dictionary and its still-encoded bytes.
     pub stream: &'a Stream,
+    /// The stream's dictionary, read through its document.
+    pub dict: DictView<'a>,
     /// `/Width`, validated.
     pub width: u32,
     /// `/Height`, validated.
@@ -44,6 +49,7 @@ impl<'a> ImageStream<'a> {
     /// decode budget ([`super::MAX_DECODED_BYTES`]).  Nothing is allocated before this
     /// check.
     pub(super) fn new(
+        doc: &'a Document,
         stream: &'a Stream,
         width: u32,
         height: u32,
@@ -67,6 +73,7 @@ impl<'a> ImageStream<'a> {
         )?;
         Ok(Self {
             stream,
+            dict: DictView::new(doc, &stream.dict),
             width,
             height,
             is_mask,
@@ -99,18 +106,25 @@ pub(super) struct DecodedStream {
 /// `draw_size` is the device-pixel extent the image is drawn at, for a
 /// codec that can reconstruct at reduced resolution and for the device
 /// decoders that decline a reduced draw; `None` decodes in full.  `dct_cache` selects the device image cache entry of a
-/// `DCTDecode` stream.  The error string names the stage that failed.
+/// `DCTDecode` stream.
+///
+/// # Errors
+/// The [`DecodeError`] of the stage that failed: a transport filter, the
+/// codec, or the colour conversion.
 pub(super) fn decode_image_stream(
     ctx: &mut ImageDecodeCtx<'_>,
     src: &ImageStream<'_>,
     draw_size: Option<(u32, u32)>,
     #[cfg(feature = "cache")] dct_cache: Option<&super::codecs::DctCacheCtx<'_>>,
-) -> Result<DecodedStream, String> {
+) -> Result<DecodedStream, DecodeError> {
     let doc = ctx.doc;
-    let dict = &src.stream.dict;
+    let dict = src.dict;
     let (w, h, is_mask) = (src.width, src.height, src.is_mask);
 
-    let chain = dict.get(b"Filter").map_or_default(image_filter_chain);
+    let chain = dict
+        .dict()
+        .get(b"Filter")
+        .map_or_default(image_filter_chain);
     let chain_len = chain.len();
     let filter = chain.last().map(AsRef::as_ref);
     let terminal_transport = filter.is_some_and(is_transport_filter);
@@ -127,13 +141,13 @@ pub(super) fn decode_image_stream(
                 } else {
                     filter.unwrap_or_default().to_owned()
                 };
-                return Err(format!("{stage}: {e}"));
+                return Err(DecodeError::Transport { stage, cause: e });
             }
         }
     } else {
         Cow::Borrowed(src.stream.content.as_slice())
     };
-    let parms = terminal_decode_parms(dict, chain_len);
+    let parms = terminal_decode_parms(dict.dict(), chain_len);
 
     let wide = keeps_wide(ctx, src, super::MAX_DECODED_BYTES);
     let decoded = match filter {
@@ -141,10 +155,12 @@ pub(super) fn decode_image_stream(
         Some(f) if is_transport_filter(f) => {
             decode_raw(&input, w, h, is_mask, dict, &src.colour, wide)
         }
-        Some("CCITTFaxDecode") => decode_ccitt(&input, w, h, is_mask, parms).map(|mut s| {
-            apply_stencil_decode(&mut s, dict);
-            s
-        }),
+        Some("CCITTFaxDecode") => {
+            decode_ccitt(&input, w, h, is_mask, direct_parms(doc, parms).as_ref()).map(|mut s| {
+                apply_stencil_decode(&mut s, dict);
+                s
+            })
+        }
         Some("JBIG2Decode") => decode_jbig2(doc, &input, w, h, is_mask, parms).map(|mut s| {
             apply_stencil_decode(&mut s, dict);
             s
@@ -154,6 +170,8 @@ pub(super) fn decode_image_stream(
             w,
             h,
             ctx,
+            dct_color_transform(doc, parms),
+            draw_size.filter(|_| ctx.jpeg_draft != JpegDraft::Exact),
             #[cfg(feature = "cache")]
             dct_cache,
         ),
@@ -163,27 +181,25 @@ pub(super) fn decode_image_stream(
             let samples = decode_jpx(&input, w, h, draw_size, &opts, ctx.nvjpeg2k.as_mut());
             #[cfg(not(feature = "nvjpeg2k"))]
             let samples = decode_jpx(&input, w, h, draw_size, &opts);
-            Some(samples.map_err(|e| format!("JPXDecode: {e}"))?)
+            samples.map_err(|cause| DecodeError::Codec {
+                codec: Codec::Jpx,
+                cause,
+            })
         }
-        Some(other) => return Err(format!("unsupported filter {other:?}")),
+        Some(other) => return Err(DecodeError::UnsupportedFilter(other.to_owned())),
     };
 
-    let mut samples = decoded.ok_or_else(|| match filter {
-        Some(codec @ ("CCITTFaxDecode" | "DCTDecode" | "JPXDecode" | "JBIG2Decode")) => {
-            format!("{codec} decode failed")
-        }
-        _ => "raw/unfiltered decode failed".to_owned(),
-    })?;
+    let mut samples = decoded?;
     let image_filter = ImageFilter::from_filter_str(filter);
 
     // A codec's colour key is compared with its decoded samples; a raw
     // image's was compared with its stored samples in `decode_raw`.
     if !is_mask
         && !matches!(image_filter, ImageFilter::Raw | ImageFilter::Flate)
-        && let Some(Object::Array(ranges)) = dict.get(b"Mask")
+        && let Some(ranges) = dict.array(b"Mask")
     {
         let bilevel = matches!(image_filter, ImageFilter::CcittFax | ImageFilter::Jbig2);
-        samples.smask = codec_colour_key_mask(&samples, ranges, bilevel);
+        samples.smask = codec_colour_key_mask(&samples, &ranges.resolved(), bilevel);
         if samples.smask.is_none() {
             log::warn!(
                 "image: colour-key /Mask malformed or mismatched — blitting image without mask"
@@ -203,7 +219,7 @@ pub(super) fn decode_image_stream(
             #[cfg(feature = "gpu-icc")]
             &ctx.icc,
         )
-        .ok_or_else(|| "colour conversion failed".to_owned())?;
+        .ok_or(DecodeError::Conversion)?;
     image.filter = image_filter;
     Ok(DecodedStream {
         image,
@@ -227,15 +243,24 @@ fn kept_tints(
     tints
 }
 
+/// The `/DecodeParms` dictionary `parms`, itself possibly indirect, with
+/// every value followed through its references.
+fn direct_parms(doc: &Document, parms: Option<&Object>) -> Option<Object> {
+    let parms = doc.resolve(parms?).ok()?;
+    Some(Object::Dictionary(
+        DictView::new(doc, parms.as_dict()?).direct(),
+    ))
+}
+
 /// What the dictionary of `src` decides about its JPEG 2000 codestream,
 /// whose samples of more than 8 bits are kept when `wide`.  An `/Indexed`
 /// space maps the codestream's samples through the PDF palette
 /// (§8.6.6.3); any other space reads them as colour.
 fn jpx_options(src: &ImageStream<'_>, wide: bool) -> JpxOptions {
-    let dict = &src.stream.dict;
+    let dict = src.dict;
     let indices = !src.is_mask && src.colour.indexed();
-    let smask_in_data = dict.get_i64(b"SMaskInData").unwrap_or(0);
-    let matte = (smask_in_data == 2 && dict.get(b"Matte").is_some())
+    let smask_in_data = dict.i64(b"SMaskInData").unwrap_or(0);
+    let matte = (smask_in_data == 2 && dict.dict().get(b"Matte").is_some())
         .then(|| {
             super::smask::dict_matte(dict).or_else(|| {
                 log::warn!("image: JPXDecode: /Matte is not an array of numbers; matte 0 assumed");
@@ -247,7 +272,7 @@ fn jpx_options(src: &ImageStream<'_>, wide: bool) -> JpxOptions {
         indices,
         smask_in_data,
         matte,
-        colour_key: !src.is_mask && matches!(dict.get(b"Mask"), Some(Object::Array(_))),
+        colour_key: !src.is_mask && dict.array(b"Mask").is_some(),
         wide: wide && !indices,
         channels: (!src.is_mask && !indices)
             .then(|| src.colour.space())
@@ -266,7 +291,7 @@ fn keeps_wide(ctx: &ImageDecodeCtx<'_>, src: &ImageStream<'_>, budget: u64) -> b
     let wide = ctx.depth == color::SampleDepth::Sixteen
         && !src.is_mask
         && (src.colour.converts_wide() || src.colour.has_tints(ctx.keep_tints));
-    if wide && src.stream.dict.get_i64(b"BitsPerComponent") == Some(16) {
+    if wide && src.dict.i64(b"BitsPerComponent") == Some(16) {
         let components = 2 * src.colour.budget_components();
         if let Err(why) = super::decode_budget_of(src.width, src.height, components, budget) {
             log::warn!("image: {why} at 16 bits a sample — decoding at 8 bits");
@@ -348,6 +373,7 @@ mod tests {
         dict.set("BitsPerComponent", Object::Integer(16));
         let stream = Stream::new(dict, Vec::new());
         let src = ImageStream::new(
+            &doc,
             &stream,
             100,
             100,

@@ -3,19 +3,13 @@
 //! Mono1 is excluded: 1-bit packed bitmaps require bit-level addressing that
 //! belongs in the fill/stroke caller, not a generic span function.
 
-use crate::pipe::{self, PipeSrc, PipeState, Scratch};
+use crate::pipe::{PipeSrc, PipeState};
 use crate::simd;
 use crate::types::BlendMode;
 use color::{Pixel, Sample};
 
-// Per-thread scratch buffer for pattern spans — grow-never-shrink.
-thread_local! {
-    static PAT_BUF: Scratch = const { Scratch::new() };
-}
-
-/// Write `x1 - x0 + 1` pixels of solid source colour directly into the
-/// destination row, applying the transfer function.  Destination alpha is
-/// set to opaque.
+/// Write `x1 - x0 + 1` pixels of the source directly into the destination
+/// row.  Destination alpha is set to opaque.
 ///
 /// # Preconditions (checked via `debug_assert!` in `render_span`)
 ///
@@ -44,36 +38,17 @@ pub(crate) fn render_span_simple<P: Pixel>(
     match src {
         PipeSrc::Solid(color) => {
             debug_assert_eq!(color.len(), ncomps, "solid color length must match ncomps");
-            // Apply transfer to the source colour once, then fill.
-            let mut applied = [P::Sample::default(); 8]; // DeviceN is the widest: 8 channels.
-            debug_assert!(
-                ncomps <= 8,
-                "ncomps {ncomps} > 8; only modes up to DeviceN supported"
-            );
-            pipe::apply_transfer_pixel(pipe, color, &mut applied[..ncomps]);
-            let applied = &applied[..ncomps];
-
-            match (P::Sample::as_u8_mut(dst_pixels), P::Sample::as_u8(applied)) {
+            match (P::Sample::as_u8_mut(dst_pixels), P::Sample::as_u8(color)) {
                 (Some(dst), Some(&[v])) => simd::blend_solid_gray8(dst, v, count),
                 (Some(dst), Some(&[r, g, b])) => simd::blend_solid_rgb8(dst, [r, g, b], count),
                 _ => {
                     for chunk in dst_pixels.chunks_exact_mut(ncomps) {
-                        chunk.copy_from_slice(applied);
+                        chunk.copy_from_slice(color);
                     }
                 }
             }
         }
-        PipeSrc::Pattern(pat) => {
-            PAT_BUF.with(|scratch| {
-                scratch.with::<P::Sample, ()>(count * ncomps, |buf| {
-                    pat.fill_span(y, x0, x1, buf);
-                    for chunk in buf.chunks_exact_mut(ncomps) {
-                        pipe::apply_transfer_in_place(pipe, chunk);
-                    }
-                    dst_pixels.copy_from_slice(buf);
-                });
-            });
-        }
+        PipeSrc::Pattern(pat) => pat.fill_span(y, x0, x1, dst_pixels),
     }
 
     // Set destination alpha to fully opaque.
@@ -86,14 +61,12 @@ pub(crate) fn render_span_simple<P: Pixel>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipe::TransferSet;
-    use color::{Rgb8, TransferLut};
+    use color::Rgb8;
 
     fn opaque_normal_pipe() -> PipeState<'static> {
         PipeState {
             blend_mode: BlendMode::Normal,
             a_input: 255,
-            transfer: TransferSet::identity_rgb(),
             backdrop: None,
             overprint: None,
             gray: None,
@@ -115,36 +88,6 @@ mod tests {
             assert_eq!(&dst[i * 3..i * 3 + 3], &color, "pixel {i}");
             assert_eq!(alpha[i], 255, "alpha {i}");
         }
-    }
-
-    #[test]
-    fn transfer_applied_to_solid() {
-        // Inverting transfer (T[v] = 255 − v) used for all RGB channels; the
-        // identity tables are used for the gray / CMYK / device_n slots that
-        // aren't exercised here.
-        let id = TransferLut::IDENTITY.as_array();
-        let inv = TransferLut::INVERTED.as_array();
-
-        let transfer = TransferSet::new([inv; 3], id, [id; 4], [id; 8]);
-
-        let pipe = PipeState {
-            blend_mode: BlendMode::Normal,
-            a_input: 255,
-            transfer,
-            backdrop: None,
-            overprint: None,
-            gray: None,
-        };
-
-        let color = [100u8, 150, 200];
-        let src = PipeSrc::Solid(&color);
-        let mut dst = vec![0u8; 3];
-        let mut alpha = vec![0u8; 1];
-        render_span_simple::<Rgb8>(&pipe, &src, &mut dst, Some(&mut alpha), 0, 0, 0);
-
-        assert_eq!(dst[0], 255 - 100, "R transfer inverted");
-        assert_eq!(dst[1], 255 - 150, "G transfer inverted");
-        assert_eq!(dst[2], 255 - 200, "B transfer inverted");
     }
 
     #[test]

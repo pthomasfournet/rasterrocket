@@ -29,8 +29,6 @@ use std::fmt;
 use bytemuck::{Pod, Zeroable};
 use color::{Sample, SampleDepth};
 
-use crate::backend::layout::{device_pixel_words, unpad_pixels};
-
 mod bins;
 mod budget;
 mod clip;
@@ -246,19 +244,13 @@ pub(crate) struct TableBases {
 /// A sample type of the page raster's output: `u8` for an 8-bit page,
 /// `u16` for a 16-bit one.
 pub trait PageSample: Sample + sealed::Sealed {
-    /// The bytes of one device pixel of this depth: its three samples in
-    /// whole 32-bit words ([`device_pixel_words`]).
-    const DEVICE_PIXEL_BYTES: usize = 4 * device_pixel_words(Self::DEPTH.bytes() as usize);
-
-    /// `dst`, `3 × n` samples, from `src`, at least `n` device pixels of
-    /// [`Self::DEVICE_PIXEL_BYTES`] bytes each: the samples of each device
-    /// pixel, little-endian, without its pad bytes.
+    /// `dst` from `src`, a device row: the samples packed, little-endian,
+    /// then the row's pad bytes, which are not read.
     ///
     /// # Panics
     ///
-    /// When `dst` does not hold whole pixels or `src` holds fewer device
-    /// pixels than `dst` asks for.
-    fn copy_from_words(dst: &mut [Self], src: &[u8]);
+    /// When `src` holds fewer samples than `dst`.
+    fn copy_from_row(dst: &mut [Self], src: &[u8]);
 }
 
 mod sealed {
@@ -268,16 +260,16 @@ mod sealed {
 }
 
 impl PageSample for u8 {
-    fn copy_from_words(dst: &mut [Self], src: &[u8]) {
-        unpad_pixels(src, dst, 1);
+    fn copy_from_row(dst: &mut [Self], src: &[u8]) {
+        dst.copy_from_slice(&src[..dst.len()]);
     }
 }
 
 impl PageSample for u16 {
-    fn copy_from_words(dst: &mut [Self], src: &[u8]) {
-        unpad_pixels(src, bytemuck::cast_slice_mut(dst), 2);
-        for d in dst {
-            *d = Self::from_le(*d);
+    fn copy_from_row(dst: &mut [Self], src: &[u8]) {
+        let src = &src[..dst.len() * 2];
+        for (d, s) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+            *d = Self::from_le_bytes(*s);
         }
     }
 }

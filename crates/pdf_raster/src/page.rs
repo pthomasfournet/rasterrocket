@@ -7,7 +7,7 @@
 use color::{Cmyk8, Cmyk16, Gray8, Gray16, Pixel, Rgb8, Rgb16, SampleDepth};
 use raster::Bitmap;
 
-use crate::{PageDiagnostics, PixelFormat, Pixels, RasterError, RenderedPage};
+use crate::{CanvasSamples, PageDiagnostics, PixelFormat, Pixels, RasterError, RenderedPage};
 
 // ── Safety limits ───────────────────────────────────────────────────────────
 
@@ -39,38 +39,31 @@ pub const DEFAULT_BAND_BYTES: u64 = 64 << 20;
 /// over a transparent backdrop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CanvasLayout {
+    /// The samples of a pixel, alpha aside.
+    pub samples: CanvasSamples,
     /// Bits per sample.
     pub depth: SampleDepth,
     /// Whether the canvas has an alpha plane.
     pub alpha: bool,
-    /// Whether the canvas holds ink.
-    pub ink: bool,
 }
 
 impl CanvasLayout {
-    /// The RGB canvas of `depth`, with an alpha plane when `alpha`.
+    /// The canvas of `samples` of `depth`, with an alpha plane when
+    /// `alpha`.
     #[must_use]
-    pub const fn new(depth: SampleDepth, alpha: bool) -> Self {
+    pub const fn new(samples: CanvasSamples, depth: SampleDepth, alpha: bool) -> Self {
         Self {
+            samples,
             depth,
             alpha,
-            ink: false,
         }
-    }
-
-    /// The layout with ink samples in place of RGB ones when `ink`.
-    #[must_use]
-    pub const fn with_ink(mut self, ink: bool) -> Self {
-        self.ink = ink;
-        self
     }
 
     /// Bytes a pixel of the canvas holds: 3 for 8-bit RGB, 4 with alpha;
     /// 8 for 8-bit ink, 9 with alpha; twice as many at 16 bits.
     #[must_use]
     pub const fn bytes_per_px(self) -> u32 {
-        let samples = if self.ink { 8 } else { 3 };
-        (samples + self.alpha as u32) * self.depth.bytes()
+        (self.samples.count() + self.alpha as u32) * self.depth.bytes()
     }
 }
 
@@ -394,7 +387,8 @@ mod tests {
 
     #[test]
     fn a_canvas_pixel_holds_three_or_four_samples_of_its_depth() {
-        let bytes = |depth, alpha| CanvasLayout::new(depth, alpha).bytes_per_px();
+        let bytes =
+            |depth, alpha| CanvasLayout::new(CanvasSamples::Rgb, depth, alpha).bytes_per_px();
         assert_eq!(bytes(SampleDepth::Eight, false), 3);
         assert_eq!(bytes(SampleDepth::Eight, true), 4);
         assert_eq!(bytes(SampleDepth::Sixteen, false), 6);

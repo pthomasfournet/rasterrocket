@@ -1,5 +1,7 @@
 //! The error type of every rendering entry point.
 
+use pdf_interp::renderer::RenderAbort;
+
 use crate::page::MAX_PX_SIDE;
 
 /// Errors returned by [`crate::raster_pdf`].
@@ -108,9 +110,10 @@ pub enum RasterError {
     /// infinite-loop content stream), or, in a
     /// [strict](crate::SessionConfig::strict) session, because a Form
     /// `XObject` lay more than
-    /// [`MAX_FORM_DEPTH`](crate::MAX_FORM_DEPTH) forms deep.
+    /// [`MAX_FORM_DEPTH`](crate::MAX_FORM_DEPTH) forms deep; the
+    /// [`BudgetExceeded`] says which.
     /// The rendered bitmap is partial and is discarded.
-    PageBudgetExceeded(String),
+    PageBudgetExceeded(BudgetExceeded),
     /// The render was stopped through its [`CancelToken`](crate::CancelToken).
     /// The rendered bitmap is partial and is discarded.
     Cancelled,
@@ -189,13 +192,50 @@ impl std::fmt::Display for RasterError {
                 write!(f, "content stream decode failed: {}", v.join("; "))
             }
             Self::ShadingFailed(v) => write!(f, "shading not drawn: {}", v.join("; ")),
-            Self::PageBudgetExceeded(msg) => write!(f, "page render budget exceeded: {msg}"),
+            Self::PageBudgetExceeded(reason) => {
+                write!(f, "page render budget exceeded: {reason}")
+            }
             Self::Cancelled => f.write_str("page render cancelled"),
             Self::OutputProfile(e) => write!(f, "output profile: {e}"),
             Self::OutputIntent(e) => write!(f, "soft proof: {e}"),
             Self::RenderPanic { page, message } => {
                 write!(f, "page {page} render panicked: {message}")
             }
+        }
+    }
+}
+
+/// Which per-page budget a render exceeded
+/// ([`RasterError::PageBudgetExceeded`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BudgetExceeded {
+    /// The render stopped before executing all of its operators: it
+    /// executed more than the per-page operator cap
+    /// ([`RenderAbort::OperatorBudget`]) or ran past the wall-clock
+    /// deadline ([`RenderAbort::Deadline`]).
+    Render(RenderAbort),
+    /// A Form `XObject` lay more than
+    /// [`MAX_FORM_DEPTH`](crate::MAX_FORM_DEPTH) forms deep, in a
+    /// [strict](crate::SessionConfig::strict) session; the first such form
+    /// of the page.
+    FormNesting {
+        /// The form's object identifier.
+        form: pdf::ObjectId,
+    },
+}
+
+impl std::fmt::Display for BudgetExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Render(abort) => write!(f, "{abort}"),
+            Self::FormNesting {
+                form: (num, generation),
+            } => write!(
+                f,
+                "Form XObject ({num}, {generation}) lies more than {} forms deep; not drawn",
+                crate::MAX_FORM_DEPTH
+            ),
         }
     }
 }

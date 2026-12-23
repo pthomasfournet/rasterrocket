@@ -20,7 +20,7 @@ use pdf::{Dictionary, Document, Object};
 
 use crate::WorkingSpace;
 use crate::resources::icc_shaper::{Mat3, RgbShaper, mat_inverse, mat_mul, srgb_encode};
-use crate::resources::obj_to_f64;
+use crate::resources::{array_of, number};
 use crate::working_space::{encode_wide, pcs_to_linear_wide};
 
 /// CIE XYZ of the D50 white of the PCS, `Y = 1`.
@@ -93,11 +93,11 @@ impl CalSpace {
             }
             other => other.as_dict()?,
         };
-        Self::from_dict(dict, n)
+        Self::from_dict(doc, dict, n)
     }
 
-    fn from_dict(dict: &Dictionary, n: u8) -> Option<Self> {
-        let white = numbers::<3>(dict.get(b"WhitePoint")?)?;
+    fn from_dict(doc: &Document, dict: &Dictionary, n: u8) -> Option<Self> {
+        let white = numbers::<3>(doc, dict.get(b"WhitePoint")?)?;
         #[expect(
             clippy::float_cmp,
             reason = "§8.6.5.2 requires Y of WhitePoint to be exactly 1"
@@ -111,21 +111,21 @@ impl CalSpace {
         let (gamma, matrix) = if n == 1 {
             let g = dict
                 .get(b"Gamma")
-                .map_or(Some(1.0), |o| obj_to_f64(o).and_then(positive))?;
+                .map_or(Some(1.0), |o| number(doc, o).and_then(positive))?;
             (
                 [g; 3],
                 [[white[0], 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, white[2]]],
             )
         } else {
             let gamma = match dict.get(b"Gamma") {
-                Some(o) => numbers::<3>(o)?.map(positive),
+                Some(o) => numbers::<3>(doc, o)?.map(positive),
                 None => [Some(1.0); 3],
             };
             let gamma = [gamma[0]?, gamma[1]?, gamma[2]?];
             let matrix = match dict.get(b"Matrix") {
                 // [XA YA ZA XB YB ZB XC YC ZC]: one column per component.
                 Some(o) => {
-                    let m = numbers::<9>(o)?;
+                    let m = numbers::<9>(doc, o)?;
                     [[m[0], m[3], m[6]], [m[1], m[4], m[7]], [m[2], m[5], m[8]]]
                 }
                 None => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
@@ -236,15 +236,16 @@ pub(super) fn bradford_to(src: [f64; 3], dst: [f64; 3]) -> Option<Mat3> {
     ))
 }
 
-/// Exactly `N` numbers from array `obj`.
-pub(super) fn numbers<const N: usize>(obj: &Object) -> Option<[f64; N]> {
-    let arr = obj.as_array()?;
+/// Exactly `N` numbers from array `obj`; the array and its elements may
+/// be indirect.
+pub(super) fn numbers<const N: usize>(doc: &Document, obj: &Object) -> Option<[f64; N]> {
+    let arr = array_of(doc, obj)?;
     if arr.len() != N {
         return None;
     }
     let mut out = [0.0; N];
-    for (dst, o) in out.iter_mut().zip(arr) {
-        *dst = obj_to_f64(o)?;
+    for (i, dst) in out.iter_mut().enumerate() {
+        *dst = arr.f64(i)?;
     }
     Some(out)
 }

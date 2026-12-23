@@ -85,7 +85,7 @@ fn unpainted_aa(
 
 /// The canvas samples of `r`, widened to 16 bits.
 fn samples(r: &PageRenderer<'_>) -> Vec<u16> {
-    match &r.canvas {
+    match &r.target.canvas {
         PageCanvas::Rgb(b) => b.data().iter().map(|&v| u16::from(v)).collect(),
         PageCanvas::Rgb16(b) => b.data().to_vec(),
         PageCanvas::Ink(_) | PageCanvas::Ink16(_) => panic!("an RGB canvas"),
@@ -157,7 +157,7 @@ fn device_aa(
     } else {
         let model = gpu::page::reference::render_page(&page).expect("host model");
         let row = width as usize * 3;
-        match &mut r.canvas {
+        match &mut r.target.canvas {
             PageCanvas::Rgb(b) => {
                 let stride = b.stride;
                 for (dst, src) in b.data_mut().chunks_mut(stride).zip(model.chunks(row)) {
@@ -388,21 +388,24 @@ fn unsupported_paints_refuse_the_recording() {
 fn operators_that_paint_otherwise_are_found_before_recording() {
     let ops = crate::content::parse(b"0 0 10 10 re f BT (a) Tj ET /Im Do /Sh sh");
     assert_eq!(
-        device_page_ineligible(false, false, true, &ops),
+        device_page_ineligible(false, false, true, ops.iter().cloned()),
         Some("shading")
     );
     let ops = crate::content::parse(b"q 0 0 10 10 re f Q");
-    assert_eq!(device_page_ineligible(false, false, true, &ops), None);
     assert_eq!(
-        device_page_ineligible(true, true, false, &ops),
+        device_page_ineligible(false, false, true, ops.iter().cloned()),
+        None
+    );
+    assert_eq!(
+        device_page_ineligible(true, true, false, ops.iter().cloned()),
         Some("overprint simulation")
     );
     assert_eq!(
-        device_page_ineligible(false, true, false, &ops),
+        device_page_ineligible(false, true, false, ops.iter().cloned()),
         Some("page group")
     );
     assert_eq!(
-        device_page_ineligible(false, false, false, &ops),
+        device_page_ineligible(false, false, false, ops.iter().cloned()),
         Some("aliased vector paint")
     );
 }
@@ -434,6 +437,23 @@ fn a_command_list_past_its_byte_limit_refuses_the_recording() {
     ));
 }
 
+/// The CPU pass after a refusal draws on the tint-transform budget the
+/// recording left, so the page curtails tint transforms where a CPU-only
+/// render would.
+#[test]
+fn the_cpu_pass_after_a_refusal_shares_the_tint_budget() {
+    let doc = doc();
+    let mut first = PageRenderer::new(50, 50, &doc, (4, 0));
+    first.record_for_device(true).expect("an RGB page records");
+    let fallback = first.take_device_fallback();
+    let mut second = PageRenderer::new(50, 50, &doc, (4, 0));
+    second.resume_after_device(fallback);
+    assert!(std::rc::Rc::ptr_eq(
+        &first.page.memos.tint,
+        &second.page.memos.tint
+    ));
+}
+
 /// A page refused late in its recording, after more than half of its
 /// operator budget, renders on the CPU: the CPU pass has its own
 /// operator budget, and keeps the recording's deadline and warned
@@ -448,7 +468,7 @@ fn the_cpu_pass_after_a_late_refusal_has_its_own_operator_budget() {
     let budget = 15;
     assert!(n_ops * 2 > budget && n_ops < budget);
     let mut first = PageRenderer::new(50, 50, &doc, (4, 0));
-    first.op_budget = budget;
+    first.page.watchdog.op_budget = budget;
     first.record_for_device(true).expect("an RGB page records");
     first.execute(&ops);
     assert!(first.budget_status().is_none());
@@ -456,13 +476,16 @@ fn the_cpu_pass_after_a_late_refusal_has_its_own_operator_budget() {
         first.take_device_recording(),
         Some(DeviceRecording::Refused("blend mode"))
     ));
-    assert_eq!(first.ops_executed, n_ops, "refused at the last operator");
+    assert_eq!(
+        first.page.watchdog.ops_executed, n_ops,
+        "refused at the last operator"
+    );
     let fallback = first.take_device_fallback();
     let mut second = PageRenderer::new(50, 50, &doc, (4, 0));
-    second.op_budget = budget;
+    second.page.watchdog.op_budget = budget;
     second.resume_after_device(fallback);
-    assert_eq!(second.deadline, first.deadline);
-    assert!(second.warned_unknown_ops.contains(&b"zz"[..]));
+    assert_eq!(second.page.watchdog.deadline, first.page.watchdog.deadline);
+    assert!(second.page.warned.keywords.contains(&b"zz"[..]));
     second.execute(&ops);
     assert!(
         second.budget_status().is_none(),

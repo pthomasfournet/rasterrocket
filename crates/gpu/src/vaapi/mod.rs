@@ -41,6 +41,7 @@
 //! ```
 
 #![cfg(feature = "vaapi")]
+#![warn(clippy::undocumented_unsafe_blocks)]
 
 mod error;
 mod ffi;
@@ -128,8 +129,9 @@ impl VapiDisplay {
 
         let mut major: c_int = 0;
         let mut minor: c_int = 0;
-        // SAFETY: dpy is non-null; major/minor are valid stack vars.
         check(
+            // SAFETY: `dpy` is the non-null display of the open render node;
+            // `major` and `minor` are live, writable out-parameters.
             unsafe { vaInitialize(dpy, &raw mut major, &raw mut minor) },
             "vaInitialize",
         )?;
@@ -141,13 +143,16 @@ impl VapiDisplay {
 
 impl Drop for VapiDisplay {
     fn drop(&mut self) {
-        // SAFETY: dpy is valid; _fd is still open (field order: _fd drops after dpy).
+        // SAFETY: `dpy` was initialised by `vaInitialize` in `open` and is
+        // terminated only here, once; `_fd` is a field, dropped after this
+        // body returns, so the render node is still open.
         let _ = unsafe { vaTerminate(self.dpy) };
     }
 }
 
-// SAFETY: Mesa radeonsi is thread-safe for concurrent calls on the same display.
-// VapiDisplay is only accessed via &mut from the owning decoder thread.
+// SAFETY: a `VADisplay` is a handle with no affinity to the thread that
+// opened it, and the file it is bound to is an owned descriptor.  The type is
+// `Send` but not `Sync`, so one thread at a time calls on the display.
 unsafe impl Send for VapiDisplay {}
 
 // ── Cached context ────────────────────────────────────────────────────────────
@@ -212,8 +217,10 @@ impl VapiJpegDecoder {
         let dpy = VapiDisplay::open(drm_node)?;
 
         let mut cfg: VAConfigID = VA_INVALID_ID;
-        // SAFETY: dpy is valid; null attrib list + 0 attribs = use driver defaults.
         check(
+            // SAFETY: `dpy` is initialised; a null attribute list of count 0
+            // selects the driver's defaults; `cfg` is a live, writable
+            // out-parameter.
             unsafe {
                 vaCreateConfig(
                     dpy.dpy,
@@ -275,6 +282,9 @@ impl VapiJpegDecoder {
         let (surf_status, surface_fmt) = if surf_status != VA_STATUS_SUCCESS && is_gray {
             log::debug!("VA-API: YUV400 surface rejected ({surf_status}), retrying with YUV420");
             surface = VA_INVALID_ID;
+            // SAFETY: as the call above: `self.dpy.dpy` is initialised, and
+            // `surface` and `attrib` are live, writable locals of the counts
+            // passed (one each).
             let s = unsafe {
                 vaCreateSurfaces(
                     self.dpy.dpy,
@@ -302,6 +312,9 @@ impl VapiJpegDecoder {
             clippy::cast_possible_wrap,
             reason = "width/height are derived from u16 JPEG SOF fields and cannot exceed 65535"
         )]
+        // SAFETY: `self.dpy.dpy` is initialised, `self.cfg` is the config
+        // `new` created on it, `surface` is the one surface created above
+        // (count 1), and `ctx` is a live, writable out-parameter.
         let ctx_result = unsafe {
             vaCreateContext(
                 self.dpy.dpy,
@@ -315,6 +328,8 @@ impl VapiJpegDecoder {
             )
         };
         if ctx_result != VA_STATUS_SUCCESS {
+            // SAFETY: `surface` was created above, belongs to no context, and
+            // is destroyed only here before the error returns.
             unsafe {
                 let _ = vaDestroySurfaces(self.dpy.dpy, &raw mut surface, 1);
             }
@@ -394,6 +409,10 @@ impl VapiJpegDecoder {
         if !cache_valid {
             // Destroy the old context+surface before creating new ones.
             if let Some(old) = self.cached_ctx.take() {
+                // SAFETY: `old` was taken out of the cache, so its context and
+                // surface, created on this display, are destroyed only here,
+                // the context before the surface it renders to; no decode is
+                // in flight (each `decode_into` synchronises the surface).
                 unsafe {
                     let _ = vaDestroyContext(self.dpy.dpy, old.ctx);
                     let mut s = old.surface;
@@ -404,7 +423,7 @@ impl VapiJpegDecoder {
             self.cached_ctx = Some(new_ctx);
         }
 
-        // SAFETY: cache_valid ensures Some, and !cache_valid branch just assigned Some.
+        // `cache_valid` implies `Some`, and the other branch has just stored one.
         let cached = self.cached_ctx.as_ref().expect("cached_ctx must be Some");
 
         self.decode_into(data, &h, cached.ctx, cached.surface, w_u32, h_u32, is_gray)
@@ -524,11 +543,12 @@ impl VapiJpegDecoder {
         macro_rules! create_buf {
             ($idx:expr, $type:expr, $size:expr, $ptr:expr) => {{
                 let size_u32 = c_uint::try_from($size).map_err(|_| VapiError::Overflow)?;
-                // SAFETY: dpy and ctx are valid; $ptr points to live data for
-                // the duration of this call.  The cast from *const to *mut is
-                // safe here because the VA-API buffer creation reads the data
-                // and does not write back through the pointer.
                 check(
+                    // SAFETY: `dpy` and `ctx` are live; `$ptr` refers to a
+                    // live parameter struct of `$size` bytes, which
+                    // `vaCreateBuffer` copies before it returns and does not
+                    // write; `buf_ids[$idx]` is a live, writable
+                    // out-parameter.
                     unsafe {
                         vaCreateBuffer(
                             dpy,
@@ -564,10 +584,14 @@ impl VapiJpegDecoder {
             std::mem::size_of_val(&slice_param),
             &slice_param
         );
-        // Slice data: the VA-API spec says the driver reads this but does not
-        // write back, so the const→mut cast is safe in practice.
+        // Slice data: the driver copies it into the new buffer and does not
+        // write through the pointer.
         let slice_len_u32 = c_uint::try_from(scan_data.len()).map_err(|_| VapiError::Overflow)?;
         check(
+            // SAFETY: `dpy` and `ctx` are live; `scan_data` is a slice of
+            // `slice_len_u32` bytes, which `vaCreateBuffer` copies before it
+            // returns and does not write; `buf_ids[4]` is a live, writable
+            // out-parameter.
             unsafe {
                 vaCreateBuffer(
                     dpy,
@@ -592,19 +616,24 @@ impl VapiJpegDecoder {
         surface: VASurfaceID,
         buf_ids: &[VABufferID; 5],
     ) -> Result<()> {
-        // SAFETY: dpy, ctx, surface all valid and live.
         check(
+            // SAFETY: `ctx` is a live context of `dpy` and `surface` its
+            // render target, idle since its last synchronisation.
             unsafe { vaBeginPicture(dpy, ctx, surface) },
             "vaBeginPicture",
         )?;
-        // vaRenderPicture takes *mut VABufferID but the VA-API spec says it only
-        // reads the array — the const→mut cast is safe here.
         check(
+            // SAFETY: `buf_ids` holds the five buffers `create_buffers` made
+            // on `ctx`; `vaRenderPicture` takes the array as `*mut` but only
+            // reads it.
             unsafe { vaRenderPicture(dpy, ctx, buf_ids.as_ptr().cast_mut(), 5) },
             "vaRenderPicture",
         )?;
+        // SAFETY: `ctx` is live and its picture was begun above.
         check(unsafe { vaEndPicture(dpy, ctx) }, "vaEndPicture")?;
-        // Block until VCN JPEG engine finishes writing to the surface.
+        // Block until the decode engine finishes writing to the surface.
+        // SAFETY: `surface` is the live render target of the picture ended
+        // above.
         check(unsafe { vaSyncSurface(dpy, surface) }, "vaSyncSurface")?;
         Ok(())
     }
@@ -631,14 +660,17 @@ impl VapiJpegDecoder {
         is_gray: bool,
     ) -> Result<DecodedJpeg> {
         let mut image = VaImage::zeroed();
-        // SAFETY: dpy and surface are valid post-sync.
         check(
+            // SAFETY: `surface` is live and synchronised; `image` is a live,
+            // writable out-parameter.
             unsafe { vaDeriveImage(dpy, surface, &raw mut image) },
             "vaDeriveImage",
         )?;
 
         let mut pixels: *mut c_void = ptr::null_mut();
         let map_result = check(
+            // SAFETY: `image.buf` is the buffer of the image derived above,
+            // and `pixels` is a live, writable out-parameter.
             unsafe { vaMapBuffer(dpy, image.buf, &raw mut pixels, VA_MAP_IMAGE_READ) },
             "vaMapBuffer",
         );
@@ -648,7 +680,11 @@ impl VapiJpegDecoder {
             // that *pbuf is a valid non-null host pointer.  Assert so a driver bug is
             // caught immediately rather than causing a silent null-deref downstream.
             assert!(!pixels.is_null(), "vaMapBuffer succeeded but returned null");
-            // SAFETY: pixels is valid for `data_size` bytes until UnmapBuffer.
+            // SAFETY: a successful `vaMapBuffer` maps the image's whole
+            // buffer, `data_size` bytes from the non-null `pixels`, readable
+            // until `vaUnmapBuffer` below, which runs after `mapped`'s last
+            // use; nothing writes the buffer meanwhile (the surface is
+            // synchronised).
             let mapped = unsafe {
                 std::slice::from_raw_parts(pixels.cast::<u8>(), image.data_size as usize)
             };
@@ -656,6 +692,9 @@ impl VapiJpegDecoder {
         });
 
         // Always unmap and destroy, even on error.
+        // SAFETY: `image` was derived above and is destroyed only here; an
+        // unmap of a buffer whose map failed returns an error status, which
+        // is ignored.
         unsafe {
             let _ = vaUnmapBuffer(dpy, image.buf);
             let _ = vaDestroyImage(dpy, image.image_id);
@@ -670,16 +709,19 @@ impl Drop for VapiJpegDecoder {
         // Destroy the cached context+surface before destroying the config,
         // as the context holds a reference to the config's profile.
         if let Some(cached) = self.cached_ctx.take() {
+            // SAFETY: `cached` was taken out of the cache, so its context and
+            // surface, created on this display, are destroyed only here, the
+            // context before the surface it renders to.
             unsafe {
-                // SAFETY: ctx and surface are valid VA-API handles owned by this
-                // decoder.  We destroy context before surface per VA-API spec.
                 let _ = vaDestroyContext(self.dpy.dpy, cached.ctx);
                 let mut s = cached.surface;
                 let _ = vaDestroySurfaces(self.dpy.dpy, &raw mut s, 1);
             }
         }
+        // SAFETY: `cfg` was created on this display by `new` and is
+        // destroyed only here, after the one context that used it; the display
+        // is terminated later, when the `dpy` field drops.
         unsafe {
-            // SAFETY: cfg is a valid VAConfigID created in new().
             let _ = vaDestroyConfig(self.dpy.dpy, self.cfg);
         }
     }
@@ -946,6 +988,8 @@ mod tests {
         assert_ne!(cached.ctx, VA_INVALID_ID);
         assert_ne!(cached.surface, VA_INVALID_ID);
         // Clean up manually — CachedCtx has no Drop impl.
+        // SAFETY: `cached` holds the context and surface just created on
+        // `dec`'s display, destroyed only here, the context first.
         unsafe {
             let _ = vaDestroyContext(dec.dpy.dpy, cached.ctx);
             let mut surface = cached.surface;

@@ -58,26 +58,27 @@ impl PageRenderer<'_> {
         match op {
             Operator::BeginOptionalContent(key) => {
                 let visible = self
+                    .stream
                     .resources
                     .property(key)
                     .is_none_or(|oc| self.oc_visible(&oc));
-                if !visible && !self.marked_content.hidden() {
+                if !visible && !self.stream.marked_content.hidden() {
                     self.trace_hidden(key);
                 }
-                self.marked_content.open(visible);
+                self.stream.marked_content.open(visible);
                 return;
             }
             Operator::BeginMarkedContent => {
-                self.marked_content.open(true);
+                self.stream.marked_content.open(true);
                 return;
             }
             Operator::EndMarkedContent => {
-                self.marked_content.close();
+                self.stream.marked_content.close();
                 return;
             }
             _ => {}
         }
-        if self.marked_content.hidden() {
+        if self.stream.marked_content.hidden() {
             return;
         }
         #[cfg(device_pages)]
@@ -104,7 +105,7 @@ impl PageRenderer<'_> {
     /// the same set.
     pub(super) fn record_intent(&mut self, own: Option<crate::RenderingIntent>) {
         let intent = self.painting_target(own).intent.intent;
-        self.diag.content_intents.insert(intent);
+        self.page.diag.content_intents.insert(intent);
     }
 
     /// The target an object's colours convert to: the working space, under
@@ -117,7 +118,7 @@ impl PageRenderer<'_> {
         let gs = self.gstate.current().colour_intent;
         crate::ColourTarget::new(
             crate::ColourIntent::new(own.unwrap_or(gs.intent), gs.bpc),
-            self.space,
+            self.target.space,
         )
     }
 
@@ -154,7 +155,7 @@ impl PageRenderer<'_> {
                 self.gstate.current_mut().dash = (dashes.clone(), *phase);
             }
             Operator::SetExtGState(name) => {
-                if let Some(params) = self.resources.ext_gstate(name) {
+                if let Some(params) = self.stream.resources.ext_gstate(name) {
                     self.apply_ext_gstate(&params);
                 }
             }
@@ -178,7 +179,7 @@ impl PageRenderer<'_> {
                 // colour to the space's initial colour and clears any
                 // pattern.  The declared space interprets later `sc`/`scn`
                 // operands and an uncoloured pattern's tint (§8.7.3.3).
-                let cs = self.resources.color_space(name);
+                let cs = self.stream.resources.color_space(name);
                 let initial = cs.initial_components();
                 self.set_fill_colour(cs, &initial);
             }
@@ -203,7 +204,7 @@ impl PageRenderer<'_> {
             }
             Operator::SetStrokeColorSpace(name) => {
                 // Mirror of SetFillColorSpace; see comment above.
-                let cs = self.resources.color_space(name);
+                let cs = self.stream.resources.color_space(name);
                 let initial = cs.initial_components();
                 self.set_stroke_colour(cs, &initial);
             }
@@ -370,14 +371,16 @@ impl PageRenderer<'_> {
                 // decodes once per page.
                 let target = self.painting_target(inline_intent(params));
                 let key = super::image_memo::ImageMemo::inline_key(
-                    self.canvas.kind().depth(),
+                    self.target.canvas.kind().depth(),
                     target,
-                    self.resources.color_space_source(),
+                    self.stream.resources.color_space_source(),
                     params,
                     data,
                 );
                 let memoized = self
-                    .image_memo
+                    .page
+                    .memos
+                    .image
                     .borrow()
                     .get_inline(&key, self.keeps_tints());
                 if let Some(decoded) = memoized {
@@ -387,31 +390,31 @@ impl PageRenderer<'_> {
                     self.blit_image(&decoded, None);
                     return;
                 }
-                let color_spaces = self.resources.color_space_dict();
+                let color_spaces = self.stream.resources.color_space_dict();
                 #[cfg(feature = "gpu-icc")]
                 let icc_counts = crate::resources::image::DeviceIccCounts::default();
                 let keep_tints = self.keeps_tints();
                 let mut ctx = crate::resources::image::ImageDecodeCtx {
-                    doc: self.resources.doc(),
+                    doc: self.stream.resources.doc(),
                     color_spaces,
-                    tint_budget: Some(&self.tint_budget),
+                    tint_budget: Some(&self.page.memos.tint),
                     #[cfg(feature = "nvjpeg")]
-                    nvjpeg: self.nvjpeg.as_mut(),
+                    nvjpeg: self.devices.nvjpeg.as_mut(),
                     #[cfg(feature = "vaapi")]
-                    vaapi: self.vaapi_jpeg_queue.as_ref(),
+                    vaapi: self.devices.vaapi_jpeg_queue.as_ref(),
                     #[cfg(feature = "nvjpeg2k")]
                     nvjpeg2k: crate::resources::image::DeviceJpx::new(
-                        &mut self.nvjpeg2k,
+                        &mut self.devices.nvjpeg2k,
                         None,
-                        self.nvjpeg2k_supply.jpx_threshold(),
+                        self.devices.nvjpeg2k_supply.jpx_threshold(),
                     ),
                     #[cfg(feature = "gpu-icc")]
                     icc: crate::resources::image::IccHandles {
-                        gpu_ctx: self.gpu_ctx.as_ref(),
+                        gpu_ctx: self.devices.gpu_ctx.as_ref(),
                         #[cfg(feature = "vulkan")]
-                        vk_backend: self.vk_backend.as_deref(),
+                        vk_backend: self.devices.vk_backend.as_deref(),
                         #[cfg(all(windows, feature = "d3d12"))]
-                        d3d12_backend: self.d3d12_backend.as_deref(),
+                        d3d12_backend: self.devices.d3d12_backend.as_deref(),
                         counts: Some(&icc_counts),
                     },
                     #[cfg(feature = "cache")]
@@ -420,17 +423,23 @@ impl PageRenderer<'_> {
                     doc_id: None,
                     keep_tints,
                     target,
-                    depth: self.canvas.kind().depth(),
+                    depth: self.target.canvas.kind().depth(),
+                    jpeg_draft: self.jpeg_draft,
                 };
                 let decoded = crate::resources::image::decode_inline_image(&mut ctx, params, data);
                 #[cfg(feature = "gpu-icc")]
-                self.diag.add_device_icc(&icc_counts);
+                self.page.diag.add_device_icc(&icc_counts);
                 match decoded {
                     crate::resources::ImageResolution::Ok(decoded) => {
                         if let Some(reason) = &decoded.partial {
                             self.record_partial_image(None, reason.clone());
                         }
-                        let decoded = self.image_memo.borrow_mut().insert_inline(key, decoded);
+                        let decoded = self
+                            .page
+                            .memos
+                            .image
+                            .borrow_mut()
+                            .insert_inline(key, decoded);
                         self.blit_image(&decoded, None);
                     }
                     crate::resources::ImageResolution::DecodeFailed(msg) => {
@@ -489,11 +498,11 @@ impl PageRenderer<'_> {
     /// recorded as missing.
     fn set_text_state(&mut self, op: &Operator) {
         if let Operator::SetFont { name, .. } = op
-            && self.resources.font_entry(name).is_none()
+            && self.stream.resources.font_entry(name).is_none()
         {
             self.record_missing_font(name);
         }
-        let (font_cache, resources) = (&mut self.font_cache, &self.resources);
+        let (font_cache, resources) = (&mut self.font_cache, &self.stream.resources);
         let applied = self
             .gstate
             .current_mut()
@@ -577,11 +586,11 @@ impl PageRenderer<'_> {
     /// tracking new keywords: the "page has unsupported content" signal is
     /// preserved while memory stays bounded.
     fn warn_unknown_operator(&mut self, kw: &[u8]) {
-        if self.warned_unknown_ops.len() >= MAX_WARNED_UNKNOWN_OPS {
+        if self.page.warned.keywords.len() >= MAX_WARNED_UNKNOWN_OPS {
             // `contains` (no allocation) for already-tracked keywords; only the
             // first keyword that overflows the cap takes the summary branch.
-            if !self.warned_unknown_ops.contains(kw) && !self.warned_unknown_ops_capped {
-                self.warned_unknown_ops_capped = true;
+            if !self.page.warned.keywords.contains(kw) && !self.page.warned.capped {
+                self.page.warned.capped = true;
                 log::warn!(
                     "rasterrocket-interp: more than {MAX_WARNED_UNKNOWN_OPS} distinct \
                      unsupported content operators on this page; further distinct \
@@ -591,7 +600,7 @@ impl PageRenderer<'_> {
             }
             return;
         }
-        if self.warned_unknown_ops.insert(kw.to_vec()) {
+        if self.page.warned.keywords.insert(kw.to_vec()) {
             log::warn!(
                 "rasterrocket-interp: unsupported content operator {:?} \
                  (further occurrences suppressed for this page)",

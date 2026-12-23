@@ -62,12 +62,25 @@ pub(crate) fn env_bypass_set() -> bool {
     std::env::var(ENV_BYPASS).is_ok_and(|v| v == "1")
 }
 
+/// The error printed when the gate does not authorise decryption: the
+/// library's [`EncryptionError::NotAuthorised`], and how to authorise it.
+///
+/// [`EncryptionError::NotAuthorised`]: pdf_raster::EncryptionError::NotAuthorised
+#[must_use]
+pub(crate) fn declined_message() -> String {
+    format!(
+        "{}. Re-run interactively and confirm the private-copy / liability prompt, or set \
+         --decrypt-owned / {ENV_BYPASS}=1 for unattended use.",
+        pdf_raster::EncryptionError::NotAuthorised
+    )
+}
+
 /// Run the interactive liability gate and return whether decryption is
 /// authorised.
 ///
 /// Prints the disclaimer + prompt to stderr and reads one line from
 /// stdin.  Non-interactive stdin with no bypass returns `false` without
-/// prompting (the caller surfaces the clear `EncryptedDocument` error).
+/// prompting (the caller prints [`declined_message`]).
 #[must_use]
 pub(crate) fn prompt_decrypt(flag: bool) -> bool {
     let env = env_bypass_set();
@@ -97,6 +110,15 @@ pub(crate) fn prompt_decrypt(flag: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declined_message_is_actionable() {
+        let m = declined_message();
+        assert!(m.contains("not authorised"), "{m}");
+        assert!(m.contains("--decrypt-owned"), "{m}");
+        assert!(m.contains("RROCKET_DECRYPT_OWNED=1"), "{m}");
+        assert!(!m.contains("no pages"), "{m}");
+    }
 
     #[test]
     fn flag_bypass_proceeds_even_noninteractive() {

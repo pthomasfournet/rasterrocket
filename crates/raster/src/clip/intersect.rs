@@ -3,7 +3,8 @@
 //!
 //! A path that is an axis-aligned rectangle narrows the clip rectangle;
 //! any other path is pushed onto the list as one region over the clip
-//! rectangle, and a list that reaches [`FOLD_DEPTH`] regions is replaced by
+//! rectangle, the clip rectangle is narrowed to the pixels the region
+//! passes, and a list that reaches [`FOLD_DEPTH`] regions is replaced by
 //! their conjunction, one region per kind.
 
 use std::sync::Arc;
@@ -20,8 +21,9 @@ impl Clip {
     /// If the path resolves to a simple axis-aligned rectangle (4 segments,
     /// axis-aligned), it is reduced to `clip_to_rect`. Otherwise its region
     /// over the clip rectangle, a coverage table when the clip is
-    /// antialiased and a scanner otherwise, is pushed onto the list, and a
-    /// list that reaches `FOLD_DEPTH` regions is folded.
+    /// antialiased and a scanner otherwise, is pushed onto the list, the
+    /// clip rectangle is narrowed to the whole pixels the region passes,
+    /// and a list that reaches `FOLD_DEPTH` regions is folded.
     ///
     /// An empty path forces the clip to be empty (nothing passes through).
     pub fn clip_to_path(&mut self, xpath: &XPath, eo: bool) {
@@ -38,10 +40,7 @@ impl Clip {
 
     fn clip_to_path_as(&mut self, xpath: &XPath, eo: bool, antialias: bool) {
         if xpath.segs.is_empty() {
-            // Force empty: nothing passes.
-            self.x_max = self.x_min - 1.0;
-            self.y_max = self.y_min - 1.0;
-            self.recompute_int_bounds();
+            self.make_empty();
             return;
         }
         // Detect axis-aligned rect (4 segments, 2 horiz + 2 vert, forming a closed box).
@@ -56,20 +55,46 @@ impl Clip {
                 Ok(scanner) => Region::Aliased(scanner),
                 Err(e) => {
                     log::warn!("clip path dropped, and the clip made empty: {e}");
-                    self.x_max = self.x_min - 1.0;
-                    self.y_max = self.y_min - 1.0;
-                    self.recompute_int_bounds();
+                    self.make_empty();
                     return;
                 }
             }
         };
+        let bounds = region.bounds_within(self.x_min_i, self.x_max_i);
         self.scanners = Some(Arc::new(ClipNode {
             region,
             parent: self.scanners.take(),
         }));
+        self.narrow_to_pixels(bounds);
         if self.regions().nth(FOLD_DEPTH - 1).is_some() {
             self.fold();
         }
+    }
+
+    /// Narrow the clip rectangle to the inclusive pixel rectangle
+    /// `bounds`, outside which a path region passes no pixel; `None` makes
+    /// the clip empty.
+    ///
+    /// The bounds are whole pixels, so every pixel left inside the
+    /// rectangle is as far inside it as before: no coverage changes, and
+    /// only pixels the region excludes leave the rectangle.
+    fn narrow_to_pixels(&mut self, bounds: Option<(i32, i32, i32, i32)>) {
+        let Some((x0, y0, x1, y1)) = bounds else {
+            self.make_empty();
+            return;
+        };
+        self.x_min = self.x_min.max(f64::from(x0));
+        self.y_min = self.y_min.max(f64::from(y0));
+        self.x_max = self.x_max.min(f64::from(x1) + 1.0);
+        self.y_max = self.y_max.min(f64::from(y1) + 1.0);
+        self.recompute_int_bounds();
+    }
+
+    /// Make the clip empty: no pixel passes its rectangle.
+    fn make_empty(&mut self) {
+        self.x_max = self.x_min - 1.0;
+        self.y_max = self.y_min - 1.0;
+        self.recompute_int_bounds();
     }
 
     /// The exact-area coverage of `xpath` over the clip rectangle's pixels.

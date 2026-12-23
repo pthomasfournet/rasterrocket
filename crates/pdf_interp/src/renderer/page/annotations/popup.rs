@@ -15,7 +15,7 @@ use super::content::{inset, rectangle, string};
 use super::text::{DefaultAppearance, decode_text_string, markup_text};
 use super::typeset::{TextBlock, Typesetter};
 use super::{IDENTITY, Synthesized};
-use crate::resources::dict_ext::DictExt;
+use crate::resources::DictView;
 
 /// The resource name of the window's font, standard Helvetica unless the
 /// form's default resources define the name.
@@ -25,14 +25,14 @@ pub(super) const FONT: &[u8] = b"Helvetica";
 const MARGIN: f64 = 3.0;
 
 /// Whether the pop-up `annot` is open.
-pub(super) fn is_open(annot: &Dictionary) -> bool {
-    annot.get_bool(b"Open") == Some(true)
+pub(super) fn is_open(doc: &Document, annot: &Dictionary) -> bool {
+    DictView::new(doc, annot).bool(b"Open") == Some(true)
 }
 
 /// The parent annotation of the pop-up `annot`, the markup annotation
 /// whose text it shows.
 pub(super) fn parent(doc: &Document, annot: &Dictionary) -> Option<Dictionary> {
-    crate::resources::resolve_dict(doc, annot.get(b"Parent")?)
+    crate::resources::resolve_dict(doc, annot.get(b"Parent")?).map(pdf::DictRef::into_owned)
 }
 
 /// The appearance of the open pop-up whose window is `rect` and whose

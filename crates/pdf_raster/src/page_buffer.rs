@@ -1,12 +1,15 @@
 //! Rendering pages into memory the caller owns, through a page canvas
 //! reused from one render to the next.
 
-use color::Rgb8;
-use pdf_interp::renderer::CanvasBuffers;
+use color::{Rgb16, SampleDepth};
+use pdf_interp::renderer::{CanvasBuffers, FinishedCanvas};
 use raster::Bitmap;
 
 use crate::CanvasLayout;
-use crate::gray::{rgb_into_gray, rgb_rows_to_gray, rgb_rows_to_gray_alpha};
+use crate::gray::{
+    gray_rows_copy, rgb_into_gray, rgb_rows_to_gray, rgb_rows_to_gray_alpha, rgb16_into_gray16,
+    rgb16_rows_to_gray16,
+};
 use crate::page::{rgb_rows_copy, rgb_rows_to_rgba};
 use crate::render::{check_scale, page_view, render_page_canvas_with_geom, rgb8};
 use crate::{
@@ -18,10 +21,11 @@ use crate::{
 ///
 /// Every page is drawn on a canvas the size of the page: RGB, or ink when
 /// the session simulates overprint on a page that sets it, with an alpha
-/// plane when the page is painted as a page group.  A `PageBuffer` keeps
-/// the allocations of both canvases and of the alpha plane between
-/// renders, and each `render_*_into` method writes the finished page into
-/// the caller's buffer in its pixel format.  Once they have grown to the
+/// plane when the page is painted as a page group, at 8 bits, or at 16 for
+/// [`render_gray16_into`](Self::render_gray16_into).  A `PageBuffer` keeps
+/// the allocations of the canvases of either depth and of the alpha plane
+/// between renders, and each `render_*_into` method writes the finished
+/// page into the caller's buffer in its pixel format.  Once they have grown to the
 /// largest page rendered through them, a render allocates no buffer the
 /// size of the page: neither a canvas, the alpha plane nor the output.
 /// The allocations the drawing itself makes (decoded images, glyphs,
@@ -30,8 +34,9 @@ use crate::{
 /// `gpu-deskew` feature.
 ///
 /// The output is byte-identical to the owned-buffer entry points:
-/// [`render_gray_into`](Self::render_gray_into) writes the pixels of
-/// [`render_page_gray`](crate::render_page_gray),
+/// [`render_gray_into`](Self::render_gray_into) and
+/// [`render_gray16_into`](Self::render_gray16_into) write the pixels of
+/// [`render_page_gray`](crate::render_page_gray) at 8 and 16 bits,
 /// [`render_rgba_into`](Self::render_rgba_into) those of
 /// [`render_page_rgba`](crate::render_page_rgba),
 /// [`render_gray_alpha_into`](Self::render_gray_alpha_into) those of
@@ -42,10 +47,12 @@ use crate::{
 /// The output buffer holds row `y` at `out[y * stride..]`; `stride` is in
 /// bytes, at least the page width times the format's
 /// [`bytes_per_pixel`](PixelFormat::bytes_per_pixel), and `out` holds at
-/// least `(height - 1) * stride + width * bytes_per_pixel` bytes.  Bytes
-/// between rows are left as they are.  [`RasterSession::page_size_px`]
-/// gives the page's size before the render.  A buffer that is too small is
-/// rejected before anything is drawn.
+/// least `(height - 1) * stride + width * bytes_per_pixel` bytes; for the
+/// `u16` buffer of [`render_gray16_into`](Self::render_gray16_into) both
+/// count samples instead.  Bytes between rows are left as they are.
+/// [`RasterSession::page_size_px`] gives the page's size before the
+/// render.  A buffer that is too small is rejected before anything is
+/// drawn.
 ///
 /// The methods take `&mut self`: a thread rendering pages in parallel keeps
 /// its own `PageBuffer`.  A render that fails keeps the storage for the
@@ -97,7 +104,8 @@ impl PageBuffer {
     /// with the same `opts`, of which only [`dpi`](RasterOptions::dpi),
     /// [`deskew`](RasterOptions::deskew), [`intent`](RasterOptions::intent),
     /// [`black_point_compensation`](RasterOptions::black_point_compensation),
-    /// [`preserve_black`](RasterOptions::preserve_black) and
+    /// [`preserve_black`](RasterOptions::preserve_black),
+    /// [`draft_jpeg`](RasterOptions::draft_jpeg) and
     /// [`cancel`](RasterOptions::cancel) apply.
     ///
     /// # Errors
@@ -115,8 +123,30 @@ impl PageBuffer {
         stride: usize,
     ) -> Result<PageInfo, RasterError> {
         let format = PixelFormat::Gray8;
-        let (rgb, diagnostics) =
+        let (canvas, diagnostics) =
             self.render_canvas(session, page_num, opts, format, out.len(), stride)?;
+        let rgb = match canvas {
+            FinishedCanvas::Gray8(gray) => {
+                let (width, height) = (gray.width, gray.height);
+                let skew = if opts.deskew {
+                    crate::deskew::apply_into(&gray, out, stride, session.policy)
+                } else {
+                    gray_rows_copy(&gray, out, stride);
+                    Ok(None)
+                };
+                self.canvas.gray.reclaim(gray);
+                return Ok(PageInfo {
+                    page_num,
+                    width,
+                    height,
+                    format,
+                    dpi: opts.dpi,
+                    diagnostics,
+                    skew: skew?,
+                });
+            }
+            canvas => rgb8(canvas)?,
+        };
         let (width, height) = (rgb.width, rgb.height);
         let skew = if opts.deskew {
             let gray = rgb_into_gray(rgb);
@@ -139,6 +169,69 @@ impl PageBuffer {
         })
     }
 
+    /// Render page `page_num` (1-based) of `session` as 16-bit gray into
+    /// `out`, row `y` at `out[y * stride..]`; `stride` and the length of
+    /// `out` count samples, two bytes each.
+    ///
+    /// The pixels are those of [`render_page_gray`](crate::render_page_gray)
+    /// with the same `opts`, whose [`depth`](RasterOptions::depth) must be
+    /// [`SampleDepth::Sixteen`]; of the other fields only
+    /// [`dpi`](RasterOptions::dpi), [`deskew`](RasterOptions::deskew),
+    /// [`intent`](RasterOptions::intent),
+    /// [`black_point_compensation`](RasterOptions::black_point_compensation),
+    /// [`preserve_black`](RasterOptions::preserve_black),
+    /// [`draft_jpeg`](RasterOptions::draft_jpeg) and
+    /// [`cancel`](RasterOptions::cancel) apply.  With deskew the canvas is
+    /// converted to gray in its own allocation and rotated straight into
+    /// `out`, as at 8 bits.
+    ///
+    /// # Errors
+    ///
+    /// As [`render_gray_into`](Self::render_gray_into), with
+    /// [`RasterError::InvalidOptions`] when `opts.depth` is not 16 bits, and
+    /// the lengths of the output buffer errors in bytes: `2 * stride` and
+    /// `2 * out.len()` against `2 * width` bytes per row.
+    pub fn render_gray16_into(
+        &mut self,
+        session: &RasterSession,
+        page_num: u32,
+        opts: &RasterOptions,
+        out: &mut [u16],
+        stride: usize,
+    ) -> Result<PageInfo, RasterError> {
+        let format = PixelFormat::Gray16;
+        let bytes = |samples: usize| samples.saturating_mul(2);
+        let (canvas, diagnostics) = self.render_canvas(
+            session,
+            page_num,
+            opts,
+            format,
+            bytes(out.len()),
+            bytes(stride),
+        )?;
+        let rgb = rgb16(canvas)?;
+        let (width, height) = (rgb.width, rgb.height);
+        let skew = if opts.deskew {
+            let gray = rgb16_into_gray16(rgb);
+            let deskewed = crate::deskew::apply_into(&gray, out, stride, session.policy);
+            self.canvas.rgb16.reclaim(gray);
+            deskewed?
+        } else {
+            rgb16_rows_to_gray16(&rgb, out, stride);
+            self.canvas.rgb16.reclaim(rgb);
+            None
+        };
+        Ok(PageInfo {
+            page_num,
+            width,
+            height,
+            format,
+            dpi: opts.dpi,
+            diagnostics,
+            skew,
+        })
+    }
+
     /// Render page `page_num` (1-based) of `session` as packed RGB, three
     /// bytes per pixel, into `out`, row `y` at `out[y * stride..]`.
     ///
@@ -146,7 +239,8 @@ impl PageBuffer {
     /// at `opts.dpi / 72`.  Of `opts`, only [`dpi`](RasterOptions::dpi),
     /// [`intent`](RasterOptions::intent),
     /// [`black_point_compensation`](RasterOptions::black_point_compensation),
-    /// [`preserve_black`](RasterOptions::preserve_black) and
+    /// [`preserve_black`](RasterOptions::preserve_black),
+    /// [`draft_jpeg`](RasterOptions::draft_jpeg) and
     /// [`cancel`](RasterOptions::cancel) apply.
     ///
     /// # Errors
@@ -175,7 +269,8 @@ impl PageBuffer {
     /// with the same `opts`, of which only [`dpi`](RasterOptions::dpi),
     /// [`intent`](RasterOptions::intent),
     /// [`black_point_compensation`](RasterOptions::black_point_compensation),
-    /// [`preserve_black`](RasterOptions::preserve_black) and
+    /// [`preserve_black`](RasterOptions::preserve_black),
+    /// [`draft_jpeg`](RasterOptions::draft_jpeg) and
     /// [`cancel`](RasterOptions::cancel) apply.
     ///
     /// # Errors
@@ -203,7 +298,8 @@ impl PageBuffer {
     /// same `opts`, of which only [`dpi`](RasterOptions::dpi),
     /// [`intent`](RasterOptions::intent),
     /// [`black_point_compensation`](RasterOptions::black_point_compensation),
-    /// [`preserve_black`](RasterOptions::preserve_black) and
+    /// [`preserve_black`](RasterOptions::preserve_black),
+    /// [`draft_jpeg`](RasterOptions::draft_jpeg) and
     /// [`cancel`](RasterOptions::cancel) apply.
     ///
     /// # Errors
@@ -243,8 +339,9 @@ impl PageBuffer {
         if opts.deskew {
             return Err(RasterError::deskew_needs_gray());
         }
-        let (rgb, diagnostics) =
+        let (canvas, diagnostics) =
             self.render_canvas(session, page_num, opts, format, out.len(), stride)?;
+        let rgb = rgb8(canvas)?;
         match format {
             PixelFormat::Rgba8 => rgb_rows_to_rgba(&rgb, out, stride),
             PixelFormat::GrayAlpha8 => rgb_rows_to_gray_alpha(&rgb, out, stride),
@@ -265,8 +362,8 @@ impl PageBuffer {
 
     /// Check an output buffer of `out_len` bytes at `stride` against the
     /// page in `format`, then render the page whole at `opts.dpi` on the
-    /// canvas held by `self`, over a transparent backdrop for a format with
-    /// alpha.
+    /// canvas held by `self`, at the depth of `format`, over a transparent
+    /// backdrop for a format with alpha.
     fn render_canvas(
         &mut self,
         session: &RasterSession,
@@ -275,13 +372,19 @@ impl PageBuffer {
         format: PixelFormat,
         out_len: usize,
         stride: usize,
-    ) -> Result<(Bitmap<Rgb8>, PageDiagnostics), RasterError> {
+    ) -> Result<(FinishedCanvas, PageDiagnostics), RasterError> {
         let transparent = matches!(format, PixelFormat::Rgba8 | PixelFormat::GrayAlpha8);
-        if opts.depth != color::SampleDepth::Eight {
+        let depth = format.depth();
+        if opts.depth != depth {
             return Err(RasterError::InvalidOptions(
-                "a page buffer holds 8-bit pixels: render 16-bit samples with \
-                 render_page_canvas"
-                    .to_owned(),
+                if depth == SampleDepth::Sixteen {
+                    "render_gray16_into writes 16-bit samples: render 8-bit ones with \
+                     render_gray_into"
+                } else {
+                    "this page buffer method writes 8-bit pixels: render 16-bit gray with \
+                     render_gray16_into, other 16-bit samples with render_page_canvas"
+                }
+                .to_owned(),
             ));
         }
         if session.output_profile.is_some() {
@@ -299,11 +402,11 @@ impl PageBuffer {
             &geom,
             (scale, scale),
             None,
-            CanvasLayout::new(color::SampleDepth::Eight, transparent).bytes_per_px(),
+            CanvasLayout::new(crate::CanvasSamples::Rgb, depth, transparent).bytes_per_px(),
             session.max_page_bytes,
         )?;
         check_output(view.width, view.height, format, out_len, stride)?;
-        let mut params = RenderParams::new(scale);
+        let mut params = RenderParams::new(scale).with_depth(depth);
         if transparent {
             params = params.with_transparent_background();
         }
@@ -311,15 +414,22 @@ impl PageBuffer {
         params.intent = opts.intent;
         params.black_point_compensation = opts.black_point_compensation;
         params.preserve_black = opts.preserve_black;
-        let (canvas, diag) = render_page_canvas_with_geom(
-            session,
-            page_num,
-            page_id,
-            geom,
-            &params,
-            &mut self.canvas,
-        )?;
-        Ok((rgb8(canvas)?, diag))
+        params.jpeg_draft = crate::render::jpeg_draft(opts);
+        params.gray = format == PixelFormat::Gray8;
+        render_page_canvas_with_geom(session, page_num, page_id, geom, &params, &mut self.canvas)
+    }
+}
+
+/// The 16-bit RGB bitmap of `canvas`, rendered at 16 bits without an
+/// output profile.
+fn rgb16(canvas: FinishedCanvas) -> Result<Bitmap<Rgb16>, RasterError> {
+    match canvas {
+        FinishedCanvas::Rgb16(bitmap) => Ok(bitmap),
+        FinishedCanvas::Rgb8(_) => Err(RasterError::InvalidOptions(
+            "an 8-bit page where a 16-bit one was rendered".to_owned(),
+        )),
+        FinishedCanvas::Gray8(_) | FinishedCanvas::Gray16(_) => Err(crate::render::gray_output()),
+        FinishedCanvas::Cmyk8(_) | FinishedCanvas::Cmyk16(_) => Err(crate::render::cmyk_output()),
     }
 }
 
@@ -466,6 +576,126 @@ mod tests {
         for (row, want) in out.chunks(stride).zip(want.chunks(50 * 2)) {
             assert_eq!(&row[..50 * 2], want);
         }
+    }
+
+    /// A 400 × 300 pt page of lines of bars tilted by 2°, which deskew
+    /// corrects.
+    fn skewed_page() -> Vec<u8> {
+        use std::fmt::Write as _;
+        let mut content = String::from("q 0.99939 0.03490 -0.03490 0.99939 0 0 cm 0 g\n");
+        for i in 0..20 {
+            writeln!(content, "40 {} 320 5 re f", 30 + i * 11).expect("write to a String");
+        }
+        content.push('Q');
+        assemble(&[
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Type /Pages /Kids [3 0 R] /Count 1>>",
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R>>",
+            &stream(&content),
+        ])
+    }
+
+    /// A 16-bit gray page, deskewed or not, rendered twice into one buffer
+    /// at a padded stride, holds the samples of the owned 16-bit render
+    /// both times, reuses the 16-bit canvas and leaves the padding alone.
+    #[test]
+    fn gray16_into_matches_the_owned_render() {
+        const PAD: u16 = 0xA5A5;
+        let config = SessionConfig::with_policy(BackendPolicy::CpuOnly);
+        let session = open_session_from_bytes(skewed_page(), &config).unwrap();
+        let mut buffer = PageBuffer::new();
+        for deskew in [false, true] {
+            let opts = RasterOptions {
+                depth: color::SampleDepth::Sixteen,
+                deskew,
+                ..RasterOptions::new(72.0)
+            };
+            let want = crate::render_page_gray(&session, 1, &opts).unwrap();
+            let crate::Pixels::U16(want_px) = &want.pixels else {
+                panic!("a 16-bit page");
+            };
+            assert_eq!(want.skew.is_some(), deskew, "deskew {deskew}");
+            let (w, h) = (want.width as usize, want.height as usize);
+            let stride = w + 3;
+            let mut canvas = None;
+            for pass in 0..2 {
+                let mut out = vec![PAD; stride * h];
+                let info = buffer
+                    .render_gray16_into(&session, 1, &opts, &mut out, stride)
+                    .unwrap();
+                assert_eq!(info.format, PixelFormat::Gray16);
+                assert_eq!((info.width, info.height), (want.width, want.height));
+                assert_eq!(info.skew, want.skew, "deskew {deskew}, pass {pass}");
+                for (row, want) in out.chunks(stride).zip(want_px.chunks(w)) {
+                    assert_eq!(&row[..w], want, "deskew {deskew}, pass {pass}");
+                    assert!(row[w..].iter().all(|&s| s == PAD), "padding written");
+                }
+                let data = buffer.canvas.rgb16.data.as_ptr();
+                assert!(buffer.canvas.rgb16.data.capacity() >= w * h * 3);
+                if let Some(first) = canvas.replace(data) {
+                    assert_eq!(data, first, "deskew {deskew}: 16-bit canvas reused");
+                }
+            }
+        }
+    }
+
+    /// Each depth has its own method: an 8-bit method refuses 16-bit
+    /// options and the 16-bit method 8-bit ones, before drawing.
+    #[test]
+    fn a_method_refuses_the_other_depth() {
+        let config = SessionConfig::with_policy(BackendPolicy::CpuOnly);
+        let session = open_session_from_bytes(skewed_page(), &config).unwrap();
+        let eight = RasterOptions::new(72.0);
+        let sixteen = RasterOptions {
+            depth: color::SampleDepth::Sixteen,
+            ..RasterOptions::new(72.0)
+        };
+        let mut buffer = PageBuffer::new();
+        let mut wide = vec![7u16; 400 * 300];
+        let refused = buffer.render_gray16_into(&session, 1, &eight, &mut wide, 400);
+        assert!(
+            matches!(&refused, Err(RasterError::InvalidOptions(m)) if m.contains("render_gray_into")),
+            "{refused:?}"
+        );
+        assert!(wide.iter().all(|&s| s == 7), "out untouched");
+        let mut out = vec![0u8; 400 * 300 * 4];
+        let refused = buffer.render_gray_into(&session, 1, &sixteen, &mut out, 400);
+        assert!(
+            matches!(&refused, Err(RasterError::InvalidOptions(m)) if m.contains("render_gray16_into")),
+            "{refused:?}"
+        );
+        assert!(matches!(
+            buffer.render_rgba_into(&session, 1, &sixteen, &mut out, 1600),
+            Err(RasterError::InvalidOptions(_))
+        ));
+    }
+
+    /// The output buffer errors of the 16-bit method count bytes: a stride
+    /// of `width - 1` samples and a buffer one sample short.
+    #[test]
+    fn gray16_output_errors_count_bytes() {
+        let config = SessionConfig::with_policy(BackendPolicy::CpuOnly);
+        let session = open_session_from_bytes(skewed_page(), &config).unwrap();
+        let opts = RasterOptions {
+            depth: color::SampleDepth::Sixteen,
+            ..RasterOptions::new(72.0)
+        };
+        let mut buffer = PageBuffer::new();
+        let mut out = vec![0u16; 400 * 300];
+        assert!(matches!(
+            buffer.render_gray16_into(&session, 1, &opts, &mut out, 399),
+            Err(RasterError::OutputStrideTooSmall {
+                stride: 798,
+                row_bytes: 800
+            })
+        ));
+        assert!(matches!(
+            buffer.render_gray16_into(&session, 1, &opts, &mut out[1..], 400),
+            Err(RasterError::OutputBufferTooSmall {
+                len: 239_998,
+                needed: 240_000
+            })
+        ));
     }
 
     #[test]

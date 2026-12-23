@@ -18,8 +18,8 @@
 # documents of tests/bench/instructions.py, generated from files committed
 # to the repository (hinted TrueType text, vector paths with dashes and
 # shadings, a transparency group, DCT, JPX and soft-masked Flate images,
-# CMYK fills).  The first 10 pages of each are rendered twice, RGB at
-# 150 dpi and gray at 300 dpi.
+# CMYK fills).  The first 10 pages of each are rendered three times: RGB
+# at 150 dpi, gray at 300 dpi, and RGB at 150 dpi written as PNG.
 #
 # PGO_REQUIRE_BOLT=1 makes a missing llvm-bolt or a failed BOLT step an
 # error; otherwise either leaves the PGO-only binary.
@@ -109,7 +109,8 @@ train() {
     for pdf in "${TRAINING_PDFS[@]}"; do
         i=$((i + 1))
         if ! "$1" "$pdf" "$TRAIN_OUTDIR/$i-rgb" -f 1 -l 10 >/dev/null \
-            || ! "$1" "$pdf" "$TRAIN_OUTDIR/$i-gray" -f 1 -l 10 --gray -r 300 >/dev/null; then
+            || ! "$1" "$pdf" "$TRAIN_OUTDIR/$i-gray" -f 1 -l 10 --gray -r 300 >/dev/null \
+            || ! "$1" "$pdf" "$TRAIN_OUTDIR/$i-png" -f 1 -l 10 --png >/dev/null; then
             echo "error: the training run of $1 on $pdf failed." >&2
             return 1
         fi

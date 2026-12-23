@@ -63,6 +63,7 @@ use super::canvas::{CanvasGroup, CanvasKind, PageCanvas};
 use super::depth::CanvasSample;
 use super::pixel_rect::PixelRect;
 use super::space_convert::{self, CanvasSpace, InkColour, SpaceConversion};
+use super::target::{LazyBackdrop, PaintTarget};
 use super::{PageRenderer, SharedInkMap, ink_map, page_ink_map};
 use crate::renderer::color::PROCESS_CHANNELS;
 use crate::resources::{ColorSpace, GroupSpace, RgbGroupSpace};
@@ -132,27 +133,26 @@ pub(super) struct GroupTarget {
     profile: Option<ObjectId>,
 }
 
-/// The parent's state a group painted on a canvas of another space keeps
-/// aside while its content executes.
+/// The parent's paint target, which a group painted on a canvas of another
+/// space keeps aside while its content executes.
 pub(super) struct SwitchedParent {
-    /// The parent's canvas.
-    canvas: PageCanvas,
-    /// The parent's working space.
-    space: WorkingSpace,
-    /// The parent's ink setup.
-    ink: InkSetup,
-    /// The parent's ink map, when the group's canvas holds spot slots of
-    /// its own.
-    ink_map: Option<SharedInkMap>,
+    /// The parent's target.
+    target: PaintTarget,
+    /// Whether the group's canvas holds spot slots of its own, in an ink
+    /// map not shared with the parent.
+    own_ink_map: bool,
 }
 
 impl<'doc> PageRenderer<'doc> {
     /// The space the current canvas holds its colours in.
     pub(super) fn canvas_space(&self) -> CanvasSpace {
-        match (self.canvas.kind().is_ink(), &self.ink.separator) {
+        match (
+            self.target.canvas.kind().is_ink(),
+            &self.target.ink.separator,
+        ) {
             (true, Separator::Additive(space)) => CanvasSpace::AdditiveInk(space.clone()),
             (true, _) => CanvasSpace::Ink,
-            (false, _) => CanvasSpace::Rgb(self.space),
+            (false, _) => CanvasSpace::Rgb(self.target.space),
         }
     }
 
@@ -166,16 +166,17 @@ impl<'doc> PageRenderer<'doc> {
         bbox: Option<[f64; 4]>,
     ) -> (Option<CanvasGroup>, GroupTarget) {
         let target = self.group_target(tg.space);
+        // A group is opened over an RGB canvas, never a gray one.
+        if !self.promote_to_rgb() {
+            return (None, target);
+        }
         let group = self.group_params(bbox, tg).and_then(|params| {
             let clip = self.gstate.current().clip.clone_shared();
             if target.space != self.canvas_space() {
                 return self.begin_group_in(&target, &clip, params);
             }
             let bitmap = self.group_bitmap()?;
-            Some(
-                self.canvas
-                    .begin_group(self.group.backdrop.as_deref(), &clip, params, bitmap),
-            )
+            Some(self.target.canvas.begin_group(&clip, params, bitmap))
         });
         (group, target)
     }
@@ -190,10 +191,30 @@ impl<'doc> PageRenderer<'doc> {
     ) -> Option<SwitchedParent> {
         self.canvas_swaps += 1;
         if target.space == self.canvas_space() {
-            self.canvas.swap_group(group);
+            self.target.canvas.swap_group(group);
             None
         } else {
             Some(self.enter_group_in(group, target))
+        }
+    }
+
+    /// The backdrop of `group`, a non-isolated group entered in the space of
+    /// its parent, whose bitmap is the parent's canvas: that canvas moves
+    /// into the backdrop, which copies from it when first read, until
+    /// [`Self::release_parent`] gives it back.
+    pub(super) fn hold_parent_as_backdrop(&self, group: &mut CanvasGroup) -> Rc<LazyBackdrop> {
+        Rc::new(LazyBackdrop::pending(
+            group.take_bitmap(),
+            self.target.group.backdrop.clone(),
+            group.region(),
+        ))
+    }
+
+    /// Give `group` back the parent's canvas `backdrop` holds (see
+    /// [`Self::hold_parent_as_backdrop`]).
+    pub(super) fn release_parent(group: &mut CanvasGroup, backdrop: &LazyBackdrop) {
+        if let Some(parent) = backdrop.release() {
+            group.put_bitmap(parent);
         }
     }
 
@@ -212,7 +233,7 @@ impl<'doc> PageRenderer<'doc> {
         if let Some(parent) = switched {
             return self.leave_group_in(group, parent);
         }
-        self.canvas.swap_group(&mut group);
+        self.target.canvas.swap_group(&mut group);
         if target.gray {
             self.reduce_group_to_gray(&mut group);
         }
@@ -243,7 +264,7 @@ impl<'doc> PageRenderer<'doc> {
     pub(super) fn gray_reduction(&self) -> Rc<GrayReduction> {
         Rc::new(GrayReduction {
             space: self.canvas_space(),
-            ink_map: Rc::clone(&self.ink_map),
+            ink_map: Rc::clone(&self.target.ink_map),
         })
     }
 
@@ -260,9 +281,9 @@ impl<'doc> PageRenderer<'doc> {
                 if let Some(group) = self.group_rgb(rgb) {
                     CanvasSpace::AdditiveInk(AdditiveRgb::Group(group))
                 } else {
-                    self.diag.approximated_group_spaces.record(s);
+                    self.page.diag.approximated_group_spaces.record(s);
                     match parent {
-                        CanvasSpace::Ink => CanvasSpace::Rgb(self.space),
+                        CanvasSpace::Ink => CanvasSpace::Rgb(self.target.space),
                         _ => parent.clone(),
                     }
                 }
@@ -278,14 +299,15 @@ impl<'doc> PageRenderer<'doc> {
         let profile = match (space, &parent) {
             (Some(s @ GroupSpace::Cmyk { profile: Some(id) }), CanvasSpace::Rgb(working)) => {
                 let separates =
-                    GroupInk::load(self.resources.doc(), id, self.group_press(*working)).is_some();
+                    GroupInk::load(self.stream.resources.doc(), id, self.group_press(*working))
+                        .is_some();
                 if !separates {
-                    self.diag.approximated_group_spaces.record(s);
+                    self.page.diag.approximated_group_spaces.record(s);
                 }
                 separates.then_some(id)
             }
             (Some(s @ GroupSpace::Cmyk { profile: Some(_) }), CanvasSpace::AdditiveInk(_)) => {
-                self.diag.approximated_group_spaces.record(s);
+                self.page.diag.approximated_group_spaces.record(s);
                 None
             }
             _ => None,
@@ -300,11 +322,11 @@ impl<'doc> PageRenderer<'doc> {
     /// The conversions of the group space `space` to and from the working
     /// space in effect, built once per page.
     fn group_rgb(&mut self, space: RgbGroupSpace) -> Option<Arc<GroupRgb>> {
-        let key = (space, self.space);
+        let key = (space, self.target.space);
         if let Some((_, group)) = self.group_rgb.iter().find(|(k, _)| *k == key) {
             return group.clone();
         }
-        let group = GroupRgb::load(self.resources.doc(), space, self.space);
+        let group = GroupRgb::load(self.stream.resources.doc(), space, self.target.space);
         self.group_rgb.push((key, group.clone()));
         group
     }
@@ -312,8 +334,8 @@ impl<'doc> PageRenderer<'doc> {
     /// `space` with a device RGB space replaced by the default RGB space
     /// of the resources in effect, when they name one.
     fn resolve_group_space(&self, space: GroupSpace) -> GroupSpace {
-        space.with_default_rgb(self.resources.doc(), || {
-            self.resources.device_space(ColorSpace::DeviceRgb)
+        space.with_default_rgb(self.stream.resources.doc(), || {
+            self.stream.resources.device_space(ColorSpace::DeviceRgb)
         })
     }
 
@@ -321,7 +343,7 @@ impl<'doc> PageRenderer<'doc> {
     /// transparency group, from the pool or fresh; `None`, with the render
     /// stopped, when the allocator refuses a fresh one.
     pub(super) fn group_bitmap_of(&mut self, kind: CanvasKind) -> Option<PageCanvas> {
-        let dims = self.canvas.dims();
+        let dims = self.target.canvas.dims();
         self.group_pool
             .iter()
             .rposition(|b| b.kind() == kind && b.dims() == dims)
@@ -331,11 +353,7 @@ impl<'doc> PageRenderer<'doc> {
 
     /// The canvas kind of `space` at the current canvas's depth.
     const fn kind_of(&self, space: &CanvasSpace) -> CanvasKind {
-        let depth = self.canvas.kind().depth();
-        match space {
-            CanvasSpace::Ink | CanvasSpace::AdditiveInk(_) => CanvasKind::ink(depth),
-            CanvasSpace::Rgb(_) => CanvasKind::rgb(depth),
-        }
+        CanvasKind::of(space.samples(), self.target.canvas.kind().depth())
     }
 
     /// The ink setup and working space of a canvas opened for `target`
@@ -347,7 +365,7 @@ impl<'doc> PageRenderer<'doc> {
         match (&target.space, self.canvas_space()) {
             (CanvasSpace::Ink, CanvasSpace::Rgb(working)) => {
                 let group = target.profile.and_then(|id| {
-                    GroupInk::load(self.resources.doc(), id, self.group_press(working))
+                    GroupInk::load(self.stream.resources.doc(), id, self.group_press(working))
                 });
                 let (separator, space) = group
                     .map_or((Separator::Model, WorkingSpace::Srgb), |g| {
@@ -368,7 +386,7 @@ impl<'doc> PageRenderer<'doc> {
                 },
                 WorkingSpace::Srgb,
             ),
-            (CanvasSpace::Ink, CanvasSpace::Ink) => (self.ink.clone(), self.space),
+            (CanvasSpace::Ink, CanvasSpace::Ink) => (self.target.ink.clone(), self.target.space),
             (CanvasSpace::AdditiveInk(space), CanvasSpace::Rgb(_)) => (
                 InkSetup {
                     overprint: false,
@@ -380,11 +398,11 @@ impl<'doc> PageRenderer<'doc> {
             (CanvasSpace::AdditiveInk(space), _) => {
                 let ink = InkSetup {
                     separator: Separator::Additive(space.clone()),
-                    ..self.ink.clone()
+                    ..self.target.ink.clone()
                 };
                 (ink, space.working())
             }
-            (CanvasSpace::Rgb(space), _) => (self.ink.clone(), *space),
+            (CanvasSpace::Rgb(space), _) => (self.target.ink.clone(), *space),
         }
     }
 
@@ -399,8 +417,8 @@ impl<'doc> PageRenderer<'doc> {
     /// working space and intent in effect.
     fn ink_colour(&self) -> InkColour<'doc> {
         InkColour::of(
-            &self.ink.separator,
-            self.resources.doc(),
+            &self.target.ink.separator,
+            self.stream.resources.doc(),
             self.colour_target(),
         )
     }
@@ -418,7 +436,7 @@ impl<'doc> PageRenderer<'doc> {
         let bitmap = self.group_bitmap_of(self.kind_of(&target.space))?;
         let (ink, _) = self.setup_of(target);
         let colour = self.ink_colour();
-        let map = Rc::clone(&self.ink_map);
+        let map = Rc::clone(&self.target.ink_map);
         let map = map.borrow();
         let spots = map.luts();
         let conversion = SpaceConversion {
@@ -429,8 +447,9 @@ impl<'doc> PageRenderer<'doc> {
             spots: &spots,
             ink: &colour,
         };
-        Some(self.canvas.begin_converted_group(
-            self.group.backdrop.as_deref(),
+        let under = self.target.group.backdrop.as_ref().map(|b| b.get());
+        Some(self.target.canvas.begin_converted_group(
+            under.as_deref(),
             clip,
             params,
             bitmap,
@@ -444,20 +463,29 @@ impl<'doc> PageRenderer<'doc> {
     /// inherited colours convert for the group's canvas.
     fn enter_group_in(&mut self, group: &mut CanvasGroup, target: &GroupTarget) -> SwitchedParent {
         let (ink, working) = self.setup_of(target);
-        let ink_map = ink.separator.group_ink().is_some().then(|| {
-            let depth = self.canvas.kind().depth();
-            let map = ink_map::InkMap::new(depth, ink.separator.clone());
-            std::mem::replace(&mut self.ink_map, Rc::new(RefCell::new(map)))
-        });
-        let canvas = std::mem::replace(&mut self.canvas, group.take_bitmap());
-        let parent = SwitchedParent {
-            canvas,
-            space: std::mem::replace(&mut self.space, working),
-            ink: std::mem::replace(&mut self.ink, ink),
-            ink_map,
+        let own_ink_map = ink.separator.group_ink().is_some();
+        let ink_map = if own_ink_map {
+            let depth = self.target.canvas.kind().depth();
+            Rc::new(RefCell::new(ink_map::InkMap::new(
+                depth,
+                ink.separator.clone(),
+            )))
+        } else {
+            Rc::clone(&self.target.ink_map)
         };
+        let enclosing = self.target.group.clone();
+        let parent = self.replace_target(PaintTarget {
+            canvas: group.take_bitmap(),
+            space: working,
+            ink,
+            ink_map,
+            group: enclosing,
+        });
         self.reconvert_colours(|_| true);
-        parent
+        SwitchedParent {
+            target: parent,
+            own_ink_map,
+        }
     }
 
     /// Return to the parent's canvas set aside by [`Self::enter_group_in`]
@@ -471,24 +499,22 @@ impl<'doc> PageRenderer<'doc> {
         parent: SwitchedParent,
     ) -> Option<CanvasGroup> {
         let from = self.canvas_space();
-        let painted = std::mem::replace(&mut self.canvas, parent.canvas);
-        self.space = parent.space;
-        let source = std::mem::replace(&mut self.ink, parent.ink);
-        let own_map = parent
-            .ink_map
-            .map(|map| std::mem::replace(&mut self.ink_map, map));
-        let spots = own_map.clone().unwrap_or_else(|| Rc::clone(&self.ink_map));
+        let PaintTarget {
+            canvas: painted,
+            ink: source,
+            ink_map: spots,
+            ..
+        } = self.replace_target(parent.target);
         let mut group = group;
-        let mut converted = self.group_bitmap_of(self.canvas.kind());
+        let mut converted = self.group_bitmap_of(self.target.canvas.kind());
         if let Some(converted) = &mut converted
             && let Some(region) = group_rect(&group)
         {
             self.convert_canvas(&painted, converted, region, (from.clone(), &source, &spots));
         }
-        drop(spots);
-        if let Some(map) = own_map {
-            let unslotted = page_ink_map(map).into_unslotted();
-            self.ink_map.borrow_mut().note_unslotted(unslotted);
+        if parent.own_ink_map {
+            let unslotted = page_ink_map(spots).into_unslotted();
+            self.target.ink_map.borrow_mut().note_unslotted(unslotted);
         }
         let Some(converted) = converted else {
             group.put_bitmap(painted);
@@ -498,7 +524,7 @@ impl<'doc> PageRenderer<'doc> {
         group.put_bitmap(painted);
         let (rehomed, cleared) = group.rehome(converted);
         self.group_pool.push(cleared);
-        if self.canvas.kind().is_ink() {
+        if self.target.canvas.kind().is_ink() {
             let channels = if from.has_spots() {
                 ChannelMask::ALL
             } else {
@@ -517,7 +543,7 @@ impl<'doc> PageRenderer<'doc> {
         let region = group_rect(group);
         let separator = self.separator(true);
         let colour = self.ink_colour();
-        let map = Rc::clone(&self.ink_map);
+        let map = Rc::clone(&self.target.ink_map);
         let map = map.borrow();
         let spots = map.luts();
         let conversion = SpaceConversion {
@@ -550,7 +576,7 @@ impl<'doc> PageRenderer<'doc> {
         let separator = self.separator(false);
         let colour = InkColour::of(
             &source.separator,
-            self.resources.doc(),
+            self.stream.resources.doc(),
             self.colour_target(),
         );
         let map = map.borrow();

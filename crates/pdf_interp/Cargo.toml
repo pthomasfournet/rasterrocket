@@ -30,6 +30,8 @@ cache            = ["dep:gpu", "gpu/cache"]
 vulkan           = ["dep:gpu", "gpu/vulkan"]
 # Direct3D 12 compute backend (Windows only; inert elsewhere).
 d3d12            = ["dep:gpu", "gpu/d3d12"]
+# The CUDA page device (the device page raster on CUDA).
+cuda             = ["dep:gpu", "gpu/cuda"]
 # Noto fallback faces for Greek, Cyrillic, Hebrew, Arabic, Devanagari, Thai,
 # Bengali, Tamil, Armenian, Georgian, Ethiopic and symbols compiled into the
 # binary (fonts/noto/, ~0.75 MB), drawn when no installed face covers a
@@ -51,7 +53,9 @@ zune-jpeg = { workspace = true }
 zune-core = "0.5.1"
 # JBIG2: a local fork of hayro-jbig2 (crates/jbig2).
 hayro-jbig2 = { path = "../jbig2", default-features = false, features = ["std"] }
-moxcms = { version = "0.9.3", features = ["options"] }
+# Pinned exactly: a release of the converter can change output samples, so
+# the version moves only by a deliberate edit, recorded as a pixel change.
+moxcms = { version = "=0.9.3", features = ["options"] }
 # Bidirectional text (UAX #9) and mirrored glyphs for synthesised appearances.
 unicode-bidi = "0.3.18"
 unicode-bidi-mirroring = "0.4.0"

@@ -15,11 +15,12 @@ unless the entry says otherwise.
   newer crates.io releases and RustSec advisories after that base. Bring
   wanted upstream changes over by hand and update `UPSTREAM.toml`.
 
-- `Cargo.toml`: `rust-version` is inherited from the workspace (1.100), so
-  every crate of the repository builds with the same minimum toolchain;
-  the other workspace-inherited fields are resolved to values; `publish =
-  false`; the `image` integration is no longer a default feature (the test
-  suite enables it with `--features image`).
+- `Cargo.toml`: `rust-version` is upstream's, 1.92, so clippy's MSRV-gated
+  lints judge upstream's code by the toolchain it was written for (the
+  repository's own crates declare 1.100); the other workspace-inherited
+  fields are resolved to values; `publish = false`; the `image` integration
+  is no longer a default feature (the test suite enables it with `--features
+  image`).
 
 - `LICENSE-APACHE`, `LICENSE-MIT`: upstream's symlinks to its repository
   root replaced by the files themselves.
@@ -101,7 +102,8 @@ byte-identical on the benchmark images and passes the full test suite.
   into a contiguous buffer that stays in cache for all lifting steps, instead
   of running each lifting step over the whole image. Columns filter
   independently, so every sample sees the same operations in the same order.
-  Scan layer 2.13× → 1.81× OpenJPEG's time.
+  Scan layer 2.13× → 1.81× OpenJPEG's time. (Superseded by the line-based
+  IDWT below, which needs no strips.)
 - `mct::apply_inverse`: add the DC level shift of the first three components
   to the inverse-MCT results as they are stored; `apply_sign_shift` then runs
   only on the remaining components. 1.81× → 1.51×.
@@ -150,6 +152,125 @@ byte-identical on the benchmark images and passes the full test suite.
   Both stage their two 8-lane vectors per 16-sample block through
   `math::join16`.
 
+## Tier-1 decoder speed
+
+Each change keeps decoded output bit-identical: every `f32` sample of
+`decode` and every byte of `decode_u8`, in full, at a third of each side and
+in strict mode, on 1 695 codestreams extracted from the four JPX fixtures and
+431 PDFs of a scanned-book archive (up to four from each). Timings are
+`decode_u8` at full resolution on one core, baseline `-C target-cpu=x86-64`
+builds, on the 24 largest of those codestreams (17 MB, where the
+bitplane passes are about half the instructions).
+
+- `arithmetic_decoder.rs`: the probability table is padded from the 47
+  states of Table C.2 to 128 entries, the range of the context's seven-bit
+  index, and `bitplane.rs` holds 32 contexts instead of 19, indexed by the
+  label masked to that range, so neither lookup has a bounds check. The
+  padding is never reached. 45.38 G → 44.95 G user instructions (−0.9 %),
+  60.88 G → 60.35 G cycles (fewest of three runs each).
+
+- `bitplane.rs` (`Coefficient::reconstructed_scaled`), `decode.rs`
+  (`Reconstruction::store`, `store_ht`): a code-block without a region of
+  interest is reconstructed and dequantised without branches, so the rows
+  vectorise. The midpoint offset `2^(p - 1)` is built from its exponent
+  bits, the magnitude plus offset is scaled first and the sign applied last,
+  and only to a non-zero magnitude; negation commutes with the rounded sum
+  and product, so every value is the branching path's in every bit (test:
+  `bitplane::tests::scaled_reconstruction_matches_reconstruction`). A
+  code-block with a region of interest keeps the branching path. On a
+  cross-section of 72 of the codestreams (3 MB): 26.96 G → 22.81 G user
+  instructions (−15.4 %), 31.39 G → 27.76 G cycles for three passes,
+  2 356 → 2 132 ms; on the 24 largest: 44.95 G → 40.21 G (−10.5 %),
+  4 350 → 4 096 ms.
+
+## Vector operations kept inline
+
+- `j2c/mct.rs` (`into_rgb8_impl`), `j2c/mod.rs` (`shifted_u8_impl`): the
+  two eight-sample halves of each sixteen-pixel block are built by direct
+  calls rather than through `array::map` / `array::from_fn`. Those
+  closures run inside `core` functions compiled without the dispatched
+  level's target features, so `fearless_simd`'s vector operations were
+  emitted out of line, one call per addition or multiply. The operations
+  and their order are unchanged, so every byte is the same. On an
+  i7-8700K (AVX2), one core, `decode_u8` of 1 152 codestreams:
+  1.729 T → 1.645 T user cycles (−4.9 %), 2.579 T → 2.518 T
+  instructions (−2.4 %), fewest of three runs; output checksum unchanged.
+
+- `math.rs` (`to_u8`), `j2c/mct.rs` (`into_rgb8_impl`): the closures that
+  converted eight samples to bytes and inverted eight samples of each
+  component are `#[inline(always)]` functions (`to_u16`, `inverse_half`).
+  A closure is compiled without the target features of the function it is
+  inlined into, so the vector operations it called stayed out of line; the
+  previous entry's direct calls still went through one. Same operations in
+  the same order, output unchanged. Same machine and core, `decode_u8` of
+  the 1 152 codestreams once: 612.2 G → 489.3 G user cycles (−20.1 %),
+  956.9 G → 771.9 G instructions (−19.3 %), fewest of three runs.
+
+## Wavelet buffers sized once
+
+- `j2c/idwt.rs` (`apply`, `filter_2d_inner`): the two buffers the inverse
+  wavelet transform alternates between are allocated zeroed at their
+  largest decomposition's size (`vec![0.0; n]`, pages the allocator hands
+  out already zero) when they are too small, instead of reserved and then
+  grown level by level with `Vec::resize`, which wrote every new sample
+  with zero first. Each level works on a slice of its own size; the output
+  is truncated to the last level's size. Every sample a level reads is one
+  it wrote, so the output is unchanged. Same machine and core, `decode_u8`
+  of the 1 152 codestreams once: 489.2 G → 444.3 G user cycles (−9.2 %),
+  mean of three alternating runs; checksum unchanged.
+
+## Line-based IDWT
+
+- `j2c/idwt.rs` (`filter_2d_inner`, `VerticalFilter`): each level's rows are
+  interleaved and filtered horizontally from top to bottom, and the vertical
+  lifting steps run behind them as a pipeline: step `s` lifts row `r` once
+  step `s - 1` has finished the rows up to `r + 1`, so every step trails the
+  previous one by at most a row and works on rows still in cache. The level
+  was written whole by the horizontal pass, then read back and rewritten in
+  strips of 32 columns copied through a separate buffer; both the second
+  pass over memory and the strip copies (13 % of the decode's cycles) are
+  gone. Each sample sees the same operations in the same order, and the SIMD
+  and scalar columns are the same, so the output is unchanged. The 5-3R and
+  9-7I step formulas are shared by the horizontal and vertical filters
+  (`lift_53_low`, `lift_53_high`, `lift_97`). Same machine and core,
+  `decode_u8` of the 1 152 codestreams once: 444.0 G → 314.0 G user cycles
+  (−29.3 %), 770 G → 567 G instructions; checksum unchanged.
+
+## 9-7 scaling fused into the row copy
+
+- `j2c/idwt.rs` (`HorizontalFilter::filter_row`): the 9-7I filter's steps 1
+  and 2 (scaling by K and 1/K) are applied as each band row is copied into
+  the filter's padded buffers, instead of copying it and then scaling it in
+  place. The multiplications are the same, so the output is unchanged. With
+  the vertical filter now its own pipeline, the horizontal filter was the
+  `Lifting` trait's only implementation; the trait and `filter_1d` are folded
+  into `filter_row`. Same bench: 313.8 G → 304.4 G user cycles (−3.0 %),
+  checksum unchanged.
+
+## Dequantization at the CPU's SIMD width
+
+- `j2c/decode.rs` (`Reconstruction::store`, `store_ht`): the loop that
+  dequantizes a code block's coefficients into its sub-band (without a
+  region of interest) runs inside the SIMD level dispatch, so it is compiled
+  for the CPU's level and vectorizes 8 or 16 lanes wide instead of the
+  baseline's 4. The arithmetic is unchanged, so the output is too. Same
+  bench: 304.5 G → 281.9 G user cycles (−7.4 %), 561 G → 475 G
+  instructions; checksum unchanged.
+
+## Sixteen-lane lifting at the AVX-512 level
+
+- `math.rs` (`Lanes`, `f32x16`, `f32_lanes`), `j2c/idwt.rs` (`Lift`,
+  `lift_samples`): the wavelet lifting steps are written once over a `Lanes`
+  trait that `f32x8` and a new `f32x16` implement (the scalar fallback has
+  its own `f32x16`). Where sixteen `f32` lanes fill one register (the
+  AVX-512 level), each row is lifted sixteen samples at a time, then eight,
+  then one by one; elsewhere eight, then one. The columns that take the
+  scalar formula are those an eight-lane loop leaves, and the products are
+  rounded before the sum at every width, so the output is unchanged. Split
+  over two AVX2 registers, sixteen lanes were 1.1 % slower, hence the gate.
+  Same bench, Ryzen 9 9900X3D, one core: 180.9 G → 177.1 G user cycles
+  (−2.1 %); i7-8700K (AVX2) unchanged; checksum unchanged.
+
 ## Truncation report
 
 - `j2c/tile.rs`, `j2c/decode.rs`: `DecoderContext::completeness` reports,
@@ -197,6 +318,22 @@ byte-identical on the benchmark images and passes the full test suite.
   before, and the raw code-block style byte are kept.  The decoder still
   reconstructs signed components as unsigned.  Decoded output is
   unchanged.
+
+## Samples independent of the CPU and the build
+
+- `math.rs`: `mul_add`, of the vector type and of the scalar remainder, is
+  a product rounded to `f32` followed by a sum. Upstream fuses it where the
+  instruction exists: in the vector kernels at the run-time SIMD level
+  (AVX2 and up, NEON), in the scalar remainder when the build has FMA. The
+  9-7 wavelet, the irreversible component transform and the sYCC and
+  CIELAB conversions go through it, so a lossy image decoded to samples
+  that depended on the CPU and on the build's target features, by one
+  level in a few samples. **Changes output** on hosts and builds that
+  fused: by one level, in lossy images only; a build without FMA on a CPU
+  without AVX2 is unchanged. `math::level()` is the level every kernel
+  dispatches on. Tests (`src/simd_level_tests.rs`):
+  `mul_add_rounds_its_product_at_every_simd_level`,
+  `samples_are_the_same_at_every_simd_level`.
 
 ## Release tooling
 
@@ -319,7 +456,8 @@ in a comment. The rest:
   component mapping and palette columns deeper than 31 bits; ours fails an
   empty mapping when decoding, not when parsing), #2143 (the IDWT output
   moved into the component buffer).
-- Left for the rewritten wavelet and dequantisation code to settle: #1959
+- Not brought over, the wavelet and dequantisation code here being this
+  fork's own: #1959
   (one row buffer for the horizontal wavelet filter), #2041 (closures
   inlined), #2141 (vectorised coefficient reconstruction; its skip of empty
   code-blocks relies on a zeroed coefficient buffer, which this fork does not

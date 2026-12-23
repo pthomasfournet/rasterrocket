@@ -37,9 +37,11 @@ jxl        = "0.8"
 rav1d      = { path = "../rav1d", version = "1.1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 
 [features]
-default = ["av1-asm"]
-# The AV1 decoder's assembly kernels.  An x86 build then needs the nasm
-# executable; without the feature the decoder is Rust alone.
+default = []
+# The AV1 decoder's assembly kernels (x86 and 64-bit ARM), off by default:
+# about six times faster, but on a damaged picture the decoder accepts they
+# can produce samples that differ by CPU tier and from the Rust kernels.
+# An x86 build with them needs the nasm executable.
 av1-asm = ["rav1d/asm", "rav1d/asm_arm64_dotprod", "rav1d/asm_arm64_i8mm", "rav1d/asm_arm64_sve2"]
 
 [dev-dependencies]

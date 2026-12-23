@@ -24,8 +24,7 @@ use std::collections::{HashMap, HashSet};
 
 use pdf::{Dictionary, Document, Object, ObjectId};
 
-use crate::resources::dict_ext::DictExt;
-use crate::resources::{resolve_array, resolve_dict};
+use crate::resources::{DictView, resolve_array, resolve_dict};
 
 /// The use a rendering is made for, which selects the optional-content usage
 /// event (§8.11.4.4) and the annotation flags (§12.5.3) that apply.
@@ -98,10 +97,9 @@ impl OptionalContent {
     /// Resolve the default configuration of `doc` for `purpose`.
     #[must_use]
     pub fn new(doc: &Document, purpose: RenderPurpose) -> Self {
-        let properties = doc
-            .catalog()
-            .ok()
-            .and_then(|catalog| resolve_dict(doc, catalog.get(b"OCProperties")?));
+        let properties = doc.catalog().ok().and_then(|catalog| {
+            resolve_dict(doc, catalog.get(b"OCProperties")?).map(pdf::DictRef::into_owned)
+        });
         let config = properties
             .as_ref()
             .and_then(|props| resolve_dict(doc, props.get(b"D")?))
@@ -141,14 +139,18 @@ impl OptionalContent {
                     return on;
                 }
                 match doc.get_object(*id).ok().as_deref() {
-                    Some(Object::Dictionary(d)) if d.get_name(b"Type") == Some(b"OCMD") => {
+                    Some(Object::Dictionary(d))
+                        if DictView::new(doc, d).name(b"Type").as_deref() == Some(b"OCMD") =>
+                    {
                         self.membership_visible(doc, d)
                     }
                     Some(Object::Dictionary(_)) => self.resolve_group(doc, *id),
                     _ => true,
                 }
             }
-            Object::Dictionary(d) if d.get_name(b"Type") == Some(b"OCMD") => {
+            Object::Dictionary(d)
+                if DictView::new(doc, d).name(b"Type").as_deref() == Some(b"OCMD") =>
+            {
                 self.membership_visible(doc, d)
             }
             _ => true,
@@ -196,7 +198,11 @@ impl OptionalContent {
             for &c in categories {
                 let (key, state_key) = USAGE_STATES[c];
                 if let Some(state) = resolve_dict(doc, usage.get(key).unwrap_or(&Object::Null))
-                    .and_then(|d| d.get_name(state_key).map(|s| s != b"OFF"))
+                    .and_then(|d| {
+                        DictView::new(doc, &d)
+                            .name(state_key)
+                            .map(|s| *s != *b"OFF")
+                    })
                 {
                     on = state;
                 }
@@ -232,7 +238,7 @@ impl OptionalContent {
             return true;
         }
         let mut states = ids.iter().map(|&id| self.group_on(doc, id));
-        match ocmd.get_name(b"P") {
+        match DictView::new(doc, ocmd).name(b"P").as_deref() {
             Some(b"AllOn") => states.all(|on| on),
             Some(b"AnyOff") => states.any(|on| !on),
             Some(b"AllOff") => states.all(|on| !on),
@@ -315,7 +321,7 @@ impl Config {
         let usage = resolve_array(doc, d.get(b"AS"))
             .iter()
             .filter_map(|a| resolve_dict(doc, a))
-            .filter(|a| a.get_name(b"Event") == Some(purpose.event()))
+            .filter(|a| DictView::new(doc, a).name(b"Event").as_deref() == Some(purpose.event()))
             .map(|a| {
                 let groups = reference_set(doc, a.get(b"OCGs"));
                 let categories = names(doc, a.get(b"Category"))
@@ -327,7 +333,7 @@ impl Config {
             .collect();
         let intents = names(doc, d.get(b"Intent"));
         Self {
-            base_on: d.get_name(b"BaseState") != Some(b"OFF"),
+            base_on: DictView::new(doc, d).name(b"BaseState").as_deref() != Some(b"OFF"),
             on: reference_set(doc, d.get(b"ON")),
             off: reference_set(doc, d.get(b"OFF")),
             intents: if intents.is_empty() {

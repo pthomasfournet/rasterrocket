@@ -13,10 +13,10 @@
 //!
 //! Asserted, within the bounds of each profile at 8 and 16 bits
 //! ([`CMYK_TABLES`], [`CMYK_OFF_NODE`], [`RGB_TABLES`], [`GRAY`]): every
-//! case but perceptual and saturation without compensation, which are
-//! printed only: Little CMS compensates the black of a perceptual or
-//! saturation conversion into a version 4 profile regardless of `-b`, and
-//! its built-in sRGB is one, where `/UseBlackPtComp /OFF` leaves it.
+//! case.  Perceptual and saturation are compensated with
+//! `/UseBlackPtComp /OFF` too, as Little CMS compensates a perceptual or
+//! saturation conversion into a version 4 profile, its built-in sRGB and
+//! the working space alike, regardless of `-b`.
 //!
 //! Needs `transicc` (Debian/Ubuntu `liblcms2-utils`):
 //! `cargo test -p rasterrocket --test input_profile_transicc -- --ignored`.
@@ -274,8 +274,7 @@ fn delta_e00(a: &[f64], b: &[f64]) -> f64 {
 
 /// Our rendering of the patches of profile `name` (`n` components)
 /// against `transicc` under every intent at both depths, asserted within
-/// `bounds` but for the perceptual and saturation intents without
-/// compensation.
+/// `bounds`.
 fn agrees(name: &str, n: usize, (label, chart): (&str, &[Vec<f64>]), bounds: Bounds) {
     let path = profile_path(name);
     let profile = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -291,7 +290,6 @@ fn agrees(name: &str, n: usize, (label, chart): (&str, &[Vec<f64>]), bounds: Bou
         ("1", "RelativeColorimetric", false),
         ("2", "Saturation", false),
     ] {
-        let claimed = bpc || !matches!(code, "0" | "2");
         let pdf = patch_page(&profile, n, (intent, bpc), chart);
         for (depth, quantum, bound) in [
             (SampleDepth::Eight, 255.0, bounds.eight),
@@ -347,7 +345,7 @@ fn agrees(name: &str, n: usize, (label, chart): (&str, &[Vec<f64>]), bounds: Bou
                  (ours {:?}, transicc {:?})",
                 chart[worst_at], ours[worst_at], theirs[worst_at]
             );
-            if claimed && worst > bound {
+            if worst > bound {
                 failures.push(format!(
                     "{label} {intent} bpc {bpc} {depth:?}: max ΔE00 {worst:.3}"
                 ));
@@ -372,6 +370,9 @@ fn cmyk_printers_agree_with_little_cms() {
 #[ignore = "needs transicc (liblcms2-utils)"]
 fn gray_printer_agrees_with_little_cms() {
     agrees("printer-gray-v4", 1, ("lattice", &patches(1)), GRAY);
+    // A darkest colorant lighter than `L*` 50 is no black point: compensation
+    // leaves the light ink's conversion as it is.
+    agrees("light-gray-v2", 1, ("lattice", &patches(1)), GRAY);
 }
 
 #[test]

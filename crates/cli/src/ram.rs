@@ -47,6 +47,7 @@
 //! system — at which point we've already
 //! benefited from RAM-speed writes for the early pages.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -54,7 +55,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::args::Args;
+use crate::args::Config;
 use crate::render::{RenderError, write_output};
 
 /// Minimum free RAM (bytes) we insist remains after the next write. Below
@@ -117,13 +118,13 @@ pub(crate) struct SpillPolicy {
 /// Where a [`SpillPolicy`] writes pages.
 enum Targets {
     /// Every page to the user's prefix: RAM output is off.
-    Disk(String),
+    Disk(OsString),
     /// Pages to `ram`, a prefix inside the RAM directory `dir`, while they
     /// fit there, then to `disk`.
     Ram {
         dir: PathBuf,
-        ram: String,
-        disk: String,
+        ram: OsString,
+        disk: OsString,
     },
 }
 
@@ -178,12 +179,12 @@ impl SpillPolicy {
     /// output is off; otherwise the RAM prefix while pages fit in RAM (see
     /// [`verdict`]), and the disk prefix from then on.
     #[must_use]
-    pub(crate) fn next_prefix(&self) -> &str {
+    pub(crate) fn next_prefix(&self) -> &OsStr {
         self.choose().0
     }
 
     /// [`Self::next_prefix`], and whether it is the RAM prefix.
-    fn choose(&self) -> (&str, bool) {
+    fn choose(&self) -> (&OsStr, bool) {
         let (dir, ram, disk) = match &self.targets {
             Targets::Disk(prefix) => return (prefix, false),
             Targets::Ram { dir, ram, disk } => (dir, ram, disk),
@@ -210,12 +211,15 @@ impl SpillPolicy {
 
     /// Send every later page to disk, telling the user the first time why;
     /// the disk prefix.
-    fn spill(&self, reason: &str) -> &str {
+    fn spill(&self, reason: &str) -> &OsStr {
         let disk = match &self.targets {
             Targets::Disk(prefix) | Targets::Ram { disk: prefix, .. } => prefix,
         };
         if !self.spilled.swap(true, Ordering::Relaxed) {
-            note!("rrocket: {reason}; writing subsequent pages to disk with prefix {disk}");
+            note!(
+                "rrocket: {reason}; writing subsequent pages to disk with prefix {}",
+                Path::new(disk).display()
+            );
         }
         disk
     }
@@ -231,7 +235,7 @@ impl SpillPolicy {
     /// file system.
     pub(crate) fn write_page(
         &self,
-        path_of: impl Fn(&str) -> String,
+        path_of: impl Fn(&OsStr) -> PathBuf,
         mut encode: impl FnMut(BufWriter<File>) -> Result<BufWriter<File>, RenderError>,
     ) -> Result<(), RenderError> {
         let (prefix, in_ram) = self.choose();
@@ -431,17 +435,17 @@ fn read_mem_available() -> Option<u64> {
 /// types `rrocket doc.pdf out` gets the fast path; a user who types
 /// `rrocket doc.pdf ./out` or `rrocket doc.pdf /data/x` gets the
 /// path they asked for.
-fn should_use_ram(args: &Args) -> bool {
+fn should_use_ram(config: &Config) -> bool {
     // A fax document is one file written after the last page, which no
     // reader consumes during the run, and a print job writes no page
     // files: neither uses RAM (`--ram` with either is refused at
     // validation).
-    !args.faxing()
-        && !args.printing()
+    !config.flags.faxing()
+        && !config.flags.printing()
         && use_ram_for(
-            args.no_ram,
-            args.ram || args.ram_path.is_some(),
-            args.prefix(),
+            config.flags.no_ram,
+            config.flags.ram || config.flags.ram_path.is_some(),
+            config.flags.prefix(),
             Path::new(RAM_ROOT).is_dir(),
         )
 }
@@ -449,7 +453,7 @@ fn should_use_ram(args: &Args) -> bool {
 /// Pure-function form of [`should_use_ram`] for unit testing without an
 /// `Args` value. `force_ram` is `--ram` or `--ram-path`; `ram_root_present`
 /// gates the heuristic on the existence of [`RAM_ROOT`].
-fn use_ram_for(no_ram: bool, force_ram: bool, prefix: &str, ram_root_present: bool) -> bool {
+fn use_ram_for(no_ram: bool, force_ram: bool, prefix: &OsStr, ram_root_present: bool) -> bool {
     if no_ram {
         return false;
     }
@@ -460,24 +464,25 @@ fn use_ram_for(no_ram: bool, force_ram: bool, prefix: &str, ram_root_present: bo
         return false;
     }
     // Bare stem: non-empty, doesn't start with '.', no path separators.
-    !prefix.is_empty()
-        && !prefix.starts_with('.')
-        && !prefix.contains(std::path::MAIN_SEPARATOR)
-        && !prefix.contains('/')
+    let bytes = prefix.as_encoded_bytes();
+    bytes.first().is_some_and(|&first| first != b'.')
+        && !bytes
+            .iter()
+            .any(|&b| std::path::is_separator(char::from(b)))
 }
 
 /// Apply the RAM/disk policy: when [`should_use_ram`] returns true, create a
-/// RAM directory and rewrite `args.output_prefix` to live inside it.
-/// Always returns a [`SpillPolicy`]; when on disk it passes the prefix
-/// through.  Where available memory cannot be read, the heuristic writes
+/// RAM directory whose files take the stem of the output prefix, the
+/// [`SpillPolicy`] naming the prefix of each page; on disk the policy
+/// passes the prefix through.  Where available memory cannot be read, the heuristic writes
 /// to disk and an explicit `--ram` or `--ram-path` is refused, since pages
 /// could not be spilled before memory ran out.
 ///
 /// # Errors
 /// The directory cannot be created (see [`create_ram_dir`]), or RAM output
 /// was requested where available memory cannot be read.
-pub(crate) fn redirect_to_ram(args: &mut Args) -> std::io::Result<(RamDirGuard, SpillPolicy)> {
-    let original_prefix = args.prefix().to_owned();
+pub(crate) fn redirect_to_ram(config: &Config) -> std::io::Result<(RamDirGuard, SpillPolicy)> {
+    let original_prefix = config.flags.prefix().to_os_string();
     let passthrough = |prefix| {
         (
             RamDirGuard { dir: None },
@@ -485,11 +490,11 @@ pub(crate) fn redirect_to_ram(args: &mut Args) -> std::io::Result<(RamDirGuard, 
         )
     };
 
-    if !should_use_ram(args) {
+    if !should_use_ram(config) {
         return Ok(passthrough(original_prefix));
     }
     if available_memory().is_none() {
-        if args.ram || args.ram_path.is_some() {
+        if config.flags.ram || config.flags.ram_path.is_some() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "RAM output needs the system's available memory, which cannot be read \
@@ -499,7 +504,7 @@ pub(crate) fn redirect_to_ram(args: &mut Args) -> std::io::Result<(RamDirGuard, 
         return Ok(passthrough(original_prefix));
     }
 
-    let dir = create_ram_dir(args.ram_path.as_deref().map(Path::new), Path::new(RAM_ROOT))?;
+    let dir = create_ram_dir(config.flags.ram_path.as_deref(), Path::new(RAM_ROOT))?;
     let guard = RamDirGuard {
         dir: Some(dir.clone()),
     };
@@ -508,10 +513,9 @@ pub(crate) fn redirect_to_ram(args: &mut Args) -> std::io::Result<(RamDirGuard, 
     // a prefix with no file name ("/", "") falls back to "out".
     let stem = Path::new(&original_prefix)
         .file_name()
-        .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or("out");
-    let ram_prefix = dir.join(stem).to_string_lossy().into_owned();
+        .unwrap_or_else(|| OsStr::new("out"));
+    let ram_prefix = dir.join(stem).into_os_string();
 
     note!(
         "rrocket: writing to RAM at {} (auto-removed on exit; use --no-ram to write to disk)",
@@ -524,7 +528,6 @@ pub(crate) fn redirect_to_ram(args: &mut Args) -> std::io::Result<(RamDirGuard, 
         )
     })?;
 
-    args.output_prefix = Some(ram_prefix.clone());
     Ok((
         guard,
         SpillPolicy::new(Targets::Ram {
@@ -766,8 +769,8 @@ mod tests {
         fs::create_dir(&disk).unwrap();
         let policy = SpillPolicy::new(Targets::Ram {
             dir: ram.clone(),
-            ram: ram.join("p").to_string_lossy().into_owned(),
-            disk: disk.join("p").to_string_lossy().into_owned(),
+            ram: ram.join("p").into_os_string(),
+            disk: disk.join("p").into_os_string(),
         });
         *policy.probe.lock().unwrap() = Probe {
             last_read: Some(Instant::now()),
@@ -781,7 +784,13 @@ mod tests {
                 Ok(out)
             }
         };
-        let path_of = |n| move |prefix: &str| format!("{prefix}-{n}");
+        let path_of = |n| {
+            move |prefix: &OsStr| {
+                let mut path = prefix.to_os_string();
+                path.push(format!("-{n}"));
+                PathBuf::from(path)
+            }
+        };
         let one_thread = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()
@@ -820,15 +829,21 @@ mod tests {
         fs::create_dir(&disk).unwrap();
         let policy = SpillPolicy::new(Targets::Ram {
             dir: ram.clone(),
-            ram: ram.join("p").to_string_lossy().into_owned(),
-            disk: disk.join("p").to_string_lossy().into_owned(),
+            ram: ram.join("p").into_os_string(),
+            disk: disk.join("p").into_os_string(),
         });
         *policy.probe.lock().unwrap() = Probe {
             last_read: Some(Instant::now()),
             available: Some(u64::MAX),
             free_space: None,
         };
-        let path_of = |n| move |prefix: &str| format!("{prefix}-{n}");
+        let path_of = |n| {
+            move |prefix: &OsStr| {
+                let mut path = prefix.to_os_string();
+                path.push(format!("-{n}"));
+                PathBuf::from(path)
+            }
+        };
         let other = policy.write_page(path_of(1), |_| {
             Err(RenderError::Io(std::io::Error::other("encoder failed")))
         });
@@ -884,18 +899,18 @@ mod tests {
 
     #[test]
     fn heuristic_bare_stem_uses_ram() {
-        assert!(use_ram_for(false, false, "out", true));
-        assert!(use_ram_for(false, false, "p", true));
-        assert!(use_ram_for(false, false, "page", true));
+        assert!(use_ram_for(false, false, OsStr::new("out"), true));
+        assert!(use_ram_for(false, false, OsStr::new("p"), true));
+        assert!(use_ram_for(false, false, OsStr::new("page"), true));
     }
 
     #[test]
     fn heuristic_path_like_prefix_uses_disk() {
-        assert!(!use_ram_for(false, false, "./out", true));
-        assert!(!use_ram_for(false, false, "../out", true));
-        assert!(!use_ram_for(false, false, "/tmp/out", true));
-        assert!(!use_ram_for(false, false, "dir/p", true));
-        assert!(!use_ram_for(false, false, ".hidden", true));
+        assert!(!use_ram_for(false, false, OsStr::new("./out"), true));
+        assert!(!use_ram_for(false, false, OsStr::new("../out"), true));
+        assert!(!use_ram_for(false, false, OsStr::new("/tmp/out"), true));
+        assert!(!use_ram_for(false, false, OsStr::new("dir/p"), true));
+        assert!(!use_ram_for(false, false, OsStr::new(".hidden"), true));
     }
 
     #[test]
@@ -904,27 +919,27 @@ mod tests {
         // accident, but every-page write would land at "-NNN.ppm" in the
         // cwd which is bizarre. Better to fall through to disk and let
         // the user see the obvious-broken behaviour.
-        assert!(!use_ram_for(false, false, "", true));
+        assert!(!use_ram_for(false, false, OsStr::new(""), true));
     }
 
     #[test]
     fn explicit_ram_flag_overrides_path_heuristic() {
         // User typed --ram with a path-like prefix: respect the flag.
-        assert!(use_ram_for(false, true, "./out", true));
-        assert!(use_ram_for(false, true, "/abs/p", true));
+        assert!(use_ram_for(false, true, OsStr::new("./out"), true));
+        assert!(use_ram_for(false, true, OsStr::new("/abs/p"), true));
     }
 
     #[test]
     fn explicit_no_ram_flag_overrides_bare_stem() {
         // User typed --no-ram with a bare stem: respect the flag.
-        assert!(!use_ram_for(true, false, "out", true));
+        assert!(!use_ram_for(true, false, OsStr::new("out"), true));
     }
 
     #[test]
     fn bare_stem_uses_disk_without_ram_root() {
         // No tmpfs mount (macOS, Windows, the BSDs): the heuristic writes where asked,
         // while an explicit --ram or --ram-path keeps its meaning.
-        assert!(!use_ram_for(false, false, "out", false));
-        assert!(use_ram_for(false, true, "out", false));
+        assert!(!use_ram_for(false, false, OsStr::new("out"), false));
+        assert!(use_ram_for(false, true, OsStr::new("out"), false));
     }
 }

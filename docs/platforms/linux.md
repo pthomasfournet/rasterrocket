@@ -9,31 +9,41 @@ Raphael iGPU, which now runs Windows. Other hardware is untested; see
 [Tested hardware](../../README.md#tested-hardware).
 
 - **CI:** each push runs the test suite on x86-64 (`ubuntu-latest`),
-  except the GPU tests, which need a device. On arm64 (`ubuntu-24.04-arm`)
+  except the GPU tests that need a device; the GPU crate's device-free
+  unit tests run. Another job compiles and lints every Linux GPU feature
+  (CUDA, nvJPEG, nvJPEG2000, NPP, VA-API, Vulkan; nothing is linked or run
+  against the CUDA or VA-API libraries) and runs the Vulkan backend's tests
+  and the GPU-page, ICC and image-cache parity tests on lavapipe, Mesa's
+  software Vulkan device. The hosted x86-64 runner's CPU varies and may
+  lack AVX-512 and `movdir64b`: the CPU-only job prints which it has and
+  runs those tiers' kernel tests only where it has them (see
+  ARCHITECTURE.md, "Key platform facts"). On arm64 (`ubuntu-24.04-arm`)
   it runs clippy and the tests of the NEON code paths; that runner is the
   only aarch64 Linux machine tested (no Raspberry Pi, Graviton or other
   arm64 server). A separate workflow
   reports line coverage of the CPU-only suites, and each release tag builds
   a PGO + BOLT x86-64 binary (`scripts/release_pgo_build.sh`), uploaded as
   a workflow artifact.
-- **CPU:** x86-64 uses AVX2, or AVX-512 when built with
-  `-C target-cpu=native` on a CPU that has it, with a scalar fallback.
+- **CPU:** x86-64 uses AVX2, or AVX-512 on a CPU that has it, selected at
+  run time, with a scalar fallback.
   aarch64 uses NEON.
 
 ## Install
 
 ```bash
-sudo apt install build-essential nasm   # the C linker and, on x86, the assembler (Debian, Ubuntu)
+sudo apt install build-essential   # the C linker (Debian, Ubuntu)
 git clone https://github.com/pthomasfournet/rasterrocket
 cd rasterrocket
 cargo build --release -p rasterrocket-cli
 ```
 
 You also need Rust 1.100 or newer, from [rustup.rs](https://rustup.rs). The
-binary is `target/release/rrocket`. `nasm` assembles the x86 kernels of the
-AV1 decoder behind AVIF comic pages; an arm64 build does not use it, and
-`--no-default-features --features bundled-fonts` builds without those
-kernels on any CPU.
+binary is `target/release/rrocket`; it runs on any CPU of the architecture.
+`RUSTFLAGS="-C target-cpu=native"` before the command ties it to the build
+host's CPU instead. `--features av1-asm` adds the assembly
+kernels of the AV1 decoder behind AVIF comic pages (about six times faster;
+a damaged picture can decode differently per CPU); on x86 they need `nasm`
+(`sudo apt install nasm`), an arm64 build assembles them with the C compiler.
 
 ## GPU
 

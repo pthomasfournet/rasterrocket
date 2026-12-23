@@ -1099,6 +1099,7 @@ dependencies = [
  "libdeflater",
  "log",
  "md-5",
+ "memchr",
  "memmap2",
  "rc4",
  "rustix",
@@ -1392,7 +1393,6 @@ dependencies = [
  "half",
  "quick-error",
  "weezl 0.1.12",
- "zune-jpeg",
 ]
 
 [[package]]

@@ -149,7 +149,9 @@ impl PageRenderer<'_> {
             return self.next_string_at(ts, bytes, after, before, em);
         }
         for (k, op) in following.ops.iter().enumerate() {
-            if ts.apply_state_op(op, |name| self.font_cache.select(&self.resources, name)) {
+            if ts.apply_state_op(op, |name| {
+                self.font_cache.select(&self.stream.resources, name)
+            }) {
                 continue;
             }
             let rest = &following.ops[k + 1..];

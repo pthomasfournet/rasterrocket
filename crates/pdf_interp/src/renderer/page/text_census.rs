@@ -146,7 +146,7 @@ impl PageRenderer<'_> {
     /// A Type 3 glyph's description paints in every mode but 3, under the
     /// fill opacity, and at any size its matrix does not collapse.
     pub(super) fn glyph_census(&self, ops: TextModeOps, type3: bool) -> Option<GlyphCensus> {
-        if self.census == Census::Uncounted {
+        if self.page.census == Census::Uncounted {
             return None;
         }
         let gs = self.gstate.current();
@@ -188,7 +188,7 @@ impl PageRenderer<'_> {
     /// Add the glyphs `census` counted to the page's.
     pub(super) const fn record_glyphs(&mut self, census: Option<GlyphCensus>) {
         if let Some(census) = census {
-            self.diag.glyphs.add(&census.counts);
+            self.page.diag.glyphs.add(&census.counts);
         }
     }
 
@@ -196,9 +196,9 @@ impl PageRenderer<'_> {
     /// through another object, a soft mask's group or a Type 3 glyph's
     /// description.
     pub(super) fn without_glyph_census<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        let census = std::mem::replace(&mut self.census, Census::Uncounted);
+        let census = std::mem::replace(&mut self.page.census, Census::Uncounted);
         let out = f(self);
-        self.census = census;
+        self.page.census = census;
         out
     }
 }

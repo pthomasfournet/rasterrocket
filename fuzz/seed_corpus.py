@@ -5,10 +5,11 @@
 
 Writes OUT_DIR/<target>/ for every target in fuzz/fuzz_targets, from:
 
-- files committed to this repository (JPEG / JPEG 2000 test images, ICC
-  profiles, comic archives and page images, test fonts, hand-written
-  content streams, CMaps and functions), synthetic camera captures and
-  synthetic PDFs whose parsing cost once grew faster than their size;
+- files committed to this repository (JPEG / JPEG 2000 test images, JBIG2
+  and CCITT test streams, ICC profiles, comic archives and page images,
+  test fonts, hand-written content streams, CMaps and functions), synthetic
+  camera captures and synthetic PDFs whose parsing cost once grew faster
+  than their size;
 - the thirteen encrypted variants of the encryption integration suite,
   produced with qpdf (skipped with a note when qpdf is absent);
 - with --pdfium, the PDFs under PDFIUM_SRC/testing/resources (BSD-3-Clause,
@@ -25,7 +26,9 @@ start-up as an ODR violation.
 
 import argparse
 import hashlib
+import json
 import pathlib
+import re
 import sys
 import tempfile
 import zlib
@@ -259,6 +262,164 @@ def jpeg2000_seeds(out: pathlib.Path) -> None:
             write(out, "fuzz_image", bytes([2, 1, 3, 15, 15, 0, 0, 0]) + data)
 
 
+JBIG2_FILE_ID = b"\x97JB2\r\n\x1a\n"
+JBIG2_PAGE_INFORMATION = 48
+JBIG2_END_OF_FILE = 51
+JBIG2_UNKNOWN_LENGTH = 0xFFFFFFFF
+# A referred-to segment count of 7 in the short form announces the long form;
+# 5 and 6 are invalid.
+JBIG2_LONG_FORM = 7
+JBIG2_SHORT_FORM_MAX = 4
+# Segment numbers up to these take one and two bytes as referred-to numbers.
+JBIG2_ONE_BYTE_REFERENCES = 256
+JBIG2_TWO_BYTE_REFERENCES = 65536
+# Page width and height, the first fields of a page information segment.
+JBIG2_PAGE_SIZE_BYTES = 8
+
+
+def jbig2_segment_header(data: bytes, at: int) -> tuple[int, int, int]:
+    """Return the end, segment type and data length of the segment header at `at`.
+
+    The layout is that of ITU-T T.88 section 7.2.  Raises `IndexError` or
+    `ValueError` on a truncated or malformed header.
+    """
+    number = int.from_bytes(data[at : at + 4], "big")
+    flags = data[at + 4]
+    pos = at + 5
+    count = data[pos] >> 5
+    if count == JBIG2_LONG_FORM:
+        count = int.from_bytes(data[pos : pos + 4], "big") & 0x1FFF_FFFF
+        pos += 4 + (count + 8) // 8
+    elif count > JBIG2_SHORT_FORM_MAX:
+        msg = f"segment {number}: referred-to segment count {count}"
+        raise ValueError(msg)
+    else:
+        pos += 1
+    if number <= JBIG2_ONE_BYTE_REFERENCES:
+        pos += count
+    elif number <= JBIG2_TWO_BYTE_REFERENCES:
+        pos += 2 * count
+    else:
+        pos += 4 * count
+    pos += 4 if flags & 0x40 else 1
+    length = int.from_bytes(data[pos : pos + 4], "big")
+    if pos + 4 > len(data):
+        raise IndexError(at)
+    return pos + 4, flags & 0x3F, length
+
+
+def jbig2_embedded(data: bytes) -> tuple[bytes, tuple[int, int] | None]:
+    """Return a JBIG2 file's segments in the embedded organisation, and its page size.
+
+    The file header is dropped; a file in the random-access organisation
+    (every segment header, then every segment's data) has each header put
+    back before its data.  The page size is the first page information
+    segment's width and height, `None` when no such segment is found.
+    """
+    if not data.startswith(JBIG2_FILE_ID):
+        msg = "not a JBIG2 file"
+        raise ValueError(msg)
+    flags = data[8]
+    start = 9 if flags & 0x02 else 13
+    if flags & 0x01:  # sequential: the segments are already in order
+        body, segments, at = data[start:], [], start
+        try:
+            while at < len(data):
+                end, kind, length = jbig2_segment_header(data, at)
+                if length == JBIG2_UNKNOWN_LENGTH:
+                    break
+                segments.append((data[at:end], kind, data[end : end + length]))
+                at = end + length
+        except (IndexError, ValueError):
+            pass  # a malformed stream is a seed all the same; its size is unknown
+    else:
+        headers, at = [], start
+        while True:
+            end, kind, length = jbig2_segment_header(data, at)
+            headers.append((data[at:end], kind, length))
+            at = end
+            if kind == JBIG2_END_OF_FILE:
+                break
+        segments = []
+        for header, kind, length in headers:
+            segments.append((header, kind, data[at : at + length]))
+            at += length
+        body = b"".join(h + d for h, _, d in segments)
+    size = next(
+        (
+            (int.from_bytes(d[0:4], "big"), int.from_bytes(d[4:8], "big"))
+            for _, kind, d in segments
+            if kind == JBIG2_PAGE_INFORMATION and len(d) >= JBIG2_PAGE_SIZE_BYTES
+        ),
+        None,
+    )
+    return body, size
+
+
+def dimension_selector(width: int, height: int) -> bytes:
+    """Return the `[width_lo, width_hi, height_lo, height_hi]` selector of a size.
+
+    The decoder targets read each side as the little-endian value plus one.
+    """
+
+    def side(n: int) -> bytes:
+        return (min(max(n, 1), 1 << 16) - 1).to_bytes(2, "little")
+
+    return side(width) + side(height)
+
+
+def jbig2_seeds(out: pathlib.Path) -> None:
+    """Write `fuzz_jbig2` seeds from the JBIG2 decoder's test files.
+
+    Selector: [width_lo, width_hi, height_lo, height_hi], then the stream in
+    the embedded organisation a PDF carries.
+    """
+    for f in committed("crates/jbig2/tests/streams/*.jbig2"):
+        body, size = jbig2_embedded(f.read_bytes())
+        write(out, "fuzz_jbig2", dimension_selector(*(size or (1, 1))) + body)
+
+
+def png_size(path: pathlib.Path) -> tuple[int, int]:
+    """Return the width and height in the IHDR chunk of the PNG `path`."""
+    head = path.read_bytes()[:24]
+    if head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+        sys.exit(f"not a PNG: {path}")
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
+# `fuzz_ccitt` encoding selectors by the encoding a stream's name gives:
+# Group 3 1-D (`K = 0`), Group 3 2-D (`K = 1`, also as an image mask) and
+# Group 4 (`K = -1`, also with `/BlackIs1`).
+CCITT_SELECTORS = (("g3_1d", (0,)), ("g3_2d", (2, 3)), ("g4", (1, 0x81)))
+
+
+def ccitt_seeds(out: pathlib.Path) -> None:
+    """Write `fuzz_ccitt` seeds from the CCITT decoder's test streams.
+
+    Selector: [encoding, width_lo, width_hi, height_lo, height_hi].  Each
+    stream's size is that of the reference image its test compares it with,
+    or the size its malformed-stream test passes; the encoding is the one
+    its name gives.
+    """
+    tests = ROOT / "crates/ccitt/tests"
+    sizes: dict[str, tuple[int, int]] = {}
+    for source in sorted(tests.glob("*.rs")):
+        text = source.read_text(encoding="utf-8")
+        for stream, ref in re.findall(r'check(?:_consumed)?\(\s*"(\w+)",\s*"(\w+)"', text):
+            sizes.setdefault(stream, png_size(tests / "references" / f"{ref}.png"))
+        for stream, w, h in re.findall(r'check_malformed\(\s*"(\w+)",\s*(\d+),\s*(\d+)', text):
+            sizes.setdefault(stream, (int(w), int(h)))
+    for f in committed("crates/ccitt/tests/streams/*.bin"):
+        if f.stem not in sizes:
+            sys.exit(f"no test gives the size of {f}")
+        selectors = next((s for key, s in CCITT_SELECTORS if key in f.stem), None)
+        if selectors is None:
+            sys.exit(f"no encoding in the name of {f}")
+        dims = dimension_selector(*sizes[f.stem])
+        for selector in selectors:
+            write(out, "fuzz_ccitt", bytes([selector]) + dims + f.read_bytes())
+
+
 # Container selector of `fuzz_comic`, by archive suffix.
 COMIC_CONTAINERS = {".cbz": 0, ".cb7": 1, ".cbt": 2, ".cbr": 3}
 
@@ -332,15 +493,28 @@ def camera_seeds(out: pathlib.Path) -> None:
 
 def font_seeds(out: pathlib.Path) -> None:
     """Write `fuzz_font` seeds.  Selector: [face_index, size]."""
-    for pattern in (
-        "crates/font/src/tests/data/*",
-        "crates/font_test_data/test_data/ttf/*",
-        "crates/font_test_data/test_data/ttc/*",
-        "crates/font_test_data/test_data/type1/*",
-    ):
-        for f in committed(pattern):
-            if f.suffix.lower() in FONT_SUFFIXES:
-                write(out, "fuzz_font", bytes([0, 24]) + f.read_bytes())
+    fonts = committed("crates/font/src/tests/data/*") + committed("tests/fixtures/fonts/*")
+    upstream = font_test_data_dir()
+    for sub in ("ttf", "ttc", "type1"):
+        found = sorted(f for f in (upstream / sub).glob("*") if f.is_file())
+        if not found:
+            sys.exit(f"no font-test-data files in {upstream / sub}")
+        fonts += found
+    for f in fonts:
+        if f.suffix.lower() in FONT_SUFFIXES:
+            write(out, "fuzz_font", bytes([0, 24]) + f.read_bytes())
+
+
+def font_test_data_dir() -> pathlib.Path:
+    """Return the `test_data` directory of the `font-test-data` crate the
+    font forks' tests depend on, as Cargo resolved it."""
+    meta = run_checked(
+        ["cargo", "metadata", "--format-version", "1", "--manifest-path", str(ROOT / "Cargo.toml")]
+    )
+    for package in json.loads(meta)["packages"]:
+        if package["name"] == "font-test-data":
+            return pathlib.Path(package["manifest_path"]).parent / "test_data"
+    sys.exit("font-test-data is not in the workspace's dependency graph")
 
 
 def filter_seeds(out: pathlib.Path) -> None:
@@ -497,6 +671,8 @@ def repo_seeds(out: pathlib.Path) -> None:
     icc_seeds(out)
     jpeg_seeds(out)
     jpeg2000_seeds(out)
+    jbig2_seeds(out)
+    ccitt_seeds(out)
     comic_seeds(out)
     camera_seeds(out)
     font_seeds(out)

@@ -72,7 +72,7 @@ fn convert_samples(
     for (k, v) in extras {
         dict.set(*k, v.clone());
     }
-    ImageColour::resolve(doc, &dict, None).convert(
+    ImageColour::resolve(crate::resources::DictView::new(doc, &dict), None).convert(
         doc,
         (ColourTarget::SRGB, color::SampleDepth::Eight),
         samples,

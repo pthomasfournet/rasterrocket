@@ -29,13 +29,13 @@ impl PageRenderer<'_> {
     /// space that replaces it (PDF §8.6.5.6), for fill operations and set
     /// the fill colour to `comps` in that space (PDF §8.6.8).
     pub(super) fn set_fill_device(&mut self, device: ColorSpace, comps: &[f64]) {
-        let space = self.resources.device_space(device);
+        let space = self.stream.resources.device_space(device);
         self.set_fill_colour(space, comps);
     }
 
     /// `G`, `RG`, `K`: the stroking counterpart of [`Self::set_fill_device`].
     pub(super) fn set_stroke_device(&mut self, device: ColorSpace, comps: &[f64]) {
-        let space = self.resources.device_space(device);
+        let space = self.stream.resources.device_space(device);
         self.set_stroke_colour(space, comps);
     }
 
@@ -71,7 +71,7 @@ impl PageRenderer<'_> {
         if replaced == intent || gs.colour_locked {
             return;
         }
-        let doc = self.resources.doc();
+        let doc = self.stream.resources.doc();
         self.reconvert_colours(|space| !space.converts_alike(doc, replaced, intent));
     }
 
@@ -117,7 +117,7 @@ impl PageRenderer<'_> {
         let device = DeviceBlack::default();
         let black = if gray { &device } else { &gs.device_black };
         let intent = own.unwrap_or(gs.colour_intent.intent);
-        self.ink.separator.for_paint(black, intent)
+        self.target.ink.separator.for_paint(black, intent)
     }
 
     /// The separator of a paint in the fill colour.

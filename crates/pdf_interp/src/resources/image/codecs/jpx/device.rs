@@ -1194,4 +1194,63 @@ mod tests {
             assert!(cpu == got, "{draw:?}: the samples differ");
         }
     }
+
+    /// Every test stream declined for a marker or structure the library's
+    /// parser refuses or fails on (the variants of [`Decline`] from
+    /// [`Decline::SopMarkers`] on) fails on the device, or decodes to
+    /// samples other than the CPU's: no such decline gives up a device
+    /// decode equal to the CPU's.  The outcome of each is printed with its
+    /// decline.  Needs a CUDA device.
+    #[cfg(feature = "gpu-validation")]
+    #[test]
+    fn every_structure_decline_fails_on_the_device() {
+        use crate::resources::image::ImageData;
+        let mut decoder = NvJpeg2kDecoder::new(0).expect("gpu-validation needs a CUDA device");
+        let mut tally = std::collections::BTreeMap::<String, usize>::new();
+        let mut equal = Vec::new();
+        for (name, bytes) in decoder_test_streams() {
+            let settings = hayro_jpeg2000::DecodeSettings::default();
+            let Ok(img) = hayro_jpeg2000::Image::new(&bytes, &settings) else {
+                continue;
+            };
+            let Ok(survey) = img.survey() else {
+                continue;
+            };
+            let wide = img.original_bit_depth() > 8;
+            let Err(why) = takes(&img, &survey, wide) else {
+                continue;
+            };
+            if why.kind() < Decline::SopMarkers.kind() {
+                continue;
+            }
+            let (w, h) = (img.width(), img.height());
+            let cpu = super::super::decode_jpx(&bytes, w, h, None, &jpx_opts(wide), None);
+            let outcome = match (device_decode(&mut decoder, img.codestream(), wide), &cpu) {
+                (Err(e), _) => e.to_string(),
+                (Ok(_), Err(_)) => "decoded; the CPU refuses it".to_owned(),
+                (Ok((dw, dh, _, data)), Ok(cpu)) => {
+                    let same = (dw, dh) == (cpu.width, cpu.height)
+                        && match (&cpu.data, &data) {
+                            (ImageData::Cpu(a), DeviceSamples::Narrow(b)) => a == b,
+                            (ImageData::Cpu16(a), DeviceSamples::Wide(b)) => a == b,
+                            _ => false,
+                        };
+                    if same {
+                        equal.push(format!("{name}: {why}"));
+                        "decoded equal to the CPU".to_owned()
+                    } else {
+                        "decoded to other samples".to_owned()
+                    }
+                }
+            };
+            eprintln!("{name}: {why}: {outcome}");
+            *tally.entry(why.to_string()).or_default() += 1;
+        }
+        eprintln!("{tally:#?}");
+        assert!(equal.is_empty(), "declined, yet equal: {equal:#?}");
+        assert!(
+            tally.len() >= 11,
+            "every structure kind is exercised: {tally:#?}"
+        );
+    }
 }

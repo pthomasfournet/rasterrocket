@@ -70,12 +70,16 @@ impl<'doc> PageRenderer<'doc> {
     /// What the page's ink canvas finishes as: CMYK for a page finished
     /// as CMYK, RGB of the page's finishing space otherwise.
     pub(super) fn ink_finish(&self) -> InkFinish<'doc> {
-        if self.ink.cmyk {
+        if self.target.ink.cmyk {
             return InkFinish::Cmyk;
         }
         let target = ColourTarget::new(ColourIntent::INITIAL, self.finish_space);
         InkFinish::Rgb {
-            colour: InkColour::of(&self.ink.separator, self.resources.doc(), target),
+            colour: InkColour::of(
+                &self.target.ink.separator,
+                self.stream.resources.doc(),
+                target,
+            ),
             space: self.finish_space,
         }
     }
@@ -139,7 +143,7 @@ impl PageCanvas {
     }
 
     /// The canvas as pixels at its depth, keeping its alpha plane: an RGB
-    /// canvas as it is; an ink canvas, its spot colourants `spots`, as
+    /// or gray canvas as it is; an ink canvas, its spot colourants `spots`, as
     /// `finish` says: its process ink with the spots folded in
     /// ([`ink_to_cmyk_row`], [`ink_to_cmyk_row16`]), or RGB, through
     /// [`ink_to_rgb_row`] or [`ink_to_rgb_row16`] for sRGB of the
@@ -163,6 +167,7 @@ impl PageCanvas {
         let cmyk = matches!(finish, InkFinish::Cmyk);
         let model = finish.is_model_srgb();
         Ok(match (self, cmyk) {
+            (Self::Gray(bitmap), _) => FinishedCanvas::Gray8(bitmap),
             (Self::Rgb(bitmap), _) => FinishedCanvas::Rgb8(bitmap),
             (Self::Rgb16(bitmap), _) => FinishedCanvas::Rgb16(bitmap),
             (Self::Ink(ink), false) => {
@@ -217,7 +222,9 @@ pub enum FinishedCanvas {
     Rgb8(Bitmap<Rgb8>),
     /// 16-bit RGB.
     Rgb16(Bitmap<Rgb16>),
-    /// 8-bit gray, 0 black: the device values of a gray output profile.
+    /// 8-bit gray, 0 black: the device values of a gray output profile,
+    /// or the gray of an sRGB page painted on a gray canvas that stayed
+    /// gray ([`PageRenderer::try_gray_in`]).
     Gray8(Bitmap<Gray8>),
     /// 16-bit gray, 0 black: the device values of a gray output profile.
     Gray16(Bitmap<Gray16>),

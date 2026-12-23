@@ -7,8 +7,8 @@ Fast PDF to image conversion, as a Rust library and CLI (`rrocket`): it rasteriz
 To render PDF pages for OCR, the library returns 8-bit grayscale pixel buffers for direct consumption by Tesseract or any other downstream consumer, with no intermediate files. Pages can also be rendered as RGB, RGBA or CMYK, at 8 or 16 bits per sample, and converted to an ICC output profile.
 
 ```toml
-# Cargo.toml — library (git dependency; see note below)
-rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket" }
+# Cargo.toml — library (git dependency on a release tag; see notes below)
+rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.5.0" }
 ```
 
 ```bash
@@ -38,6 +38,14 @@ is `--max-page-mib` / `SessionConfig::max_page_bytes`; see the
 > — that is the only supported path, and the only one that gets you
 > comic-archive input, `raster_pdf_from_bytes`, `encode_for_gcv`, and every
 > fix since 1.0.1.
+
+**Versioning.** Releases follow semantic versioning in form, but there is no
+written API stability promise yet: a minor release (2.x.0) may change or
+remove public API, and its release notes in [ROADMAP.md](ROADMAP.md#release-history)
+list every such change. Pin the dependency to a release tag, as above, and
+read the notes before moving to the next one; an unpinned git dependency
+follows `master` and can break on any commit. Patch releases (2.x.y) fix
+bugs without API changes.
 
 ## What's new in v2.5.0
 
@@ -114,7 +122,8 @@ list is in [ROADMAP.md](ROADMAP.md). Defaults stay on the CPU: every GPU
 path is opt-in.
 
 - **Colour.** Input ICC conversions run under each object's rendering
-  intent, with black-point compensation as the document asks, and agree
+  intent, with black-point compensation as the document asks (always
+  under the perceptual and saturation intents), and agree
   with an independent colour engine to its precision. Under `--output-profile`, pages
   composite in a wide (ROMM-primaries) working space at 16 bits
   (`--working-space`); `--proof` shows a page as the press its
@@ -378,6 +387,10 @@ behaviour change for library users (first item); otherwise no API change.
   - `--vulkan-device <index|name>` (or `PDF_RASTER_VULKAN_DEVICE`) picks the
     Vulkan device; equally ranked devices are chosen by memory, then PCI
     address, not enumeration order.
+  - `PDF_RASTER_CUDA_DEVICE=<ordinal|name>` picks the CUDA device of
+    `--backend cuda` (ICC transforms, the image cache and its blit) in the
+    same syntax; the nvJPEG/nvJPEG2000 decoders and NPP deskew stay on
+    device 0.
   - VA-API probes `/dev/dri/renderD*` for a JPEG-capable node instead of
     assuming `renderD128`, and lists every node when none works.
   - CUDA work runs on per-thread streams, and page and coverage downloads go
@@ -627,16 +640,16 @@ is **untested**: it is expected to work, nothing more.
 | Hardware | What runs on it |
 |---|---|
 | AMD Ryzen 9 9900X3D (Zen 5, AVX-512), Linux x86-64 (until 2026-11-18; the machine now runs Windows 11) | everything: the test suites, the AVX-512, AVX2 and scalar tiers, the benchmarks |
-| NVIDIA RTX 5070 (Blackwell, `sm_120`), same machine | CUDA 13 (nvJPEG, nvJPEG2000, ICC lookup table, NPP deskew, image cache) and Vulkan |
+| NVIDIA RTX 5070 (Blackwell, `sm_120`), same machine | CUDA 13 (nvJPEG, nvJPEG2000, ICC lookup table, NPP deskew, image cache, `--gpu-pages`) and Vulkan |
 | AMD Raphael iGPU (the 9900X3D's), same machine | Vulkan through RADV; VA-API JPEG decode (VCN 4.0, Mesa radeonsi) |
 | llvmpipe (Mesa's CPU Vulkan driver), on both Linux machines | Vulkan, including `--gpu-pages` |
 | Intel Core i7-8700K (Coffee Lake, AVX2, no AVX-512), Linux x86-64 | the AVX2 and SSE tiers, the fixture byte comparisons and timings |
-| NVIDIA RTX 2080 SUPER (Turing, `sm_75`), Linux, driver 570 for the runs in this row (the machine has had driver 620.70 and CUDA 13.5 since 2026-11-18; the only CUDA 13 run recorded on Linux is of the JPEG 2000 device tests with nvJPEG2000 0.12.0, every codestream the checks take byte-identical to the CPU), same machine | Vulkan, including `--gpu-pages`. CUDA only from a build with Ubuntu's nvcc 12.4 (ICC lookup table, nvJPEG and image cache byte-identical to the CPU; NPP deskew within 2 grey levels inside the page; up to 182 at its edge before the edge was recomputed with the CPU kernel, a fix tested on the RTX 5070 only, whose NPP 13.1 gave the same differences; no nvJPEG2000): a CUDA 13 build, the toolkit this project builds with, fails to load its kernels on driver 570 (`CUDA_ERROR_UNSUPPORTED_PTX_VERSION`; CUDA 13 needs driver 580 or later) |
+| NVIDIA RTX 2080 SUPER (Turing, `sm_75`), Linux, driver 570 for the runs in this row (the machine has had driver 620.70 and CUDA 13.5 since 2026-11-18; the only CUDA 13 run recorded on Linux is of the JPEG 2000 device tests with nvJPEG2000 0.12.0, every codestream the checks take byte-identical to the CPU), same machine | Vulkan, including `--gpu-pages`. CUDA only from a build with Ubuntu's nvcc 12.4 (ICC lookup table, nvJPEG and image cache byte-identical to the CPU; NPP deskew within 2 grey levels inside the page; up to 182 at its edge before the edge was recomputed with the CPU kernel, a fix tested on the RTX 5070 only, whose NPP 13.1 gave the same differences; no nvJPEG2000): a CUDA 13 build, the toolkit this project builds with, fails to load its kernels on driver 570 (`CUDA_ERROR_UNSUPPORTED_PTX_VERSION`; CUDA 13 needs driver 580 or later). On driver 620.70 with CUDA 13.5 (`sm_75`), the CUDA page device: the GPU crate's CUDA page suite and `gpu_page_render_parity` under `RR_GPU_PAGE_POLICY=cuda`, byte-identical to the CPU at 8 and 16 bits |
 | NVIDIA RTX 2080 SUPER, Windows, driver 621.24, same machine | CUDA 13.5 with the VS 2026 Build Tools (nvJPEG, nvJPEG2000 0.12.0, ICC lookup table, NPP deskew, image cache): the GPU suites, and every fixture page under `--backend cuda` byte-identical to the CPU but for nvJPEG2000's JPEG 2000 decodes (up to 19 levels; nvJPEG2000 differs on the RTX 5070 too, and the codestreams concerned, under the irreversible 9-7 wavelet, now decode on the CPU; that fix is verified on the RTX 5070 only) and `--deskew` (within 1 level). Vulkan from a build with the LunarG SDK 1.4.363.1: the GPU-page, image-cache and ICC suites, and every fixture page under `--backend vulkan`, `--gpu-pages` and `--gpu-devices all` byte-identical to the CPU at 8 and 16 bits. See [BSD and Windows](docs/platforms/other.md#windows) |
 | NVIDIA RTX 5070, AMD Radeon iGPU (the 9900X3D's) and WARP 1.0.22, Windows 11, on the 9900X3D machine | Direct3D 12 (`--backend d3d12`): the GPU crate's D3D12 tests and the ICC, image-cache and GPU-page parity suites on all three, and every fixture page (corpus-01 to 11, 8 and 16 bits, RGB and gray, 12 096 per variant) byte-identical to `--backend cpu` under `--backend d3d12`, with and without `--gpu-pages`, on the RTX 5070 and on the Radeon, and under `--gpu-pages --gpu-devices all` with both; WARP ran corpus-01 only. The D3D12 tests and the parity suites also ran under the debug layer on WARP and the RTX 5070, without a validation error |
-| Intel UHD 630 (the i7-8700K's), Windows, driver 31.0.101.2141 (Vulkan 1.3.215) | Vulkan: the GPU crate's Vulkan tests and the GPU-page, image-cache, ICC and teardown suites on it, and every fixture page under `--backend vulkan`, `--gpu-pages` and `--gpu-devices all` (with the RTX 2080 SUPER) byte-identical to the CPU at 8 and 16 bits; it has `shaderInt64`, so it takes the paths kernel. Its `maxStorageBufferRange` is 1 GiB, so a page whose device pixels exceed it (4 bytes a pixel at 8 bits, 8 at 16, gray included) renders on the CPU, with a warning. The TDR gate ran before the device stored whole-word pixels: its largest pages then, `corpus-09` at 950 dpi (1.0 GB at three samples a pixel) and `corpus-06` / `corpus-02` at 1200 dpi in 16 bits (0.8 GB), now exceed the limit and render on the CPU. The 26.20.100.7642 driver it had before reports Vulkan 1.1 and is listed as unusable |
+| Intel UHD 630 (the i7-8700K's), Windows, driver 31.0.101.2141 (Vulkan 1.3.215) | Vulkan: the GPU crate's Vulkan tests and the GPU-page, image-cache, ICC and teardown suites on it, and every fixture page under `--backend vulkan`, `--gpu-pages` and `--gpu-devices all` (with the RTX 2080 SUPER) byte-identical to the CPU at 8 and 16 bits; it has `shaderInt64`, so it takes the paths kernel. Its `maxStorageBufferRange` is 1 GiB, which bounds the device page of a band (3 bytes a pixel at 8 bits, 6 at 16, gray included, each row rounded up to whole words); a taller page renders on the device in bands. The TDR gate ran on its largest pages, `corpus-09` at 950 dpi (1.0 GB at three samples a pixel) and `corpus-06` / `corpus-02` at 1200 dpi in 16 bits (0.8 GB), before the device stored whole-word pixels; the packed rows the device writes now are the same size as then, not rerun. The 26.20.100.7642 driver it had before reports Vulkan 1.1 and is listed as unusable |
 | Apple A18 Pro, 8 GB, macOS 27.2 | NEON tiers, the macOS build and system fonts; Vulkan through MoltenVK 1.4.2, including `--gpu-pages` |
-| GitHub Actions runners | x86-64 Linux: the full CPU test suite; arm64 Linux: clippy and the NEON tests; macOS (Apple-silicon virtual machine, no GPU): clippy and the renderer, interpreter, library and font suites; Windows x86-64: clippy and the CPU suites listed in [BSD and Windows](docs/platforms/other.md#windows), and the Direct3D 12 tests and the GPU-page and ICC parity suites on the pinned WARP 1.0.22. No runner has a GPU |
+| GitHub Actions runners | x86-64 Linux: the full CPU test suite; arm64 Linux: clippy and the NEON tests; macOS (Apple-silicon virtual machine, no GPU): clippy and the renderer, interpreter, library and font suites; Windows x86-64: clippy and the CPU suites listed in [BSD and Windows](docs/platforms/other.md#windows), and the Direct3D 12 tests, the GPU crate's unit tests and the GPU-page and ICC parity suites on the pinned WARP 1.0.22. No runner has a GPU |
 | CUPS on the Linux machine | `--print` through an `everywhere` queue on `ippeveprinter`, a virtual IPP printer |
 | Windows 11 Pro (build 26200) on the i7-8700K machine | `--print` through GDI to Microsoft Print to PDF with `--print-file`, A4 and Letter |
 
@@ -652,7 +665,9 @@ is **untested**: it is expected to work, nothing more.
 - **NVIDIA GPUs other than the RTX 5070 and the RTX 2080 SUPER**: other
   `CUDA_ARCH` targets (see [the table](#picking-cuda_arch-for-your-gpu))
   and datacenter cards (A100, H100); on the RTX 2080 SUPER under Linux, a
-  CUDA 13 build beyond the nvJPEG2000 device tests.
+  CUDA 13 build beyond the nvJPEG2000 device tests and the CUDA page
+  device. `--gpu-pages` on several CUDA devices at once has not run (no
+  machine has two NVIDIA GPUs).
 - **Windows GPUs:** CUDA on Windows on any GPU but the RTX 2080 SUPER,
   Vulkan on any but it and the UHD 630, and Direct3D 12 on any adapter but
   the RTX 5070, the AMD Radeon iGPU and WARP. **Direct3D 12 has never run on
@@ -667,11 +682,13 @@ is **untested**: it is expected to work, nothing more.
 
 ### Support
 
-**CPU:** x86-64 (AMD and Intel) and `aarch64` (ARM, including Apple silicon). AVX2/AVX-512 on x86-64; NEON on aarch64. Build with `-C target-cpu=native` to enable AVX-512 or native NEON width. Tested on the hardware above; the platform guides list what each CI leg runs.
+**CPU:** x86-64 (AMD and Intel) and `aarch64` (ARM, including Apple silicon). AVX2/AVX-512 on x86-64, selected at run time; NEON on aarch64. The default build targets the architecture's baseline and runs on any CPU of it; `RUSTFLAGS="-C target-cpu=native"` is the opt-in for a binary tied to the build host's CPU, which lets the compiler vectorise the remaining code at the host's vector width. Tested on the hardware above; the platform guides list what each CI leg runs.
+
+**Byte identity across builds.** Output is the same bytes from a baseline build and a `target-cpu=native` build: every colour conversion, output profiles and soft proofs included, is evaluated by the project's own code, in `f64` or in integers, with no floating-point kernel chosen at run time. Across CPUs and operating systems this holds as far as the system maths library returns the same `pow` and `cbrt` results.
 
 **GPU (optional):**
-- **NVIDIA via CUDA 13** — nvJPEG2000, ICC CLUT, deskew and the image cache, plus nvJPEG, which is wired but dormant by default because the CPU decoder beats it. Under `auto`, nvJPEG2000 is dormant too: its decoder start-up costs more than it saves.  `cudarc` is pinned to the `cuda-13030` driver-API binding, so a CUDA 13.x driver is required. Tested on the RTX 5070; on the RTX 2080 SUPER from an nvcc 12.4 build under Linux and a CUDA 13.5 build under Windows (see [Tested hardware](#tested-hardware)).
-- **Cross-vendor via Vulkan compute** — whole-page rendering (`--gpu-pages`) is written for any Vulkan 1.3+ device. The device computes exact-area coverage and renders fills, strokes, text, images, forms, annotation appearances, path clips and soft masks, byte-identical to the CPU at 8 and 16 bits; transparency-group forms, blend modes other than Normal, patterns and shadings, Type 3 glyphs that run their CharProc, overprint simulation, pages composited in the wide working space (under an output profile), pages past the 128 MiB command list and pages rendered in bands (larger than `--band-mib`) stay on the CPU. On the vector and image documents measured, a GPU page usually costs less than a CPU page and a single-threaded run is faster; beside all CPU workers it is level or slower, and it loses on cheap pages such as plain text, so the defaults stay on the CPU. GPU pages are tested on an RTX 5070, an RTX 2080 SUPER, an AMD integrated GPU (RADV), an Intel UHD 630 (under Windows), an A18 Pro's GPU (MoltenVK) and llvmpipe. Untested on Intel GPUs under Linux (ANV), on M-series Macs and on datacenter GPUs. Select a device with `--vulkan-device`, or several with `--gpu-devices` (tested with an RTX 5070 and the RADV iGPU under Linux, and an RTX 2080 SUPER and the UHD 630 under Windows).  The image cache (`cache` feature) and the ICC CMYK lookup table (`gpu-icc`) run under Vulkan too; nvJPEG does not.
+- **NVIDIA via CUDA 13** — nvJPEG2000, ICC CLUT, deskew and the image cache, plus nvJPEG, which is wired but dormant by default because the CPU decoder beats it. With the `cuda` feature, `--backend cuda --gpu-pages` renders pages whole on CUDA devices (one, or several with `--gpu-devices`), from the same Slang kernels as Vulkan compiled through CUDA C++ to PTX, byte-identical to the CPU at 8 and 16 bits; tested on the RTX 5070 and the RTX 2080 SUPER under Linux, untested under Windows and on datacenter GPUs (A100, H100). Under `auto`, nvJPEG2000 is dormant too: its decoder start-up costs more than it saves.  `cudarc` is pinned to the `cuda-13030` driver-API binding, so a CUDA 13.x driver is required. Tested on the RTX 5070; on the RTX 2080 SUPER from an nvcc 12.4 build under Linux and a CUDA 13.5 build under Windows (see [Tested hardware](#tested-hardware)).
+- **Cross-vendor via Vulkan compute** — whole-page rendering (`--gpu-pages`) is written for any Vulkan 1.3+ device. The device computes exact-area coverage and renders fills, strokes, text, images, forms, annotation appearances, path clips and soft masks, byte-identical to the CPU at 8 and 16 bits; transparency-group forms, blend modes other than Normal, patterns and shadings, Type 3 glyphs that run their CharProc, overprint simulation, pages composited in the wide working space (under an output profile) and pages past the 128 MiB command list stay on the CPU; a page larger than `--band-mib` is offered to the device whole. On the vector and image documents measured, a GPU page usually costs less than a CPU page and a single-threaded run is faster; beside all CPU workers it is level or slower, and it loses on cheap pages such as plain text, so the defaults stay on the CPU. GPU pages are tested on an RTX 5070, an RTX 2080 SUPER, an AMD integrated GPU (RADV), an Intel UHD 630 (under Windows), an A18 Pro's GPU (MoltenVK) and llvmpipe. Untested on Intel GPUs under Linux (ANV), on M-series Macs and on datacenter GPUs. Select a device with `--vulkan-device`, or several with `--gpu-devices` (tested with an RTX 5070 and the RADV iGPU under Linux, and an RTX 2080 SUPER and the UHD 630 under Windows).  The image cache (`cache` feature) and the ICC CMYK lookup table (`gpu-icc`) run under Vulkan too; nvJPEG does not.
 - **Windows via Direct3D 12** — `--backend d3d12` (`BackendPolicy::ForceD3d12`, a Windows build with the `d3d12` feature) runs the ICC lookup table, the image cache and `--gpu-pages` on a Direct3D 12 adapter with shader model 6.0 or later, byte-identical to the CPU at 8 and 16 bits; `--d3d12-device` (an index, a name substring, `warp`, or WARP's listed index) picks the adapter, and `--gpu-devices all` takes every hardware adapter, never WARP. Tested on an RTX 5070, an AMD Radeon iGPU and WARP 1.0.22 (see [Tested hardware](#tested-hardware)); untested on Intel adapters. A page whose device buffers pass the 2^27 elements of a view (the 555 930 624-byte page of corpus-04 page 271 at 1200 dpi) renders on the CPU. A device removal (TDR) retires the device and the page renders on the CPU; the timeout itself is the user's to configure. Whole-process time on the RTX 5070 (`--gpu-pages`, 150 dpi, first 64 pages of each fixture, 2026-11-20) is 1.06 times Vulkan's in sum (gray output, the fastest of five runs of each fixture), and a one-page run takes 0.180 s against Vulkan's 0.186 s; on the largest page's device raster the two are level.
 - **Linux iGPU/dGPU via VA-API** — JPEG baseline decode, wired but dormant, sharing nvJPEG's disabled size gate. Tested on the AMD Raphael iGPU (VCN); untested on Intel Quick Sync and Intel Arc.
 
@@ -680,12 +697,18 @@ All GPU features fall back to CPU automatically when unavailable.  AMD/Radeon RO
 ## Build
 
 ```bash
-# CPU-only (no CUDA).  An x86 build needs the nasm assembler on PATH, for
-# the AV1 decoder's kernels (AVIF comic pages); arm64 uses the C compiler.
+# CPU-only (no CUDA).  The binary runs on any CPU of the architecture; the
+# SIMD kernels (AVX2, AVX-512) are selected at run time.
 cargo build --release -p rasterrocket-cli
 
-# Without those assembly kernels, and without nasm (AVIF decodes slower)
-cargo build --release -p rasterrocket-cli --no-default-features --features bundled-fonts
+# Tied to the build host's CPU: the compiler also vectorises the remaining
+# code for it.  The binary may not start on another CPU.
+RUSTFLAGS="-C target-cpu=native" cargo build --release -p rasterrocket-cli
+
+# With the AV1 decoder's assembly kernels (AVIF comic pages decode about six
+# times faster; a damaged picture can decode differently per CPU).  An x86
+# build needs the nasm assembler on PATH; arm64 uses the C compiler.
+cargo build --release -p rasterrocket-cli --features av1-asm
 
 # With all GPU features (CUDA 13 toolkit, NVIDIA GPU required)
 # Default CUDA_ARCH is sm_75 (Turing), which runs on every GPU CUDA 13 supports;
@@ -782,6 +805,8 @@ The `CUDA_ARCH` environment variable sets the Compute Capability the PTX kernels
 | `vulkan` | Vulkan compute backend (cross-vendor; see [Tested hardware](#tested-hardware)) for whole-page rendering (`--gpu-pages`: fills, strokes, text, images, forms, path clips and soft masks, byte-identical to the CPU), and with `cache` / `gpu-icc` for the image cache and ICC lookup table | Vulkan 1.3+ ICD. Slang shaders compiled to SPIR-V via `slangc` from the `LunarG` Vulkan SDK |
 | `d3d12` (Windows) | `BackendPolicy::ForceD3d12`: the Direct3D 12 compute backend, with `gpu-icc` for the ICC lookup table, `cache` for the device image cache and its blit kernel, and `SessionConfig::gpu_pages` / `gpu_devices` for whole pages on one or several adapters. `rrocket` forwards it (`--backend d3d12`, `--d3d12-device`) | A Direct3D 12 adapter with shader model 6.0 or later, or WARP. slangc 2026.20 and DXC 1.9.2609 at build time |
 | `bundled-fonts` (**on by default**) | Noto fallback faces for Greek, Cyrillic, Hebrew, Arabic, Devanagari, Thai, Bengali, Tamil, Armenian, Georgian, Ethiopic and symbols compiled into the binary (~0.75 MB, SIL OFL 1.1; CJK is left to installed faces), drawn for a character of a non-embedded font that no installed face covers, so a server without fonts still draws these scripts. `--no-default-features` builds without them | none |
+| `comic` (**on by default**, CLI only) | Comic-archive input (`.cbz`, `.cb7`, `.cbt`, `.cbr` with JPEG, PNG, WebP, TIFF, JPEG XL and AVIF pages). A PDF-only build, `--no-default-features --features bundled-fonts`, drops 52 of the 172 packages the default build links and refuses comic input | none |
+| `av1-asm` (CLI only) | The AV1 decoder's assembly kernels for AVIF comic pages: about six times faster, but a damaged picture can decode differently per CPU; implies `comic` | `nasm` on x86 |
 
 All GPU features fall back to CPU automatically when the runtime requirement is missing, except `--backend cuda` / `--backend vulkan` / `--backend vaapi` which fail loudly with a clear error.
 
@@ -803,13 +828,13 @@ PDF_RASTER_BACKEND=cuda rrocket input.pdf out
 PDF_RASTER_BACKEND=cuda rrocket --backend cpu input.pdf out   # uses CPU
 ```
 
-On a host with more than one Vulkan device, `--vulkan-device <index|name>` (or `PDF_RASTER_VULKAN_DEVICE`) picks one by enumeration index or by a name substring such as `5070` or `radv`; a value that matches nothing lists the available devices. See [docs/cli-reference.md](docs/cli-reference.md#backend-selection).
+On a host with more than one Vulkan device, `--vulkan-device <index|name>` (or `PDF_RASTER_VULKAN_DEVICE`) picks one by enumeration index or by a name substring such as `5070` or `radv`; a value that matches nothing lists the available devices. `PDF_RASTER_CUDA_DEVICE` does the same for the CUDA device of `--backend cuda`, by CUDA ordinal or name substring. See [docs/cli-reference.md](docs/cli-reference.md#backend-selection).
 
 The library also takes `PDF_RASTER_BACKEND=d3d12` (`BackendPolicy::ForceD3d12`): in a Windows build of `rasterrocket` with the `d3d12` feature, the session opens a Direct3D 12 adapter, and with `gpu-icc` converts ICC CMYK images on it, byte-identical to the CPU, after the same one-time exactness probe as Vulkan; with `cache` the device image cache keeps its slabs on the adapter and the blit kernel draws them there, byte-identical to the CPU; with `SessionConfig::gpu_pages` qualifying pages render whole on the adapter, or on the adapters `SessionConfig::gpu_devices` lists (`all`: every hardware adapter, never WARP, which only an explicit `warp` or its index names), byte-identical to the CPU. `SessionConfig::d3d12_device` (from `PDF_RASTER_D3D12_DEVICE` in `SessionConfig::default()`) names the adapter by index, name substring, or `warp` for the WARP software adapter; without it the discrete hardware adapter is taken first. Other policies never read it. `rrocket --backend d3d12 [--d3d12-device SELECTOR] [--gpu-pages]` selects it.  A build without the feature refuses `d3d12` with `BackendUnavailable` naming the feature, and one for another platform with the same error saying Windows only, in `rrocket` too.
 
 ### Compile cache (`sccache`) — optional
 
-`.cargo/config.toml` sets `SCCACHE_CACHE_MULTIARCH=1` so `-C target-cpu=native` builds *can* be cached, but the wrapper itself is opt-in: plain `cargo build` works without sccache.  To enable:
+`.cargo/config.toml` sets `SCCACHE_CACHE_MULTIARCH=1` so opt-in `-C target-cpu=native` builds *can* be cached, but the wrapper itself is opt-in: plain `cargo build` works without sccache.  To enable:
 
 ```bash
 # one-time: install sccache from your distribution's packages or a release
@@ -853,7 +878,8 @@ rasterrocket parses untrusted PDF and comic-archive input. Its hardening posture
   cap, a per-page bitmap byte budget and a per-image decode budget (see
   [Size limits](docs/cli-reference.md#size-limits)); decoded object streams
   are cached under a 256 MiB budget with a bounded allowance for decoding
-  evicted ones again, and a stream with neither a correct `/Length` nor a
+  evicted ones again, the undecoded bodies of parsed stream objects are kept
+  under a 128 MiB budget, and a stream with neither a correct `/Length` nor a
   terminator of its own ends before the next object, so a small file cannot claim time or memory quadratic in its size. Release builds use
   `panic = "abort"`, so a panic would end the process; the fuzz targets
   exist to keep the renderer from reaching one.
@@ -871,11 +897,12 @@ rasterrocket parses untrusted PDF and comic-archive input. Its hardening posture
   in the default build is libdeflate
   and, in the `rrocket` binary, the mimalloc allocator, both compiled from
   vendored source; AVIF comic pages are decoded by a local fork of `rav1d`,
-  Rust with hand-written assembly kernels (the `av1-asm` feature, on by
-  default); the optional `nvjpeg` / `nvjpeg2k` GPU paths
+  Rust, with hand-written assembly kernels behind the opt-in `av1-asm`
+  feature; the optional `nvjpeg` / `nvjpeg2k` GPU paths
   call NVIDIA's libraries and the optional `vaapi` path calls libva. `cargo audit` covers the registry dependency tree;
   the vendored forks are checked weekly against upstream commits, releases
-  and RustSec advisories (`scripts/check_vendored.py`). Dependency updates
+  and RustSec advisories (`scripts/check_vendored.py`; an advisory judged for
+  a fork is listed in its `UPSTREAM.toml` as reviewed). Dependency updates
   take no crates.io release younger than seven days (Cargo's minimum
   publish age, `.cargo/config.toml`).
 - **Encrypted input.** Documents protected by the Standard security
@@ -919,3 +946,16 @@ Per-version regression history and the full pdftoppm comparison are in **[the Be
 | Scan, JBIG2+JPX | 576 | 19.6 s | 148.9 s | **7.6×** |
 
 Largest gains on scan-heavy corpora where SIMD JPEG decoding (CPU) and nvJPEG/nvJPEG2000 (GPU) dominate. Short native-text PDFs are startup-bound and show modest gains. See [the Benchmarks wiki page](https://github.com/pthomasfournet/rasterrocket/wiki/Benchmarks) for the full table including an Intel i7-8700K (AVX2-only) comparison.
+
+## Licence
+
+rasterrocket is distributed under the MIT licence ([LICENSE](LICENSE)). A
+built `rrocket` also contains third-party code and data under their own
+licences: the Rust packages it links, the C sources some of them vendor,
+the vendored forks under `crates/` (among them the AV1 decoder, whose
+`PATENTS` grant asks to be reproduced with binaries), and the bundled
+fonts, CMaps and ICC profiles. `scripts/third_party_notices.py` writes
+their licence texts for a build (`--target`, `--features`,
+`--no-default-features`) to `THIRD-PARTY-NOTICES`; the release workflow's
+PGO + BOLT artifact carries that file and LICENSE beside the binary. When
+you redistribute a binary you built, ship that file with it.

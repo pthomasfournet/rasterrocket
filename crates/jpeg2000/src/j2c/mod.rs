@@ -23,7 +23,7 @@ use crate::j2c::codestream::markers;
 use crate::reader::BitReader;
 use crate::{DecodeSettings, Image, resolve_alpha_and_color_space};
 
-use crate::math::{Level, SIMD_WIDTH, Simd, SimdBuffer, dispatch, f32x8};
+use crate::math::{SIMD_WIDTH, Simd, SimdBuffer, dispatch, f32x8};
 pub(crate) use bitplane::BITPLANE_BIT_SIZE;
 pub(crate) use codestream::Header;
 pub use decode::DecoderContext;
@@ -76,7 +76,7 @@ impl ComponentData {
     pub(crate) fn shifted_u8(&self, offset: f32) -> Vec<u8> {
         let samples = self.samples();
         let mut out = vec![0_u8; samples.len()];
-        dispatch!(Level::new(), simd => shifted_u8_impl(simd, samples, offset, &mut out));
+        dispatch!(crate::math::level(), simd => shifted_u8_impl(simd, samples, offset, &mut out));
         out
     }
 }
@@ -94,9 +94,12 @@ fn shifted_u8_impl<S: Simd>(simd: S, samples: &[f32], offset: f32, out: &mut [u8
         .iter()
         .zip(out.as_chunks_mut::<16>().0)
     {
-        let shifted = crate::math::join16(
-            [0, 8].map(|half| f32x8::from_slice(simd, &block[half..half + 8]) + offset),
-        );
+        // No closure (`array::map`): a closure is compiled without this
+        // level's target features, so its vector operations stay out of line.
+        let shifted = crate::math::join16([
+            f32x8::from_slice(simd, &block[..8]) + offset,
+            f32x8::from_slice(simd, &block[8..]) + offset,
+        ]);
         crate::math::round_and_interleave(simd, [&shifted], 1.0, out);
     }
     for (&v, out) in samples[blocks..].iter().zip(&mut out[blocks..]) {

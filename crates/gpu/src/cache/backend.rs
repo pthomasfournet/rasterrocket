@@ -101,8 +101,14 @@ impl CacheBackend for CudaBackend {
     type Device = Arc<CudaStream>;
     type HostSlab = PinnedHostSlice<u8>;
 
+    /// `pixels` is borrowed pageable memory, which cudarc cannot keep
+    /// alive past the call, and CUDA documents an asynchronous copy from
+    /// pageable memory as possibly returning before the source is read;
+    /// the stream is synchronised before the borrow ends.
     fn upload_slab(device: &Self::Device, pixels: &[u8]) -> Result<Self::DeviceBuffer, CacheError> {
-        upload_padded(device, pixels)
+        let slab = upload_padded(device, pixels)?;
+        device.synchronize().map_err(CacheError::Cuda)?;
+        Ok(slab)
     }
 
     fn download_slab(
@@ -190,7 +196,7 @@ fn upload_padded<Src: HostSlice<u8> + ?Sized>(
 /// `CacheBackend` for a backend whose cache transfers go through its own
 /// synchronous [`GpuBackend::upload`] and [`GpuBackend::download`] and
 /// whose host tier holds ordinary host memory (`Box<[u8]>`).
-#[cfg(device_pages)]
+#[cfg(any(feature = "vulkan", all(windows, feature = "d3d12")))]
 macro_rules! host_staged_cache_backend {
     ($backend:ty) => {
         impl CacheBackend for $backend {
@@ -267,7 +273,7 @@ host_staged_cache_backend!(crate::backend::d3d12::D3d12Backend);
 ///
 /// # Errors
 /// [`CacheError::HostAlloc`] when the allocator refuses the size.
-#[cfg(device_pages)]
+#[cfg(any(feature = "vulkan", all(windows, feature = "d3d12")))]
 fn boxed_host_slab(bytes: usize) -> Result<Box<[u8]>, CacheError> {
     let mut slab = Vec::new();
     slab.try_reserve_exact(bytes)

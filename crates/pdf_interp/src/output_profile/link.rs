@@ -26,7 +26,7 @@ use moxcms::{ColorProfile, RenderingIntent};
 use super::preserve::Preservation;
 use crate::PreserveBlack;
 use crate::pcs::D50;
-use crate::pcs::black::{is_v4, source_black};
+use crate::pcs::black::{compensates, source_black};
 use crate::pcs::grid::GridTable;
 use crate::pcs::lut::{Direction, ProfileLut};
 
@@ -113,11 +113,7 @@ fn pcs_adjustment(
                 .map_or(PcsMap::IDENTITY, |a| PcsMap { a, b: [0.0; 3] }),
         );
     }
-    let perceptual = matches!(
-        intent,
-        RenderingIntent::Perceptual | RenderingIntent::Saturation
-    );
-    if !(bpc || perceptual && is_v4(dest)) {
+    if !compensates(dest, intent, bpc) {
         return Some(PcsMap::IDENTITY);
     }
     let ys = source_black(source, intent).ok()?;

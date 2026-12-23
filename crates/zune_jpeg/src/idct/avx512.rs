@@ -233,8 +233,16 @@ pub unsafe fn idct_avx512(in_vector: &mut [i32; 64], out_vector: &mut [i16], str
 mod tests {
     use super::*;
 
-    fn supported() -> bool {
-        is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw")
+    /// Whether the CPU has the kernels' features, through
+    /// [`tier_present`](crate::simd_tier::tier_present) for `test`.
+    fn supported(test: &str) -> bool {
+        crate::simd_tier::tier_present(
+            test,
+            &[
+                ("avx512f", is_x86_feature_detected!("avx512f")),
+                ("avx512bw", is_x86_feature_detected!("avx512bw")),
+            ],
+        )
     }
 
     /// Pseudo-random coefficient blocks: dense, sparse, DC-only, at
@@ -266,7 +274,7 @@ mod tests {
     /// leaves untouched.
     #[test]
     fn matches_scalar_and_avx2() {
-        if !supported() {
+        if !supported("idct::avx512::matches_scalar_and_avx2") {
             return;
         }
         let avx2 = is_x86_feature_detected!("avx2");
@@ -290,7 +298,7 @@ mod tests {
     /// step reads it.
     #[test]
     fn transposes_are_transposes() {
-        if !supported() {
+        if !supported("idct::avx512::transposes_are_transposes") {
             return;
         }
         // Register `i` holds rows PASS_OUT[i]; sample (row, col) = 8 row + col.

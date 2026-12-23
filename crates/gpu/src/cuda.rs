@@ -1,37 +1,102 @@
-//! Shared CUDA driver API bindings and primary-context init helper.
+//! The CUDA driver calls of the components that manage their own primary
+//! context (`npp_rotate`, `nvjpeg2k`, `nvjpeg`), and the primary-context
+//! init sequence they share.
 //!
-//! Used by both `npp_rotate` (`gpu-deskew` feature) and `nvjpeg2k` (`nvjpeg2k`
-//! feature).  Extracted to avoid duplicating the eight-symbol FFI block and the
-//! six-step init sequence in each consumer.
+//! Every driver call goes through `cudarc::driver::sys`, which loads the
+//! driver library at run time and resolves each entry point by the name
+//! the CUDA headers map it to (`cuStreamDestroy_v2`,
+//! `cuDevicePrimaryCtxRelease_v2`, `cuMemAlloc_v2`, ...).  Device memory is
+//! allocated and copied with the driver API as well.  The runtime API is
+//! declared here for its initialisation alone, by `cudaFree(NULL)`: it must
+//! reach the runtime library the process links, the one NPP and nvJPEG2000
+//! use, which a run-time load by name need not return.
+//!
+//! The device buffers and the init sequence serve `npp_rotate` and
+//! `nvjpeg2k`; `nvjpeg` runs a sequence of its own.
+
+#![cfg_attr(
+    not(any(feature = "gpu-deskew", feature = "nvjpeg2k")),
+    expect(dead_code, reason = "nvjpeg uses the driver calls only")
+)]
+#![warn(clippy::undocumented_unsafe_blocks)]
 
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-// ── CUDA driver API (libcuda.so) ──────────────────────────────────────────────
+use cudarc::driver::sys::{self, CUresult};
+pub(crate) use cudarc::driver::sys::{CUcontext, CUstream};
 
-/// Opaque CUDA stream handle (`CUstream` / `cudaStream_t` — the same ABI).
-pub(crate) type CUstream = *mut c_void;
-
-/// Opaque CUDA context handle (`CUcontext`).
-pub(crate) type CUcontext = *mut c_void;
-
-unsafe extern "C" {
-    pub(crate) fn cuInit(flags: u32) -> i32;
-    pub(crate) fn cuDeviceGet(device: *mut i32, ordinal: i32) -> i32;
-    pub(crate) fn cuDevicePrimaryCtxRetain(ctx: *mut CUcontext, device: i32) -> i32;
-    pub(crate) fn cuDevicePrimaryCtxRelease(device: i32) -> i32;
-    pub(crate) fn cuCtxSetCurrent(ctx: CUcontext) -> i32;
-    pub(crate) fn cuStreamCreate(stream: *mut CUstream, flags: u32) -> i32;
-    pub(crate) fn cuStreamDestroy(stream: CUstream) -> i32;
-    pub(crate) fn cuStreamSynchronize(stream: CUstream) -> i32;
+/// The numeric value of the driver status `r`, as the components report it
+/// (every `CUresult` is below 2^31).
+pub(crate) const fn code(r: CUresult) -> i32 {
+    r as i32
 }
 
-// ── CUDA runtime API (libcudart.so) ──────────────────────────────────────────
+/// Whether the CUDA driver library can be loaded.  Every driver call panics
+/// without it, so each component asks this before its first call.
+pub(crate) fn driver_present() -> bool {
+    // SAFETY: probes `dlopen` of the candidate library names and closes each
+    // handle again; no symbol is called.
+    unsafe { sys::is_culib_present() }
+}
+
+/// `cuCtxSetCurrent(ctx)`: bind `ctx` to the calling thread.
+///
+/// # Safety
+///
+/// `ctx` is null or a context the caller holds a retain of.
+pub(crate) unsafe fn set_current(ctx: CUcontext) -> i32 {
+    // SAFETY: the caller's contract.
+    code(unsafe { sys::cuCtxSetCurrent(ctx) })
+}
+
+/// `cuStreamSynchronize(stream)`: block until the work queued on `stream`
+/// has completed.
+///
+/// # Safety
+///
+/// `stream` is a live stream of the context current on the calling thread.
+pub(crate) unsafe fn stream_synchronize(stream: CUstream) -> i32 {
+    // SAFETY: the caller's contract.
+    code(unsafe { sys::cuStreamSynchronize(stream) })
+}
+
+/// `cuStreamDestroy_v2(stream)`.
+///
+/// # Safety
+///
+/// `stream` is a live stream the caller owns and does not use afterwards.
+pub(crate) unsafe fn stream_destroy(stream: CUstream) -> i32 {
+    // SAFETY: the caller's contract.
+    code(unsafe { sys::cuStreamDestroy_v2(stream) })
+}
+
+/// `cuDevicePrimaryCtxRelease_v2(device)`: release one retain of the
+/// device's primary context.
+///
+/// # Safety
+///
+/// The caller holds a retain of `device`'s primary context, which it gives
+/// up.
+pub(crate) unsafe fn release_primary(device: i32) -> i32 {
+    // SAFETY: the caller's contract.
+    code(unsafe { sys::cuDevicePrimaryCtxRelease_v2(device) })
+}
+
+/// The device pointer `dptr` as the untyped pointer the libraries take.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "device pointers fit the host's pointer width on the 64-bit targets CUDA supports"
+)]
+pub(crate) const fn device_ptr(dptr: sys::CUdeviceptr) -> *mut c_void {
+    dptr as usize as *mut c_void
+}
+
+// ── CUDA runtime API (libcudart), initialisation only ─────────────────────────
 
 unsafe extern "C" {
-    fn cudaMalloc(dev_ptr: *mut *mut c_void, size: usize) -> i32;
     fn cudaFree(dev_ptr: *mut c_void) -> i32;
     fn cudaGetLastError() -> i32;
 }
@@ -80,50 +145,59 @@ fn init_runtime() -> Result<(), i32> {
 
 // ── DeviceBuf ─────────────────────────────────────────────────────────────────
 
-/// RAII wrapper for a device-side `cudaMalloc` allocation.
+/// RAII wrapper for a device allocation of the context current at its
+/// construction (`cuMemAlloc_v2`).
 ///
 /// The pointer is always non-null after successful construction (enforced by
-/// `alloc`).  Freed on drop; failures are logged via `log::warn!` since they
-/// cannot be propagated from `Drop`.
+/// `alloc`).  Freed on drop (`cuMemFree_v2`); failures are logged via
+/// `log::warn!` since they cannot be propagated from `Drop`.
 pub(crate) struct DeviceBuf {
-    pub ptr: *mut c_void,
+    pub dptr: sys::CUdeviceptr,
 }
 
 impl DeviceBuf {
-    /// Allocate `size` bytes of device memory on the current CUDA device.
+    /// Allocate `size` bytes of device memory in the current context.
     ///
     /// # Errors
     ///
-    /// Returns the raw `cudaMalloc` error code (non-zero) on failure.
-    /// Callers map this to their own error type.
+    /// Returns the driver error code (non-zero) on failure.  Callers map
+    /// this to their own error type.
     pub(crate) fn alloc(size: usize) -> Result<Self, i32> {
-        let mut ptr: *mut c_void = ptr::null_mut();
-        // SAFETY: cudaMalloc writes a valid device pointer (or null) to `ptr`;
-        // `size` is the requested allocation size.
-        let code = unsafe { cudaMalloc(&raw mut ptr, size) };
-        if code != 0 {
-            return Err(code);
+        let mut dptr: sys::CUdeviceptr = 0;
+        // SAFETY: `dptr` is a valid out-pointer; a context is current.
+        let r = code(unsafe { sys::cuMemAlloc_v2(&raw mut dptr, size) });
+        if r != 0 {
+            return Err(r);
         }
         assert!(
-            !ptr.is_null(),
-            "cudaMalloc succeeded but returned null pointer"
+            dptr != 0,
+            "cuMemAlloc succeeded but returned a null pointer"
         );
-        Ok(Self { ptr })
+        Ok(Self { dptr })
+    }
+
+    /// The allocation as the untyped pointer the libraries take.
+    pub(crate) const fn ptr(&self) -> *mut c_void {
+        device_ptr(self.dptr)
     }
 }
 
 impl Drop for DeviceBuf {
     fn drop(&mut self) {
-        // SAFETY: ptr came from cudaMalloc; no other reference exists at drop time.
-        let code = unsafe { cudaFree(self.ptr) };
-        if code != 0 {
-            log::warn!("gpu: cudaFree failed: code {code}");
+        // SAFETY: `dptr` was returned by `cuMemAlloc_v2`, is non-null, and is
+        // freed only here, once: `DeviceBuf` is its sole owner and is neither
+        // `Clone` nor `Copy`.
+        let r = code(unsafe { sys::cuMemFree_v2(self.dptr) });
+        if r != 0 {
+            log::warn!("gpu: cuMemFree failed: code {r}");
         }
     }
 }
 
-// SAFETY: DeviceBuf is an exclusively-owned device allocation; callers ensure
-// it is only dropped from the thread that owns the CUDA context.
+// SAFETY: a `DeviceBuf` is a device address it owns alone, with no host
+// memory behind it; the driver calls on it take the address as a value and
+// are callable from any thread; whatever context is current at the free,
+// the driver answers with a status, which `Drop` logs.
 unsafe impl Send for DeviceBuf {}
 
 // ── Init helper ───────────────────────────────────────────────────────────────
@@ -182,9 +256,17 @@ pub(crate) struct CudaInit {
 /// but returns a null handle — this indicates a CUDA driver bug and cannot be
 /// triggered by valid input or malformed PDFs.
 pub(crate) fn init_primary_ctx_and_stream(device_ordinal: i32) -> Result<CudaInit, CudaInitError> {
+    if !driver_present() {
+        return Err(CudaInitError {
+            step: "loading the CUDA driver library",
+            code: code(CUresult::CUDA_ERROR_NOT_FOUND),
+        });
+    }
     // Step 1 — load the CUDA driver.  cuInit is idempotent: calling it on a
     // thread that already initialised CUDA is a no-op returning CUDA_SUCCESS.
-    let r = unsafe { cuInit(0) };
+    // SAFETY: the driver library is present (checked above), so the symbol
+    // resolves; `cuInit` takes no pointer and 0 is its only defined flag.
+    let r = code(unsafe { sys::cuInit(0) });
     if r != 0 {
         return Err(CudaInitError {
             step: "cuInit",
@@ -195,7 +277,9 @@ pub(crate) fn init_primary_ctx_and_stream(device_ordinal: i32) -> Result<CudaIni
     // Step 2 — resolve the integer ordinal to a device handle.
     // Negative ordinals and out-of-range values return CUDA_ERROR_INVALID_VALUE (1).
     let mut device: i32 = 0;
-    let r = unsafe { cuDeviceGet(&raw mut device, device_ordinal) };
+    // SAFETY: `device` is a live, writable `i32` out-parameter; the driver
+    // validates the ordinal itself.
+    let r = code(unsafe { sys::cuDeviceGet(&raw mut device, device_ordinal) });
     if r != 0 {
         return Err(CudaInitError {
             step: "cuDeviceGet",
@@ -206,7 +290,9 @@ pub(crate) fn init_primary_ctx_and_stream(device_ordinal: i32) -> Result<CudaIni
     // Step 3 — retain the primary context (ref-counted; safe to call multiple
     // times from multiple threads on the same device).
     let mut cu_ctx: CUcontext = ptr::null_mut();
-    let r = unsafe { cuDevicePrimaryCtxRetain(&raw mut cu_ctx, device) };
+    // SAFETY: `cu_ctx` is a live, writable out-parameter and `device` a
+    // handle `cuDeviceGet` returned.
+    let r = code(unsafe { sys::cuDevicePrimaryCtxRetain(&raw mut cu_ctx, device) });
     if r != 0 {
         return Err(CudaInitError {
             step: "cuDevicePrimaryCtxRetain",
@@ -219,15 +305,18 @@ pub(crate) fn init_primary_ctx_and_stream(device_ordinal: i32) -> Result<CudaIni
     );
 
     // Step 4 — bind the primary context to the calling thread.
-    let r = unsafe { cuCtxSetCurrent(cu_ctx) };
+    // SAFETY: `cu_ctx` is non-null and retained above.
+    let r = unsafe { set_current(cu_ctx) };
     if r != 0 {
         // Release the retain before returning.  Also clear the thread's context
         // binding: cuCtxSetCurrent may have partially committed before failing,
         // and leaving the thread pointing at a released context causes downstream
         // CUDA_ERROR_INVALID_CONTEXT on subsequent calls from this thread.
+        // SAFETY: the retain taken in step 3 is held and given up here, once;
+        // null is a valid argument of `cuCtxSetCurrent`.
         unsafe {
-            let _ = cuDevicePrimaryCtxRelease(device);
-            let _ = cuCtxSetCurrent(ptr::null_mut());
+            let _ = release_primary(device);
+            let _ = set_current(ptr::null_mut());
         }
         return Err(CudaInitError {
             step: "cuCtxSetCurrent",
@@ -237,9 +326,11 @@ pub(crate) fn init_primary_ctx_and_stream(device_ordinal: i32) -> Result<CudaIni
 
     // Step 5 — initialise the runtime the callers' cudaMalloc and NPP use.
     if let Err(code) = init_runtime() {
+        // SAFETY: the retain taken in step 3 is held and given up here, once;
+        // null is a valid argument of `cuCtxSetCurrent`.
         unsafe {
-            let _ = cuDevicePrimaryCtxRelease(device);
-            let _ = cuCtxSetCurrent(ptr::null_mut());
+            let _ = release_primary(device);
+            let _ = set_current(ptr::null_mut());
         }
         return Err(CudaInitError {
             step: "cudaFree (runtime initialisation)",
@@ -249,12 +340,16 @@ pub(crate) fn init_primary_ctx_and_stream(device_ordinal: i32) -> Result<CudaIni
 
     // Step 6 — create a stream in the now-current context.
     let mut stream: CUstream = ptr::null_mut();
-    let r = unsafe { cuStreamCreate(&raw mut stream, 0) };
+    // SAFETY: `stream` is a live, writable out-parameter, 0 is
+    // `CU_STREAM_DEFAULT`, and the retained context is current (step 4).
+    let r = code(unsafe { sys::cuStreamCreate(&raw mut stream, 0) });
     if r != 0 {
         // Release retain and clear thread context binding (same rationale as above).
+        // SAFETY: the retain taken in step 3 is held and given up here, once;
+        // null is a valid argument of `cuCtxSetCurrent`.
         unsafe {
-            let _ = cuDevicePrimaryCtxRelease(device);
-            let _ = cuCtxSetCurrent(ptr::null_mut());
+            let _ = release_primary(device);
+            let _ = set_current(ptr::null_mut());
         }
         return Err(CudaInitError {
             step: "cuStreamCreate",

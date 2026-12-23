@@ -6,7 +6,6 @@
 [files]
 extend-exclude = [
     "crates/ccitt/",
-    "crates/font_test_data/",
     "crates/harfrust/",
     "crates/jbig2/",
     "crates/jpeg2000/",

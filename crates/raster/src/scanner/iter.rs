@@ -327,4 +327,41 @@ mod tests {
         assert_eq!(it.next(), Some((5, 7)));
         assert_eq!(it.next(), None);
     }
+
+    /// The bounds span the first and last pixels each row passes within
+    /// the columns, skip rows that pass none there, and reach the last
+    /// column on a row whose winding ends inside.
+    #[test]
+    fn bounds_are_those_of_the_passed_pixels() {
+        use crate::scanner::Intersect;
+        let span = |x0, x1, count| Intersect { x0, x1, count };
+        let scanner = |row_start: Vec<u32>, intersects: Vec<Intersect>| XPathScanner {
+            eo: false,
+            x_min: -100,
+            x_max: 100,
+            y_min: 3,
+            y_max: 6,
+            row_start,
+            intersects,
+        };
+        // Rows 3 and 6 empty; row 4 passes 2..=9, row 5 passes 6..=7.
+        let balanced = scanner(
+            vec![0, 0, 2, 4, 4],
+            vec![span(2, 3, -1), span(8, 9, 1), span(6, 6, 1), span(7, 7, -1)],
+        );
+        let all = (i32::MIN, i32::MAX);
+        assert_eq!(balanced.bounds_within(all.0, all.1), Some((2, 4, 9, 5)));
+        assert_eq!(balanced.bounds_within(5, 8), Some((5, 4, 8, 5)));
+        assert_eq!(balanced.bounds_within(8, 20), Some((8, 4, 9, 4)));
+        assert_eq!(balanced.bounds_within(10, 20), None);
+        // Row 5 ends inside: it passes every pixel right of 6.
+        let open = scanner(
+            vec![0, 0, 2, 3, 3],
+            vec![span(2, 3, -1), span(8, 9, 1), span(6, 6, 1)],
+        );
+        assert_eq!(open.bounds_within(all.0, all.1), Some((2, 4, i32::MAX, 5)));
+        assert_eq!(open.bounds_within(10, 20), Some((10, 5, 20, 5)));
+        let empty = scanner(vec![0, 0, 0, 0, 0], Vec::new());
+        assert_eq!(empty.bounds_within(all.0, all.1), None);
+    }
 }

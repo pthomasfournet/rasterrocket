@@ -28,6 +28,17 @@ use crate::{OutputProfile, RenderingIntent, WorkingSpace};
 #[derive(Default)]
 struct GroupPresses([[OnceLock<Option<Arc<PressSeparation>>>; 2]; WorkingSpace::ALL.len()]);
 
+impl pdf::Derived for GroupPresses {
+    fn heap_bytes(&self) -> usize {
+        self.0
+            .iter()
+            .flatten()
+            .filter_map(|p| p.get().cloned().flatten())
+            .map(|p| size_of::<PressSeparation>() + p.heap_bytes())
+            .sum()
+    }
+}
+
 /// The process ink of the ICC CMYK space of profile stream `id`, separated
 /// under one rendering intent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,8 +62,10 @@ impl GroupInk {
         (space, bpc): (WorkingSpace, bool),
     ) -> Option<Self> {
         let presses = doc.derived(id, || Some(GroupPresses::default()))?;
+        let mut built = false;
         let press = presses.0[space.index()][usize::from(bpc)]
             .get_or_init(|| {
+                built = true;
                 separation(doc, id, space, bpc)
                     .map_err(|e| {
                         log::warn!(
@@ -63,7 +76,11 @@ impl GroupInk {
                     })
                     .ok()
             })
-            .clone()?;
+            .clone();
+        if built {
+            doc.reweigh_derived(id, &presses);
+        }
+        let press = press?;
         Some(Self {
             id,
             ink: ProfileInk::new(&press, RenderingIntent::RelativeColorimetric),

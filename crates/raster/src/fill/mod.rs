@@ -1,8 +1,9 @@
 //! Filled-path rasterization.
 //!
-//! Two public entry points:
-//! - [`fill`] — non-zero winding fill
-//! - [`eo_fill`] — even-odd fill
+//! Two public entry points, each taking the path, its matrix and its fill
+//! rule as a [`FillShape`]:
+//! - [`fill`] — the fill of the PDF fill operators
+//! - [`fill_area`] — the area alone, for stroke outlines
 //!
 //! Both entry points are thin wrappers around the private `fill_impl` which
 //! does the actual work: build `XPath`, then either build `XPathScanner` →
@@ -19,150 +20,118 @@
 
 use crate::bitmap::Bitmap;
 use crate::clip::{Clip, ClipResult};
-use crate::coverage::{AreaOutline, AreaRaster, BLOCK, CoverageTable, run_len, scale, uniform};
+use crate::coverage::{AreaOutline, AreaRaster, BLOCK, run_len, scale, uniform};
 use crate::path::{Path, PathBuilder, collinear};
+use crate::pipe::OpaquePaint;
 use crate::pipe::{self, PipeSrc, PipeState};
 use crate::scanner::XPathScanner;
 use crate::scanner::iter::ScanIterator;
 use crate::stroke::{StrokeParams, stroke_outline};
 use crate::types::{LineCap, LineJoin, floor_i32};
 use crate::xpath::{PixelModel, XPath, XPathFlags};
-use color::Pixel;
+use color::{Pixel, Sample};
 
-/// Non-zero winding fill.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the destination, clip, geometry, compositing state and rasterisation options are independent inputs"
-)]
+/// Which points a path encloses (ISO 32000-2 §8.5.3.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FillRule {
+    /// Non-zero winding number.
+    #[default]
+    NonZero,
+    /// Even-odd.
+    EvenOdd,
+}
+
+impl FillRule {
+    /// The even-odd rule when `even_odd`, else non-zero winding.
+    #[must_use]
+    pub const fn even_odd(even_odd: bool) -> Self {
+        if even_odd {
+            Self::EvenOdd
+        } else {
+            Self::NonZero
+        }
+    }
+
+    /// Whether this is the even-odd rule.
+    #[must_use]
+    pub const fn is_even_odd(self) -> bool {
+        matches!(self, Self::EvenOdd)
+    }
+}
+
+/// The geometry of a fill: a path, the map from its space to device
+/// space, how its curves are flattened and its edges sampled, and which
+/// points it encloses.
+#[derive(Clone, Copy, Debug)]
+pub struct FillShape<'a> {
+    /// The path.
+    pub path: &'a Path,
+    /// The map from the path's space to device space.
+    pub matrix: &'a [f64; 6],
+    /// The flatness tolerance of the curve flattening, in device pixels.
+    pub flatness: f64,
+    /// Exact-area coverage when `true`, else whole pixels whose centres
+    /// the path encloses.
+    pub antialias: bool,
+    /// Which points the path encloses.
+    pub rule: FillRule,
+}
+
+/// Fill the area `shape` encloses, as the PDF fill operators do: an
+/// antialiased fill also draws each subpath that encloses no area but has
+/// an extent as a line.
 pub fn fill<P: Pixel>(
     bitmap: &mut Bitmap<P>,
     clip: &Clip,
-    path: &Path,
+    shape: &FillShape<'_>,
     pipe: &PipeState<'_, P::Sample>,
     src: &PipeSrc<'_, P::Sample>,
-    matrix: &[f64; 6],
-    flatness: f64,
-    vector_antialias: bool,
 ) {
-    fill_impl::<P>(
-        bitmap,
-        clip,
-        path,
-        pipe,
-        src,
-        matrix,
-        flatness,
-        vector_antialias,
-        FillRule::NonZero,
-    );
+    fill_impl::<P>(bitmap, clip, shape, pipe, src, true);
 }
 
-/// Even-odd fill.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the destination, clip, geometry, compositing state and rasterisation options are independent inputs"
-)]
-pub fn eo_fill<P: Pixel>(
-    bitmap: &mut Bitmap<P>,
-    clip: &Clip,
-    path: &Path,
-    pipe: &PipeState<'_, P::Sample>,
-    src: &PipeSrc<'_, P::Sample>,
-    matrix: &[f64; 6],
-    flatness: f64,
-    vector_antialias: bool,
-) {
-    fill_impl::<P>(
-        bitmap,
-        clip,
-        path,
-        pipe,
-        src,
-        matrix,
-        flatness,
-        vector_antialias,
-        FillRule::EvenOdd,
-    );
-}
-
-/// Fill the area `path` encloses, by the even-odd rule when `eo`, else
-/// non-zero.
+/// Fill the area `shape` encloses.
 ///
-/// Unlike under [`fill`] and [`eo_fill`], a subpath that encloses no area
-/// paints nothing.  It fills the outline of a stroke and the path a fill
-/// and stroke of the same path paints.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the destination, clip, geometry, compositing state and rasterisation options are independent inputs"
-)]
+/// Unlike under [`fill`], a subpath that encloses no area paints nothing.
+/// It fills the outline of a stroke and the path a fill and stroke of the
+/// same path paints.
 pub fn fill_area<P: Pixel>(
     bitmap: &mut Bitmap<P>,
     clip: &Clip,
-    path: &Path,
+    shape: &FillShape<'_>,
     pipe: &PipeState<'_, P::Sample>,
     src: &PipeSrc<'_, P::Sample>,
-    matrix: &[f64; 6],
-    flatness: f64,
-    vector_antialias: bool,
-    eo: bool,
 ) {
-    let rule = if eo {
-        FillRule::EvenOddArea
-    } else {
-        FillRule::NonZeroArea
-    };
-    fill_impl::<P>(
-        bitmap,
-        clip,
-        path,
-        pipe,
-        src,
-        matrix,
-        flatness,
-        vector_antialias,
-        rule,
-    );
+    fill_impl::<P>(bitmap, clip, shape, pipe, src, false);
 }
 
-/// How [`fill_impl`] decides which points an outline paints.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FillRule {
-    /// Non-zero winding; an antialiased fill also draws each subpath that
-    /// encloses no area as a line ([`zero_area_lines`]).
-    NonZero,
-    /// Even-odd; zero-area subpaths as under `NonZero`.
-    EvenOdd,
-    /// Non-zero winding alone.
-    NonZeroArea,
-    /// Even-odd alone.
-    EvenOddArea,
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the destination, clip, geometry, compositing state and rasterisation options are independent inputs"
-)]
+/// Fill `shape`; an antialiased fill draws its zero-area subpaths as lines
+/// ([`zero_area_lines`]) when `with_lines`.
 fn fill_impl<P: Pixel>(
     bitmap: &mut Bitmap<P>,
     clip: &Clip,
-    path: &Path,
+    shape: &FillShape<'_>,
     pipe: &PipeState<'_, P::Sample>,
     src: &PipeSrc<'_, P::Sample>,
-    matrix: &[f64; 6],
-    flatness: f64,
-    vector_antialias: bool,
-    rule: FillRule,
+    with_lines: bool,
 ) {
+    let &FillShape {
+        path,
+        matrix,
+        flatness,
+        antialias: vector_antialias,
+        rule,
+    } = shape;
     if path.pts.is_empty() || bitmap.width == 0 {
         return;
     }
-    let eo = matches!(rule, FillRule::EvenOdd | FillRule::EvenOddArea);
+    let eo = rule.is_even_odd();
 
     if vector_antialias {
         let mut xpath = XPath::for_model(path, matrix, flatness, true, PixelModel::Area);
         // A line reaches half a pixel past its subpath, which culling would
         // drop when it lies just outside the clip.
-        let lines = matches!(rule, FillRule::NonZero | FillRule::EvenOdd)
+        let lines = with_lines
             .then(|| zero_area_lines(&xpath, flatness))
             .flatten();
         xpath.cull_subpaths_outside(clip.x_min_i, clip.x_max_i, clip.y_min_i, clip.y_max_i);
@@ -274,6 +243,7 @@ fn area_fill<P: Pixel>(
     weight: u8,
 ) {
     let clipped = !clip.is_rect();
+    let paint = pipe::opaque_paint(bitmap, pipe, src);
     area_rows(
         xpath,
         clip,
@@ -285,7 +255,7 @@ fn area_fill<P: Pixel>(
             if clipped {
                 clip.mul_row(y, x, coverage);
             }
-            draw_coverage_row::<P>(bitmap, pipe, src, coverage, x, y);
+            draw_coverage_row::<P>(bitmap, pipe, src, paint.as_ref(), coverage, x, y);
         },
     );
 }
@@ -312,33 +282,9 @@ fn area_rows(
     });
 }
 
-/// The coverage tables an antialiased fill of `path` composites, in order:
-/// the tables of [`aa_fill_outlines`], empty ones left out.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the geometry, clip, bitmap size and fill rule are independent inputs"
-)]
-#[must_use]
-pub fn aa_fill_coverage(
-    path: &Path,
-    matrix: &[f64; 6],
-    flatness: f64,
-    clip: &Clip,
-    width: u32,
-    height: u32,
-    eo: bool,
-    with_lines: bool,
-) -> Vec<CoverageTable> {
-    aa_fill_outlines(path, matrix, flatness, clip, width, height, eo, with_lines)
-        .iter()
-        .map(AreaOutline::table)
-        .filter(|t| !t.is_empty())
-        .collect()
-}
-
 /// The outlines an antialiased fill of `path` rasterises, in order.
 ///
-/// The fill is [`fill`] (or [`eo_fill`] when `eo`) under the rectangle of
+/// The fill is [`fill`] by `rule` under the rectangle of
 /// `clip` on a `width × height` bitmap: the area, then the lines of its
 /// zero-area subpaths when `with_lines` (only the area under
 /// [`fill_area`]).  Compositing the coverage of each in turn as the shape
@@ -356,7 +302,7 @@ pub fn aa_fill_outlines(
     clip: &Clip,
     width: u32,
     height: u32,
-    eo: bool,
+    rule: FillRule,
     with_lines: bool,
 ) -> Vec<AreaOutline> {
     if path.pts.is_empty() || width == 0 {
@@ -371,7 +317,9 @@ pub fn aa_fill_outlines(
         area_window(xpath, clip, width, height)
             .map(|window| AreaOutline::of(xpath, window, eo, weight))
     };
-    let mut outlines: Vec<AreaOutline> = outline(&xpath, eo, u8::MAX).into_iter().collect();
+    let mut outlines: Vec<AreaOutline> = outline(&xpath, rule.is_even_odd(), u8::MAX)
+        .into_iter()
+        .collect();
     outlines.extend(lines.and_then(|lines| outline(&lines, false, ZERO_AREA_WEIGHT)));
     outlines
 }
@@ -418,10 +366,10 @@ fn zero_area_lines(xpath: &XPath, flatness: f64) -> Option<XPath> {
         line_join: LineJoin::Miter,
         miter_limit: 10.0,
         flatness,
-        stroke_adjust: false,
         line_dash: &[],
         line_dash_phase: 0.0,
         vector_antialias: true,
+        shift: (0.0, 0.0),
     };
     let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     stroke_outline(&lines.build(), &identity, &params)
@@ -477,10 +425,15 @@ fn add_line(lines: &mut PathBuilder, from: (f64, f64), to: (f64, f64), centre: b
 /// shape, a block of no coverage starts a run that is skipped, each run
 /// extending as far as its value does; the pixels between runs are
 /// composited with their coverage as the shape.
+///
+/// `paint`, when given, is the pipe's paint of `src` as
+/// [`pipe::opaque_paint`] finds it: each run is then composited
+/// directly into the row, as the pipe would composite it.
 fn draw_coverage_row<P: Pixel>(
     bitmap: &mut Bitmap<P>,
     pipe: &PipeState<'_, P::Sample>,
     src: &PipeSrc<'_, P::Sample>,
+    paint: Option<&OpaquePaint>,
     coverage: &[u8],
     x0: i32,
     row: i32,
@@ -489,6 +442,11 @@ fn draw_coverage_row<P: Pixel>(
     let draw = |bitmap: &mut Bitmap<P>, from: usize, to: usize, solid: bool| {
         if from < to {
             let shape = (!solid).then(|| &coverage[from..to]);
+            if let Some(paint) = paint
+                && draw_opaque(bitmap, paint, shape, column(from), to - from, row)
+            {
+                return;
+            }
             pipe::render_bitmap_span_coverage::<P>(
                 bitmap,
                 pipe,
@@ -521,6 +479,39 @@ fn draw_coverage_row<P: Pixel>(
         shaped_from = end;
     }
     draw(bitmap, shaped_from, coverage.len(), false);
+}
+
+/// Composite `paint` over the `n` pixels from `(x, row)` of `bitmap`
+/// with the coverage `shape`, `None` for full coverage, as the pipe
+/// composites a paint [`pipe::opaque_paint`] accepts: with a shape
+/// and below full opacity through the paint, otherwise as a solid fill.
+/// `false`, with nothing drawn, for a span outside the bitmap or pixels
+/// without an 8-bit view.
+fn draw_opaque<P: Pixel>(
+    bitmap: &mut Bitmap<P>,
+    paint: &OpaquePaint,
+    shape: Option<&[u8]>,
+    x: i32,
+    n: usize,
+    row: i32,
+) -> bool {
+    let (Ok(x), Ok(row)) = (usize::try_from(x), u32::try_from(row)) else {
+        return false;
+    };
+    if row >= bitmap.height || x + n > bitmap.width as usize {
+        return false;
+    }
+    let (pixels, _, _) = bitmap.row_planes_mut(row);
+    let nc = paint.ncomps();
+    let Some(dst) = P::Sample::as_u8_mut(pixels).and_then(|p| p.get_mut(x * nc..(x + n) * nc))
+    else {
+        return false;
+    };
+    match shape {
+        Some(shape) => paint.composite(dst, shape),
+        None => paint.cover(dst, n),
+    }
+    true
 }
 
 /// Antialiased coverage of the device-space `xpath` over the pixels
@@ -565,16 +556,19 @@ mod tests {
         let white = [255u8; 3];
         let clip = Clip::new(0.0, 0.0, f64::from(w), f64::from(h), true);
         for path in paths {
-            let draw = if eo { eo_fill::<Rgb8> } else { fill::<Rgb8> };
-            draw(
+            let shape = FillShape {
+                path,
+                matrix: &identity_matrix(),
+                flatness: 0.1,
+                antialias: true,
+                rule: FillRule::even_odd(eo),
+            };
+            fill::<Rgb8>(
                 &mut bmp,
                 &clip,
-                path,
+                &shape,
                 &simple_pipe(),
                 &PipeSrc::Solid(&white),
-                &identity_matrix(),
-                0.1,
-                true,
             );
         }
         (0..h)
@@ -582,8 +576,9 @@ mod tests {
             .collect()
     }
 
-    /// Compositing a coverage row by runs gives the pixels compositing it
-    /// as one shaped span gives, at any constant alpha.
+    /// Compositing a coverage row by runs, through the pipe or directly
+    /// with the fill's paint, gives the pixels compositing it as one shaped
+    /// span gives, at any constant alpha.
     #[test]
     fn coverage_rows_composite_as_one_shaped_span() {
         let mut coverage = vec![0u8; 7];
@@ -591,19 +586,38 @@ mod tests {
         coverage.extend([255; 37]);
         coverage.extend([0; 20]);
         coverage.extend([128, 0, 255, 3]);
+        coverage.extend([255; 600]);
+        coverage.extend([77; 5]);
         coverage.extend([0; 16]);
         let n = u32::try_from(coverage.len()).unwrap();
         let x0 = 3;
-        for alpha in [255, 128] {
+        let backdrop = |bitmap: &mut Bitmap<Rgb8>| {
+            let (pixels, _, _) = bitmap.row_planes_mut(0);
+            for (i, p) in pixels.iter_mut().enumerate() {
+                *p = u8::try_from(i * 37 % 251).unwrap();
+            }
+        };
+        for alpha in [255, 128, 1] {
             let pipe = crate::testutil::make_pipe(alpha, crate::types::BlendMode::Normal);
             let colour = [200u8, 30, 90];
             let src = PipeSrc::Solid(&colour);
-            let mut runs: Bitmap<Rgb8> = Bitmap::new(n + 8, 1, 1, false);
             let mut whole: Bitmap<Rgb8> = Bitmap::new(n + 8, 1, 1, false);
-            draw_coverage_row::<Rgb8>(&mut runs, &pipe, &src, &coverage, x0, 0);
+            backdrop(&mut whole);
+            let paint = pipe::opaque_paint(&whole, &pipe, &src);
+            assert!(paint.is_some(), "alpha {alpha}: the paint is direct");
             let x1 = x0 + i32::try_from(n).unwrap() - 1;
             pipe::render_bitmap_span::<Rgb8>(&mut whole, &pipe, &src, Some(&coverage), x0, x1, 0);
-            assert_eq!(runs.row(0), whole.row(0), "alpha {alpha}");
+            for direct in [None, paint.as_ref()] {
+                let mut runs: Bitmap<Rgb8> = Bitmap::new(n + 8, 1, 1, false);
+                backdrop(&mut runs);
+                draw_coverage_row::<Rgb8>(&mut runs, &pipe, &src, direct, &coverage, x0, 0);
+                assert_eq!(
+                    runs.row(0),
+                    whole.row(0),
+                    "alpha {alpha}, direct {}",
+                    direct.is_some()
+                );
+            }
         }
     }
 
@@ -695,13 +709,15 @@ mod tests {
         fill_area::<Rgb8>(
             &mut bmp,
             &Clip::new(0.0, 0.0, 16.0, 16.0, true),
-            &path,
+            &FillShape {
+                path: &path,
+                matrix: &identity_matrix(),
+                flatness: 0.1,
+                antialias: true,
+                rule: FillRule::NonZero,
+            },
             &simple_pipe(),
             &PipeSrc::Solid(&[255; 3]),
-            &identity_matrix(),
-            0.1,
-            true,
-            false,
         );
         assert!((0..16).all(|y| bmp.row(y).iter().all(|p| p.r == 0)));
     }
@@ -769,12 +785,15 @@ mod tests {
         fill::<Rgb8>(
             &mut bmp,
             &make_clip(8, 8),
-            &rect_path(1.0, 2.0, 7.0, 6.0),
+            &FillShape {
+                path: &rect_path(1.0, 2.0, 7.0, 6.0),
+                matrix: &identity_matrix(),
+                flatness: 0.1,
+                antialias: true,
+                rule: FillRule::NonZero,
+            },
             &simple_pipe(),
             &PipeSrc::Solid(&white),
-            &identity_matrix(),
-            0.1,
-            true,
         );
         let col: Vec<u8> = (0..8).map(|y| bmp.row(y)[3].r).collect();
         assert_eq!(
@@ -856,12 +875,15 @@ mod tests {
         fill::<Rgb8>(
             &mut bmp,
             &make_clip(12, 10),
-            &path,
+            &FillShape {
+                path: &path,
+                matrix: &identity_matrix(),
+                flatness: 0.1,
+                antialias: true,
+                rule: FillRule::NonZero,
+            },
             &simple_pipe(),
             &PipeSrc::Solid(&[255, 255, 255]),
-            &identity_matrix(),
-            0.1,
-            true,
         );
         let filled: Vec<u8> = (0..10)
             .flat_map(|y| bmp.row(y).iter().map(|p| p.r))
@@ -893,12 +915,15 @@ mod tests {
         fill::<Rgb8>(
             &mut bmp,
             &clip,
-            &path,
+            &FillShape {
+                path: &path,
+                matrix: &identity_matrix(),
+                flatness: 1.0,
+                antialias: true,
+                rule: FillRule::NonZero,
+            },
             &pipe,
             &src,
-            &identity_matrix(),
-            1.0,
-            true,
         );
 
         let (r0, r1) = inked_rows(&bmp).expect("AA fill painted nothing at all");
@@ -936,12 +961,15 @@ mod tests {
         fill::<Rgb8>(
             &mut bmp,
             &clip,
-            &path,
+            &FillShape {
+                path: &path,
+                matrix: &identity_matrix(),
+                flatness: 1.0,
+                antialias: true,
+                rule: FillRule::NonZero,
+            },
             &pipe,
             &src,
-            &identity_matrix(),
-            1.0,
-            true,
         );
 
         let (r0, r1) = inked_rows(&bmp).expect("AA fill below H/4 rendered nothing");
@@ -968,10 +996,34 @@ mod tests {
         let matrix = identity_matrix();
 
         let mut aliased: Bitmap<Rgb8> = Bitmap::new(W, H, 1, false);
-        fill::<Rgb8>(&mut aliased, &clip, &path, &pipe, &src, &matrix, 1.0, false);
+        fill::<Rgb8>(
+            &mut aliased,
+            &clip,
+            &FillShape {
+                path: &path,
+                matrix: &matrix,
+                flatness: 1.0,
+                antialias: false,
+                rule: FillRule::NonZero,
+            },
+            &pipe,
+            &src,
+        );
 
         let mut aa: Bitmap<Rgb8> = Bitmap::new(W, H, 1, false);
-        fill::<Rgb8>(&mut aa, &clip, &path, &pipe, &src, &matrix, 1.0, true);
+        fill::<Rgb8>(
+            &mut aa,
+            &clip,
+            &FillShape {
+                path: &path,
+                matrix: &matrix,
+                flatness: 1.0,
+                antialias: true,
+                rule: FillRule::NonZero,
+            },
+            &pipe,
+            &src,
+        );
 
         let (ar0, ar1) = inked_rows(&aliased).expect("aliased fill painted nothing");
         let (br0, br1) = inked_rows(&aa).expect("AA fill painted nothing");
@@ -998,12 +1050,15 @@ mod tests {
         fill::<Rgb8>(
             &mut bmp,
             &clip,
-            &path,
+            &FillShape {
+                path: &path,
+                matrix: &identity_matrix(),
+                flatness: 1.0,
+                antialias: false,
+                rule: FillRule::NonZero,
+            },
             &pipe,
             &src,
-            &identity_matrix(),
-            1.0,
-            false,
         );
 
         for y in 0..8u32 {
@@ -1037,12 +1092,15 @@ mod tests {
             fill::<Rgb8>(
                 &mut bmp,
                 &make_clip(6, 2),
-                path,
+                &FillShape {
+                    path,
+                    matrix: &identity_matrix(),
+                    flatness: 1.0,
+                    antialias: false,
+                    rule: FillRule::NonZero,
+                },
                 &simple_pipe(),
                 &PipeSrc::Solid(&[255, 255, 255]),
-                &identity_matrix(),
-                1.0,
-                false,
             );
             (0..2)
                 .flat_map(|y| bmp.row(y).iter().map(|p| p.r).collect::<Vec<_>>())
@@ -1065,12 +1123,15 @@ mod tests {
         fill::<Rgb8>(
             &mut bmp,
             &clip,
-            &path,
+            &FillShape {
+                path: &path,
+                matrix: &identity_matrix(),
+                flatness: 1.0,
+                antialias: false,
+                rule: FillRule::NonZero,
+            },
             &pipe,
             &src,
-            &identity_matrix(),
-            1.0,
-            false,
         );
 
         // Nothing should be painted.
@@ -1100,15 +1161,18 @@ mod tests {
         b.close(true).unwrap();
         let path = b.build();
 
-        eo_fill::<Rgb8>(
+        fill::<Rgb8>(
             &mut bmp,
             &clip,
-            &path,
+            &FillShape {
+                path: &path,
+                matrix: &identity_matrix(),
+                flatness: 1.0,
+                antialias: false,
+                rule: FillRule::EvenOdd,
+            },
             &pipe,
             &src,
-            &identity_matrix(),
-            1.0,
-            false,
         );
 
         // Interior (4,4) should be unpainted.
@@ -1164,12 +1228,15 @@ mod tests {
         fill::<Rgb8>(
             &mut bmp,
             &clip,
-            &rect_path(45.0, 45.0, 55.0, 55.0),
+            &FillShape {
+                path: &rect_path(45.0, 45.0, 55.0, 55.0),
+                matrix: &identity_matrix(),
+                flatness: 1.0,
+                antialias: true,
+                rule: FillRule::NonZero,
+            },
             &simple_pipe(),
             &PipeSrc::Solid(&color),
-            &identity_matrix(),
-            1.0,
-            true,
         );
 
         let mut painted = Vec::new();

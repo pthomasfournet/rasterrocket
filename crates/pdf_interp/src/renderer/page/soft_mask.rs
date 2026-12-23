@@ -27,12 +27,14 @@ use super::canvas::{CanvasKind, PageCanvas, Snapshot, with_canvas};
 use super::depth::{CanvasSample, SampleVec};
 use super::ink_map::SpotTables;
 use super::pixel_rect::PixelRect;
+use super::target::{GroupContext, PaintTarget};
 use crate::renderer::color::{RasterColor, Srgb};
 use crate::renderer::gstate::SoftMaskPlane;
 use crate::resources::black_generation::DeviceBlack;
 use crate::resources::shading::function::Function;
 use crate::resources::transfer::tabulate;
 use crate::resources::{SoftMaskParams, colorspace, resolve_dict};
+use crate::separation::CanvasSamples;
 use crate::separation::{InkSetup, Separator};
 
 impl PageRenderer<'_> {
@@ -53,7 +55,7 @@ impl PageRenderer<'_> {
                 transfer,
             } => {
                 let plane = self.render_soft_mask(*luminosity, *group, backdrop, transfer.as_ref());
-                if plane.is_none() && self.budget_exceeded.is_none() {
+                if plane.is_none() && self.page.watchdog.budget_exceeded.is_none() {
                     log::warn!(
                         "rasterrocket-interp: soft mask group {group:?} unreadable — painting unmasked"
                     );
@@ -72,7 +74,7 @@ impl PageRenderer<'_> {
         backdrop: &[f64],
         transfer: Option<&pdf::Object>,
     ) -> Option<SoftMaskPlane> {
-        let form = self.resources.form_from_stream_id(group)?;
+        let form = self.stream.resources.form_from_stream_id(group)?;
         // A mask group yields mask values, not printed colorants, so it is
         // painted in its own space, whatever the page's canvas and working
         // space: its luminosity is that of its colours (ISO 32000-1
@@ -82,17 +84,18 @@ impl PageRenderer<'_> {
         // device conversion, under which the conventional gray of the ink a
         // colour separates to is the colour's own gray; any other on an
         // sRGB canvas.  It is painted at the depth of the page.
-        let depth = self.canvas.kind().depth();
+        let depth = self.target.canvas.kind().depth();
         let cmyk = luminosity
             && form
                 .transparency
                 .and_then(|tg| tg.space)
                 .is_some_and(|space| matches!(space, crate::resources::GroupSpace::Cmyk { .. }));
-        let kind = if cmyk {
-            CanvasKind::ink(depth)
+        let samples = if cmyk {
+            CanvasSamples::Ink
         } else {
-            CanvasKind::rgb(depth)
+            CanvasSamples::Rgb
         };
+        let kind = CanvasKind::of(samples, depth);
         let mask = self.try_canvas(kind, self.width, self.height)?;
 
         // The mask group is painted with the graphics state in effect at
@@ -109,18 +112,23 @@ impl PageRenderer<'_> {
             gs.stroke_alpha = 255;
             gs.blend_mode = BlendMode::Normal;
         }
-        let enclosing = std::mem::take(&mut self.group);
-        let page = std::mem::replace(&mut self.canvas, mask);
-        self.canvas_swaps += 1;
-        let space = std::mem::replace(&mut self.space, crate::WorkingSpace::Srgb);
-        let ink = cmyk.then(|| {
-            let device = InkSetup {
+        let ink = if cmyk {
+            InkSetup {
                 overprint: false,
                 cmyk: false,
                 separator: Separator::Device(DeviceBlack::default()),
-            };
-            std::mem::replace(&mut self.ink, device)
+            }
+        } else {
+            self.target.ink.clone()
+        };
+        let enclosing = self.replace_target(PaintTarget {
+            canvas: mask,
+            space: crate::WorkingSpace::Srgb,
+            ink,
+            ink_map: std::rc::Rc::clone(&self.target.ink_map),
+            group: GroupContext::default(),
         });
+        self.canvas_swaps += 1;
         self.reconvert_colours(|_| true);
         // The mask group paints its own canvas, never the recorded page.
         #[cfg(device_pages)]
@@ -130,16 +138,11 @@ impl PageRenderer<'_> {
         {
             self.device_page = recording;
         }
-        if let Some(ink) = ink {
-            self.ink = ink;
-        }
-        self.space = space;
-        let canvas = std::mem::replace(&mut self.canvas, page);
+        let canvas = self.replace_target(enclosing).canvas;
         self.canvas_swaps -= 1;
-        self.group = enclosing;
         self.gstate.restore();
 
-        let function = transfer.map(|f| Function::load(self.resources.doc(), f));
+        let function = transfer.map(|f| Function::load(self.stream.resources.doc(), f));
         let reduce = match (luminosity, cmyk) {
             (true, true) => Reduce::DeviceGray(mask_backdrop_ink(backdrop)),
             (true, false) => {
@@ -151,11 +154,12 @@ impl PageRenderer<'_> {
             }
             (false, _) => Reduce::Alpha,
         };
-        let map = std::rc::Rc::clone(&self.ink_map);
+        let map = std::rc::Rc::clone(&self.target.ink_map);
         let map = map.borrow();
         let spots = map.luts();
         let function = function.as_deref();
         let values = match canvas {
+            PageCanvas::Gray(b) => mask_values(&b, reduce, &spots, function),
             PageCanvas::Rgb(b) => mask_values(&b, reduce, &spots, function),
             PageCanvas::Rgb16(b) => mask_values(&b, reduce, &spots, function),
             PageCanvas::Ink(b) => mask_values(&b, reduce, &spots, function),
@@ -177,7 +181,7 @@ impl PageRenderer<'_> {
 
     /// The colour space of the mask group `group`, its `/Group /CS`.
     fn mask_group_space(&self, group: pdf::ObjectId) -> Option<colorspace::ColorSpace> {
-        let doc = self.resources.doc();
+        let doc = self.stream.resources.doc();
         doc.get_object(group).ok().and_then(|obj| {
             let group_dict = obj.as_stream()?.dict.get(b"Group")?;
             let cs = resolve_dict(doc, group_dict)?.get(b"CS")?.clone();
@@ -191,14 +195,14 @@ impl PageRenderer<'_> {
     /// `BC`'s component count reads `BC` by its count (see
     /// [`backdrop_rgb`]).
     fn mask_backdrop_rgb(&self, space: Option<&colorspace::ColorSpace>, bc: &[f64]) -> Srgb {
-        let doc = self.resources.doc();
+        let doc = self.stream.resources.doc();
         match space {
             Some(space) if !bc.is_empty() && space.ncomponents() == bc.len() => {
                 let target = crate::ColourTarget::new(
                     self.gstate.current().colour_intent,
                     crate::WorkingSpace::Srgb,
                 );
-                space.convert_to_srgb(doc, target, bc, self.canvas.kind().depth())
+                space.convert_to_srgb(doc, target, bc, self.target.canvas.kind().depth())
             }
             _ => backdrop_rgb(bc),
         }
@@ -229,6 +233,11 @@ impl PageRenderer<'_> {
             paint(self);
             return;
         };
+        // The snapshot is taken of the canvas the masked object paints.
+        if !self.promote_to_rgb() {
+            self.gstate.current_mut().soft_mask = Some(mask);
+            return;
+        }
         #[cfg(device_pages)]
         if self.device_recording() {
             self.record_through_soft_mask(&mask, region, paint);
@@ -249,6 +258,9 @@ impl PageRenderer<'_> {
         region: Option<PixelRect>,
         paint: impl FnOnce(&mut Self),
     ) {
+        if !self.promote_to_rgb() {
+            return;
+        }
         let region = region
             .filter(|_| mask.width == self.width && mask.height == self.height)
             .and_then(|r| self.within_clip(r));
@@ -266,7 +278,7 @@ impl PageRenderer<'_> {
             return;
         };
         paint(self);
-        with_canvas!(&mut self.canvas, |b| before.blend_back(b, &view));
+        with_canvas!(&mut self.target.canvas, |b| before.blend_back(b, &view));
     }
 
     /// Run `paint` with what it paints scaled by `coverage`, one value per
@@ -284,6 +296,9 @@ impl PageRenderer<'_> {
             rect.area(),
             "one coverage value per pixel of the rectangle"
         );
+        if !self.promote_to_rgb() {
+            return;
+        }
         let region = self.within_clip(rect);
         let Some(region) = region else {
             paint(self);
@@ -299,7 +314,7 @@ impl PageRenderer<'_> {
             return;
         };
         paint(self);
-        with_canvas!(&mut self.canvas, |b| before.blend_back(b, &view));
+        with_canvas!(&mut self.target.canvas, |b| before.blend_back(b, &view));
     }
 }
 
@@ -322,6 +337,9 @@ impl PageRenderer<'_> {
             rect.area(),
             "one coverage value per pixel of the rectangle"
         );
+        if !self.promote_to_rgb() {
+            return;
+        }
         let region = self.within_clip(rect);
         let Some(region) = region else {
             under(self);
@@ -342,7 +360,7 @@ impl PageRenderer<'_> {
         };
         self.restore_region(backdrop);
         over(self);
-        with_canvas!(&mut self.canvas, |b| painted.blend_back(b, &view));
+        with_canvas!(&mut self.target.canvas, |b| painted.blend_back(b, &view));
     }
 }
 
@@ -605,18 +623,11 @@ fn luminosity_values<P: Pixel>(
     luminosity: impl Fn([P::Sample; 3]) -> P::Sample,
     out: &mut Vec<P::Sample>,
 ) {
-    let w = group.width as usize;
-    for y in 0..group.height {
-        let row = group.row_samples(y);
-        let alpha = group.alpha_row(y);
-        for x in 0..w {
-            let a = alpha.map_or(P::Sample::MAX, |r| r[x]).wide();
-            let ia = P::Sample::max_wide() - a;
-            let px = &row[x * 3..x * 3 + 3];
-            let ch = |i: usize| P::Sample::div_max(px[i].wide() * a + bc[i].wide() * ia);
-            out.push(luminosity([ch(0), ch(1), ch(2)]));
-        }
-    }
+    mask_rows(group, out, |px, a| {
+        let ia = P::Sample::max_wide() - a;
+        let ch = |i: usize| P::Sample::div_max(px[i].wide() * a + bc[i].wide() * ia);
+        luminosity([ch(0), ch(1), ch(2)])
+    });
 }
 
 /// Append to `out` the mask values of an ink group: each pixel, its
@@ -631,18 +642,55 @@ fn device_gray_values<P: Pixel>(
 ) where
     P::Sample: CanvasSample,
 {
-    let w = group.width as usize;
-    let n = P::NCOMPS;
+    mask_rows(group, out, |px, a| {
+        let ia = P::Sample::max_wide() - a;
+        let ink = super::space_convert::fold_ink(px, spots);
+        let cmyk: [P::Sample; 4] =
+            std::array::from_fn(|i| P::Sample::div_max(ink[i].wide() * a + bc[i].wide() * ia));
+        color::cmyk::device_gray_at(cmyk)
+    });
+}
+
+/// Append to `out` the mask value `value(px, a)` of each pixel of
+/// `group`, of samples `px` and alpha `a` (opaque without an alpha plane),
+/// in row-major order.
+///
+/// `value` composites the pixel over an opaque backdrop, weighting its
+/// samples by `a`: at `a = 0` it does not depend on them.  Every
+/// transparent pixel therefore takes the value of the first pixel at alpha
+/// 0, computed once, and a run of them is appended whole.
+fn mask_rows<P: Pixel>(
+    group: &Bitmap<P>,
+    out: &mut Vec<P::Sample>,
+    value: impl Fn(&[P::Sample], <P::Sample as Sample>::Wide) -> P::Sample,
+) {
+    let (w, n) = (group.width as usize, P::NCOMPS);
+    if w == 0 || group.height == 0 {
+        return;
+    }
+    let zero = P::Sample::default();
+    let clear = value(&group.row_samples(0)[..n], Wide::ZERO);
     for y in 0..group.height {
-        let row = group.row_samples(y);
-        let alpha = group.alpha_row(y);
-        for x in 0..w {
-            let a = alpha.map_or(P::Sample::MAX, |r| r[x]).wide();
-            let ia = P::Sample::max_wide() - a;
-            let ink = super::space_convert::fold_ink(&row[x * n..(x + 1) * n], spots);
-            let cmyk: [P::Sample; 4] =
-                std::array::from_fn(|i| P::Sample::div_max(ink[i].wide() * a + bc[i].wide() * ia));
-            out.push(color::cmyk::device_gray_at(cmyk));
+        let row = &group.row_samples(y)[..w * n];
+        let Some(alpha) = group.alpha_row(y) else {
+            let max = P::Sample::max_wide();
+            out.extend(row.chunks_exact(n).map(|px| value(px, max)));
+            continue;
+        };
+        let alpha = &alpha[..w];
+        let mut x = 0;
+        while x < w {
+            let clear_run = alpha[x..].iter().position(|&a| a != zero).unwrap_or(w - x);
+            out.extend(std::iter::repeat_n(clear, clear_run));
+            x += clear_run;
+            let painted = alpha[x..].iter().position(|&a| a == zero).unwrap_or(w - x);
+            let pixels = row[x * n..(x + painted) * n].chunks_exact(n);
+            out.extend(
+                pixels
+                    .zip(&alpha[x..x + painted])
+                    .map(|(px, a)| value(px, a.wide())),
+            );
+            x += painted;
         }
     }
 }
@@ -698,6 +746,65 @@ mod tests {
         // White, pure red, and a transparent pixel showing the backdrop.
         assert_eq!(values([0, 0, 0]), [255, 77, 0]);
         assert_eq!(values([255, 255, 255]), [255, 77, 255]);
+    }
+
+    /// A bitmap of `w × h` pixels of pseudo-random colour whose alpha
+    /// holds runs of 0 and of `MAX` among other values.
+    fn mixed_alpha<P: Pixel>(w: u32, h: u32, from: impl Fn(u32) -> P::Sample) -> Bitmap<P> {
+        let mut b = Bitmap::<P>::new(w, h, 1, true);
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for y in 0..h {
+            for c in b.row_samples_mut(y).iter_mut() {
+                *c = from(next());
+            }
+        }
+        for (i, a) in b.alpha_plane_mut().unwrap().iter_mut().enumerate() {
+            *a = match (i / 5) % 4 {
+                0 => P::Sample::default(),
+                1 => P::Sample::MAX,
+                _ => from(next()),
+            };
+        }
+        b
+    }
+
+    /// The reductions of a group with transparent runs equal the
+    /// composite of every pixel over the backdrop, at both depths.
+    #[test]
+    fn mask_values_of_transparent_runs_equal_each_pixel_composited() {
+        fn check<P: Pixel>(group: &Bitmap<P>, bc: [P::Sample; 3])
+        where
+            P::Sample: CanvasSample,
+        {
+            let mut want = Vec::new();
+            for y in 0..group.height {
+                let row = group.row_samples(y);
+                let alpha = group.alpha_row(y).unwrap();
+                for x in 0..group.width as usize {
+                    let a = alpha[x].wide();
+                    let ia = P::Sample::max_wide() - a;
+                    let px = &row[x * P::NCOMPS..];
+                    let ch = |i: usize| P::Sample::div_max(px[i].wide() * a + bc[i].wide() * ia);
+                    want.push(luma([ch(0), ch(1), ch(2)]));
+                }
+            }
+            let mut got = Vec::new();
+            luminosity_values(group, bc, luma, &mut got);
+            assert_eq!(got, want);
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "the low bits")]
+        check(&mixed_alpha::<Rgb8>(23, 4, |v| v as u8), [40, 200, 90]);
+        #[expect(clippy::cast_possible_truncation, reason = "the low bits")]
+        check(
+            &mixed_alpha::<color::Rgb16>(23, 4, |v| v as u16),
+            [4000, 60_000, 900],
+        );
     }
 
     #[test]

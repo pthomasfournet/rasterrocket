@@ -111,6 +111,28 @@ enum Region {
 }
 
 impl Region {
+    /// The pixels of columns `x0..=x1` the region passes with a nonzero
+    /// coverage, as `(x0, y0, x1, y1)` inclusive; `None` when it passes
+    /// none.
+    fn bounds_within(&self, x0: i32, x1: i32) -> Option<(i32, i32, i32, i32)> {
+        match self {
+            Self::Aliased(s) => s.bounds_within(x0, x1),
+            Self::Area(t) => {
+                // A table may store rows without spans above and below its
+                // covered ones.
+                let starts = t.row_starts();
+                let covered = |&i: &usize| starts[i] < starts[i + 1];
+                let rows = 0..starts.len().saturating_sub(1);
+                let first = rows.clone().find(covered)?;
+                let last = rows.rev().find(covered)?;
+                let row_y = |i: usize| i32::try_from(i).ok().map(|i| t.y_min().saturating_add(i));
+                let (a, _, b, _) = t.bounds()?;
+                let (a, b) = (a.max(x0), b.min(x1));
+                (a <= b).then_some((a, row_y(first)?, b, row_y(last)?))
+            }
+        }
+    }
+
     fn translated(&self, dx: i32, dy: i32) -> Self {
         match self {
             Self::Aliased(s) => Self::Aliased(s.translated(dx, dy)),

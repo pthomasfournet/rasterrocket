@@ -26,7 +26,7 @@ pub(crate) fn diffs(names: &[(usize, &str)]) -> Box<[Option<Box<str>>; 256]> {
 
 /// `ahem.ttf`: a TrueType program with a `cmap` and `post` glyph names.
 pub(crate) fn ahem() -> Vec<u8> {
-    include_bytes!("../../../../font_test_data/test_data/ttf/ahem.ttf").to_vec()
+    include_bytes!("../../../../../tests/fixtures/fonts/ahem.ttf").to_vec()
 }
 
 /// [`ahem`] with its `cmap` table hidden: the table-directory tag is

@@ -681,6 +681,39 @@ fn watchdog_op_budget_fires() {
     );
 }
 
+/// The diagnostics a stopped render finishes with carry the reason it
+/// stopped; those of a render that ran to the end carry none.
+#[test]
+fn finish_reports_why_the_render_stopped() {
+    use crate::content::Operator;
+    use crate::test_helpers::empty_doc;
+
+    let doc = empty_doc();
+    let ops: Vec<Operator> = std::iter::repeat_n(Operator::EndPath, 50).collect();
+    let mut stopped = PageRenderer::new(1, 1, &doc, (1, 0));
+    stopped.set_op_budget_for_test(10);
+    stopped.set_deadline_for_test(None);
+    stopped.execute(&ops);
+    let status = stopped.budget_status().cloned();
+    assert!(status.is_some());
+    assert_eq!(stopped.finish().1.aborted, status);
+
+    let mut whole = PageRenderer::new(1, 1, &doc, (1, 0));
+    whole.execute(&ops);
+    assert_eq!(whole.finish().1.aborted, None);
+}
+
+/// A setter that configures how the page is drawn panics once an operator
+/// of the page has executed.
+#[test]
+#[should_panic(expected = "set_antialias must precede execute")]
+fn a_setter_after_execute_panics() {
+    let doc = crate::test_helpers::empty_doc();
+    let mut renderer = PageRenderer::new(1, 1, &doc, (1, 0));
+    renderer.execute(&[crate::content::Operator::EndPath]);
+    renderer.set_antialias(false, false);
+}
+
 /// A raised cancel flag stops the render before its next operator and
 /// reaches a pattern-cell renderer through the shared budget.
 #[test]
@@ -766,7 +799,7 @@ fn child_diagnostics_fold_into_parent_once() {
     let mut child = PageRenderer::new(1, 1, &doc, (1, 0));
     child.record_image_failure(None, "child".to_owned());
     child.record_missing_font(b"F9");
-    child.diag.has_images = true;
+    child.page.diag.has_images = true;
 
     child.fold_child_into(&mut parent);
     child.fold_child_into(&mut parent);
@@ -808,12 +841,12 @@ fn watchdog_budget_shared_with_child_renderer() {
     let mut child = PageRenderer::new(1, 1, &doc, (1, 0));
     child.adopt_parent_budget(&parent);
     assert_eq!(
-        child.op_budget, 10,
+        child.page.watchdog.op_budget, 10,
         "child must inherit remaining allowance"
     );
     assert_eq!(child.ops_executed_for_test(), 0);
     assert!(
-        child.deadline.is_none(),
+        child.page.watchdog.deadline.is_none(),
         "child must inherit exact deadline"
     );
 
@@ -1433,7 +1466,7 @@ fn a_decode_the_page_budget_curtailed_is_not_shared() {
         let mut renderer = PageRenderer::new(8, 8, &doc, id);
         renderer.set_document_images(Arc::clone(images));
         if let Some(work) = work {
-            renderer.tint_budget = std::rc::Rc::new(
+            renderer.page.memos.tint = std::rc::Rc::new(
                 crate::resources::image::colorspace::TintBudget::with_work(work),
             );
         }
@@ -1445,7 +1478,7 @@ fn a_decode_the_page_budget_curtailed_is_not_shared() {
     let alone = pixels(render((5, 0), &Arc::default(), None));
     let images: Arc<super::super::DocumentImages> = Arc::default();
     let curtailed = render((4, 0), &images, Some(18 * cost));
-    assert_eq!(curtailed.tint_budget.curtailments(), 1);
+    assert_eq!(curtailed.page.memos.tint.curtailments(), 1);
     let second = render((5, 0), &images, None);
     let curtailed = pixels(curtailed);
     assert_ne!(curtailed, alone, "the lattice interpolates across the step");
@@ -1572,6 +1605,54 @@ fn source_ppi_hint_is_the_image_width_over_the_page_width() {
             .expect("an image was drawn");
         assert!((ppi - 216.0).abs() < 1e-3, "scale {scale}: got {ppi}");
     }
+}
+
+/// The hint of an image drawn through a stencil `/Mask` wider than its
+/// samples is the mask's: 100 samples under a 400-sample mask across a
+/// 100 pt page are 288 PPI.
+#[test]
+fn source_ppi_hint_takes_a_wider_mask() {
+    let doc = crate::test_helpers::make_doc_with_objects(&[
+        (
+            4,
+            "<< /Type /Page /Resources << /XObject << /Im 5 0 R >> >> >>".to_owned(),
+        ),
+        (
+            5,
+            stream_object(
+                "/Type /XObject /Subtype /Image /Width 100 /Height 1 /Mask 6 0 R \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode",
+                &("80".repeat(100) + ">"),
+            ),
+        ),
+        (
+            6,
+            stream_object(
+                "/Type /XObject /Subtype /Image /Width 400 /Height 1 /ImageMask true \
+                 /Filter /ASCIIHexDecode",
+                &("00".repeat(50) + ">"),
+            ),
+        ),
+    ]);
+    let geom = PageGeometry {
+        width_pts: 100.0,
+        height_pts: 50.0,
+        rotate_cw: 0,
+        user_unit: 1.0,
+        origin_x: 0.0,
+        origin_y: 0.0,
+        media_box: None,
+        crop_box: None,
+    };
+    let view = PageView::whole(&geom, (1.0, 1.0));
+    let mut renderer = PageRenderer::with_view(&view, &doc, (4, 0));
+    renderer.execute(&crate::content::parse(b"q 100 0 0 50 0 0 cm /Im Do Q"));
+    let ppi = renderer
+        .finish()
+        .1
+        .source_ppi_hint
+        .expect("an image was drawn");
+    assert!((ppi - 288.0).abs() < 1e-3, "got {ppi}");
 }
 
 /// A font store bound to one document is refused by the renderer of
@@ -1959,9 +2040,10 @@ fn render_forms<'a>(doc: &'a Document, content: &[u8]) -> PageRenderer<'a> {
 
 /// The bytes of `renderer`'s RGB canvas.
 fn rgb_bytes(renderer: &PageRenderer<'_>) -> Vec<u8> {
-    match &renderer.canvas {
+    match &renderer.target.canvas {
         super::canvas::PageCanvas::Rgb(bitmap) => bitmap.data().to_vec(),
-        super::canvas::PageCanvas::Rgb16(_)
+        super::canvas::PageCanvas::Gray(_)
+        | super::canvas::PageCanvas::Rgb16(_)
         | super::canvas::PageCanvas::Ink(_)
         | super::canvas::PageCanvas::Ink16(_) => panic!("an RGB canvas was expected"),
     }
@@ -1974,7 +2056,9 @@ fn repeated_forms_are_parsed_once_per_resource_context() {
     let doc = form_memo_doc();
     assert!(
         render_forms(&doc, b"/F Do")
-            .form_memo
+            .page
+            .memos
+            .form
             .borrow()
             .kept
             .is_empty()
@@ -1985,11 +2069,11 @@ fn repeated_forms_are_parsed_once_per_resource_context() {
 
     let repeated = render_forms(&doc, b"/F Do /F Do /G Do /G Do");
     // /F under the page's resources, /G, and /F under /G's resources.
-    assert_eq!(repeated.form_memo.borrow().kept.len(), 3);
+    assert_eq!(repeated.page.memos.form.borrow().kept.len(), 3);
     assert_eq!(rgb_bytes(&repeated), rgb_bytes(&fresh));
 
     let page_gray = render_forms(&doc, b"/G Do /G Do /F Do /F Do");
-    assert_eq!(page_gray.form_memo.borrow().kept.len(), 3);
+    assert_eq!(page_gray.page.memos.form.borrow().kept.len(), 3);
     assert!(
         rgb_bytes(&page_gray).iter().all(|&v| v == 0),
         "the last draw is the gray image of the page's /C"
@@ -2014,7 +2098,8 @@ fn a_form_is_kept_per_colour_space_dictionary() {
     };
     let (rgb, gray) = (set(b"7 0 R"), set(b"8 0 R"));
     let mut renderer = PageRenderer::new(8, 8, &doc, (4, 0));
-    renderer.resources = renderer
+    renderer.stream.resources = renderer
+        .stream
         .resources
         .with_resources((0, 0), rgb.as_dict().unwrap());
     renderer.execute(&crate::content::parse(b"/F Do /F Do"));
@@ -2023,7 +2108,8 @@ fn a_form_is_kept_per_colour_space_dictionary() {
         [0, 255, 0],
         "RGB under the first set"
     );
-    renderer.resources = renderer
+    renderer.stream.resources = renderer
+        .stream
         .resources
         .with_resources((0, 0), gray.as_dict().unwrap());
     renderer.execute(&crate::content::parse(b"/F Do /F Do"));
@@ -2032,18 +2118,19 @@ fn a_form_is_kept_per_colour_space_dictionary() {
         "the gray image of the second set"
     );
     assert_eq!(
-        renderer.form_memo.borrow().kept.len(),
+        renderer.page.memos.form.borrow().kept.len(),
         2,
         "one per dictionary"
     );
 
     // Two contexts naming one dictionary share the parse.
-    renderer.resources = renderer
+    renderer.stream.resources = renderer
+        .stream
         .resources
         .with_resources((1, 0), gray.as_dict().unwrap());
     renderer.execute(&crate::content::parse(b"/F Do"));
     assert_eq!(
-        renderer.form_memo.borrow().kept.len(),
+        renderer.page.memos.form.borrow().kept.len(),
         2,
         "the parse is shared"
     );
@@ -2094,6 +2181,7 @@ fn short_stencil_through_a_pattern_is_an_image_failure() {
             filter: ImageFilter::Raw,
         },
         source_width: 4,
+        source_height: 4,
         interpolate: false,
         own_soft_mask: false,
         partial: None,
@@ -2457,7 +2545,7 @@ fn ink_fill(doc: &Document, content: &[u8]) -> (RasterColor, Vec<u8>) {
     let mut renderer = ink_renderer(doc);
     renderer.execute(&crate::content::parse(content));
     let fill = renderer.gstate.current().fill_color.clone();
-    let PageCanvas::Ink(ink) = &renderer.canvas else {
+    let PageCanvas::Ink(ink) = &renderer.target.canvas else {
         panic!("an ink canvas");
     };
     (fill, ink.data().to_vec())
@@ -2579,9 +2667,12 @@ mod clip;
 mod cmyk;
 mod group_overprint;
 mod group_space;
+mod image_rows;
+mod indirect;
 mod intent;
 mod overprint;
 mod trace;
+mod transfer;
 mod wide;
 
 /// Page `(4, 0)` invoking `/F`, the first of `MAX_FORM_DEPTH + 1` nested
@@ -2715,4 +2806,76 @@ fn flatness_is_capped_at_one_device_pixel() {
     let dark = one.iter().filter(|&&v| v < 128).count();
     // π · 40² ≈ 5027 pixels.
     assert!((4900..=5100).contains(&dark), "dark pixels {dark}");
+}
+
+/// A child renderer (a pattern cell or a Type 3 glyph) continues its
+/// parent's nesting: the form depth, the forms being executed and the
+/// pattern depth carry over, so the per-page bounds hold across children.
+#[test]
+fn child_renderer_inherits_nesting() {
+    use super::MAX_FORM_DEPTH;
+    use super::canvas::CanvasKind;
+    use crate::test_helpers::empty_doc;
+
+    let doc = empty_doc();
+    let mut parent = PageRenderer::new(1, 1, &doc, (1, 0));
+    parent.stream.form_depth = MAX_FORM_DEPTH - 1;
+    parent.stream.active_forms = vec![(7, 0), (9, 0)];
+    parent.stream.pattern_depth = 3;
+
+    let child = parent
+        .try_child(CanvasKind::Rgb, 4, 4, (1, 0))
+        .expect("a 4×4 child canvas");
+    assert_eq!(child.stream.form_depth, MAX_FORM_DEPTH - 1);
+    assert_eq!(child.stream.active_forms, [(7, 0), (9, 0)]);
+    assert_eq!(child.stream.pattern_depth, 3);
+}
+
+/// A content stream executed as it is read paints what the same operators
+/// paint from a slice, over several refills of the lookahead window.
+#[test]
+fn execute_stream_matches_execute() {
+    use super::LOOKAHEAD_OPS;
+    use crate::content::{Operators, parse};
+    use crate::test_helpers::empty_doc;
+
+    let doc = empty_doc();
+    let mut content = Vec::new();
+    for i in 0..3 * LOOKAHEAD_OPS {
+        let (x, y) = (i % 61, (i / 61) % 53);
+        content.extend_from_slice(format!("0.{} g {x} {y} 3 2 re f\n", i % 10).as_bytes());
+    }
+    let ops = parse(&content);
+    assert!(ops.len() > 4 * LOOKAHEAD_OPS);
+
+    let mut from_slice = PageRenderer::new(64, 64, &doc, (1, 0));
+    from_slice.execute(&ops);
+    let mut streamed = PageRenderer::new(64, 64, &doc, (1, 0));
+    streamed.execute_stream(Operators::new(&content));
+    assert_eq!(
+        streamed.ops_executed_for_test(),
+        from_slice.ops_executed_for_test()
+    );
+    assert_eq!(streamed.finish().0.data(), from_slice.finish().0.data());
+}
+
+/// A stream is read no further than the lookahead window past the operator
+/// that exhausts the budget: nothing of its length is held or decoded.
+#[test]
+fn execute_stream_reads_no_further_than_its_window() {
+    use super::LOOKAHEAD_OPS;
+    use crate::content::Operator;
+    use crate::test_helpers::empty_doc;
+
+    let doc = empty_doc();
+    let mut renderer = PageRenderer::new(1, 1, &doc, (1, 0));
+    renderer.set_op_budget_for_test(10);
+    renderer.set_deadline_for_test(None);
+
+    let mut read = 0_usize;
+    renderer.execute_stream(
+        std::iter::repeat_n(Operator::EndPath, 100 * LOOKAHEAD_OPS).inspect(|_| read += 1),
+    );
+    assert!(renderer.budget_status().is_some());
+    assert_eq!(read, 2 * LOOKAHEAD_OPS);
 }

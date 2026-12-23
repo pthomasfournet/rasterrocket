@@ -153,12 +153,21 @@ pub const BLACK_BELOW: u8 = 128;
 /// Pack the luma of a row into `out`, one bit per pixel, most significant
 /// first, 1 for black (below [`BLACK_BELOW`]).  `out` holds
 /// `luma.len().div_ceil(8)` bytes and is overwritten.
+///
+/// [`BLACK_BELOW`] is 128, so a pixel is black exactly when the sign bit of
+/// its luma is clear.  Eight pixels are read as a little-endian word, pixel
+/// `i` in byte `i`; their sign bits, moved to bit `8i`, are multiplied by
+/// `Σ 2^(63 − 9i)`, which carries bit `8i` to bit `63 − i` and no two
+/// partial products onto one bit, so the top byte holds the sign bits most
+/// significant first.
 pub(crate) fn pack_bilevel_row(luma: &[u8], out: &mut [u8]) {
+    const _: () = assert!(BLACK_BELOW == 0x80);
+    const SIGNS: u64 = 0x0101_0101_0101_0101;
+    const GATHER: u64 = 0x8040_2010_0804_0201;
     let (whole, tail) = luma.as_chunks::<8>();
     for (byte, pixels) in out.iter_mut().zip(whole) {
-        *byte = pixels
-            .iter()
-            .fold(0, |bits, &l| (bits << 1) | u8::from(l < BLACK_BELOW));
+        let signs = (u64::from_le_bytes(*pixels) >> 7) & SIGNS;
+        *byte = !signs.wrapping_mul(GATHER).to_be_bytes()[0];
     }
     if !tail.is_empty() {
         let bits = tail
@@ -232,6 +241,45 @@ impl From<::png::EncodingError> for EncodeError {
         match e {
             ::png::EncodingError::IoError(io_err) => Self::Io(io_err),
             other => Self::PngEncoder(other),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::{BLACK_BELOW, pack_bilevel_row};
+
+    /// The packed row computed pixel by pixel.
+    fn pack_pixel_by_pixel(luma: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; luma.len().div_ceil(8)];
+        for (x, &l) in luma.iter().enumerate() {
+            if l < BLACK_BELOW {
+                out[x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_luma_packs_by_its_threshold() {
+        let luma: Vec<u8> = (0..=255).collect();
+        let mut out = vec![0xA5; 32];
+        pack_bilevel_row(&luma, &mut out);
+        assert_eq!(out, pack_pixel_by_pixel(&luma));
+        assert!(out[..16].iter().all(|&b| b == 0xFF));
+        assert!(out[16..].iter().all(|&b| b == 0));
+    }
+
+    proptest! {
+        #[test]
+        fn packing_matches_a_pixel_by_pixel_threshold(
+            luma in proptest::collection::vec(any::<u8>(), 0..200),
+        ) {
+            let mut out = vec![0x5A; luma.len().div_ceil(8)];
+            pack_bilevel_row(&luma, &mut out);
+            prop_assert_eq!(out, pack_pixel_by_pixel(&luma));
         }
     }
 }

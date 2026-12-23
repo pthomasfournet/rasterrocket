@@ -204,6 +204,12 @@ impl CmykGrid {
     /// The word at which the nodes begin.
     pub const NODES: usize = Self::CELLS + 4 * 256;
 
+    /// Bytes the grid holds on the heap.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        size_of_val(&*self.words)
+    }
+
     /// The grid of the cells `cells[i][v]` of input `i` at the sample `v`
     /// (index above 16 bits, position below), the node strides `strides`,
     /// in `range`, over `nodes`, of which the first three values are

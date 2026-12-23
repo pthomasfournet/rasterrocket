@@ -4,8 +4,9 @@
 //! to decode JPEG bitstreams on the GPU, writing finished pixel bytes directly
 //! into a host `Vec<u8>` via an async CUDA stream.
 //!
-//! On the RTX 5070 (Blackwell, CC 12.0) this runs at ~10 GB/s, roughly 10–20×
-//! faster than the CPU software JPEG path for large images.  We use
+//! Dispatch is disabled by default (the interpreter's JPEG area threshold is
+//! `u32::MAX`): measured on consumer GPUs, per-image device decoding is
+//! slower than the multithreaded CPU decoder.  We use
 //! `NVJPEG_BACKEND_GPU_HYBRID` (GPU Huffman + CUDA SM IDCT/colour-convert), which
 //! scales well with many concurrent Rayon threads each owning their own decoder.
 //! `NVJPEG_BACKEND_HARDWARE` (fixed-function engine) is not used: it serialises
@@ -44,8 +45,16 @@
 
 // All nvJPEG calls are FFI through raw pointers.
 #![cfg(feature = "nvjpeg")]
+#![warn(clippy::undocumented_unsafe_blocks)]
 
 use std::ptr;
+
+use cudarc::driver::sys::{self, CUresult};
+
+use crate::cuda::{
+    CUcontext, CUstream, code, driver_present, release_primary, set_current, stream_destroy,
+    stream_synchronize,
+};
 
 // ── Raw FFI declarations ──────────────────────────────────────────────────────
 //
@@ -152,49 +161,7 @@ impl NvjpegImage {
     }
 }
 
-/// A raw CUDA stream handle as an opaque pointer.  This is the C type
-/// `CUstream` / `cudaStream_t`; we only pass it through to nvJPEG.
-type CUstream = *mut std::ffi::c_void;
-
-// CUDA driver API — context, stream, pinned host memory.
-// These functions are in libcuda.so (the NVIDIA driver library).
-unsafe extern "C" {
-    /// Initialise the CUDA driver API.  Must be called once before any other API.
-    /// `flags` must be 0.
-    fn cuInit(flags: u32) -> i32;
-    /// Get the CUDA device handle for device `ordinal`.
-    fn cuDeviceGet(device: *mut i32, ordinal: i32) -> i32;
-    /// Retain the primary context for `device`.
-    fn cuDevicePrimaryCtxRetain(ctx: *mut *mut std::ffi::c_void, device: i32) -> i32;
-    /// Release the primary context for `device`.
-    fn cuDevicePrimaryCtxRelease(device: i32) -> i32;
-    /// Set the context current on the calling thread.
-    fn cuCtxSetCurrent(ctx: *mut std::ffi::c_void) -> i32;
-    /// Create a CUDA stream in the current context.
-    /// `flags` = 0 for default (non-blocking) stream.
-    fn cuStreamCreate(stream: *mut CUstream, flags: u32) -> i32;
-    /// Destroy a CUDA stream.
-    fn cuStreamDestroy(stream: CUstream) -> i32;
-    /// Block the calling thread until all work enqueued on `stream` completes.
-    fn cuStreamSynchronize(stream: CUstream) -> i32;
-    /// Probe a context for validity.  Returns non-zero if the context is not
-    /// fully initialised (e.g. driver still recovering after a peer process crash).
-    fn cuCtxGetApiVersion(ctx: *mut std::ffi::c_void, version: *mut u32) -> i32;
-    /// Allocate page-locked (pinned) host memory.
-    ///
-    /// Pinned memory can be DMA'd by the GPU without an intermediate copy.
-    /// `nvjpegDecode` writes to `channel[0]` via the GPU; the pointer must be
-    /// pinned so the DMA transfer does not SIGSEGV on access.
-    ///
-    /// The CUDA header `cuda.h` defines `cuMemAllocHost` as a macro that
-    /// redirects to `cuMemAllocHost_v2`; we declare the v2 symbol directly here
-    /// so that the Rust FFI calls the same symbol as C code compiled with `cuda.h`.
-    /// The old `cuMemAllocHost` symbol returns `CUDA_ERROR_INVALID_CONTEXT (201)`.
-    #[link_name = "cuMemAllocHost_v2"]
-    fn cuMemAllocHost(pp: *mut *mut std::ffi::c_void, bytesize: usize) -> i32;
-    /// Free pinned host memory allocated by `cuMemAllocHost`.
-    fn cuMemFreeHost(p: *mut std::ffi::c_void) -> i32;
-}
+// The CUDA driver calls go through `cudarc::driver::sys` (`crate::cuda`).
 
 // NVJPEGAPI on Linux is the default calling convention — no special attribute.
 unsafe extern "C" {
@@ -366,7 +333,7 @@ impl PinnedBuf {
     fn alloc(len: usize) -> std::result::Result<Self, NvJpegError> {
         let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
         // SAFETY: cuMemAllocHost writes to `raw`; `len` is the allocation size.
-        let result = unsafe { cuMemAllocHost(&raw mut raw, len) };
+        let result = code(unsafe { sys::cuMemAllocHost_v2(&raw mut raw, len) });
         if result != 0 {
             return Err(NvJpegError::CudaError(result));
         }
@@ -400,7 +367,7 @@ impl Drop for PinnedBuf {
             "PinnedBuf::ptr is null — construction invariant violated"
         );
         // SAFETY: ptr came from cuMemAllocHost_v2; no other references exist at drop time.
-        let _ = unsafe { cuMemFreeHost(self.ptr.cast()) };
+        let _ = unsafe { sys::cuMemFreeHost(self.ptr.cast()) };
     }
 }
 
@@ -657,7 +624,7 @@ impl NvJpeg {
             // cannot write into freed memory after we return.
             // SAFETY: stream is valid; ignoring the sync error here is intentional —
             // we are already on an error path and can only do best-effort cleanup.
-            let _ = unsafe { cuStreamSynchronize(stream) };
+            let _ = unsafe { stream_synchronize(stream) };
             return Err(NvJpegError::NvjpegStatus(status));
         }
 
@@ -712,7 +679,7 @@ pub struct NvJpegDecoder {
     /// Raw CUDA device handle (i32 ordinal).
     device: i32,
     /// Retained primary context for `device`.  Owned by this struct; released in Drop.
-    cu_ctx: *mut std::ffi::c_void,
+    cu_ctx: CUcontext,
     /// CUDA stream created in `cu_ctx`.  Owned; destroyed in Drop.
     stream: CUstream,
 }
@@ -738,9 +705,12 @@ impl NvJpegDecoder {
     /// Panics if `cuStreamCreate` or nvJPEG initialisation reports success but
     /// returns a null handle — this would indicate a driver bug.
     pub fn new(ordinal: usize) -> Result<Self> {
+        if !driver_present() {
+            return Err(NvJpegError::CudaError(code(CUresult::CUDA_ERROR_NOT_FOUND)));
+        }
         // Step 1 — initialise the CUDA driver.  Safe to call multiple times.
         // SAFETY: flags must be 0.
-        let r = unsafe { cuInit(0) };
+        let r = code(unsafe { sys::cuInit(0) });
         if r != 0 {
             return Err(NvJpegError::CudaError(r));
         }
@@ -751,7 +721,9 @@ impl NvJpegDecoder {
         // CUDA_ERROR_INVALID_DEVICE = 101.
         let ordinal_i32 = i32::try_from(ordinal).map_err(|_| NvJpegError::CudaError(101))?;
         let mut device: i32 = 0;
-        let r = unsafe { cuDeviceGet(&raw mut device, ordinal_i32) };
+        // SAFETY: `device` is a live, writable `i32` out-parameter; the driver
+        // validates the ordinal itself.
+        let r = code(unsafe { sys::cuDeviceGet(&raw mut device, ordinal_i32) });
         if r != 0 {
             return Err(NvJpegError::CudaError(r));
         }
@@ -764,13 +736,13 @@ impl NvJpegDecoder {
         // not-yet-fully-initialised context pointer in that window; probing it
         // with cuCtxGetApiVersion distinguishes a live context from a stale one.
         // After the driver finishes cleanup (typically < 200 ms) the next retain
-        // succeeds cleanly.  Pattern confirmed by TensorFlow #51400 and Numba #2875.
-        let mut cu_ctx: *mut std::ffi::c_void = ptr::null_mut();
+        // succeeds cleanly.
+        let mut cu_ctx: CUcontext = ptr::null_mut();
         let mut ctx_ready = false;
         for attempt in 0..3_u32 {
             cu_ctx = ptr::null_mut();
             // SAFETY: cuDevicePrimaryCtxRetain writes to cu_ctx.
-            let r = unsafe { cuDevicePrimaryCtxRetain(&raw mut cu_ctx, device) };
+            let r = code(unsafe { sys::cuDevicePrimaryCtxRetain(&raw mut cu_ctx, device) });
             if r != 0 {
                 if attempt < 2 {
                     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -786,7 +758,7 @@ impl NvJpegDecoder {
             // read-only probe that does not modify driver state. It writes a u32 to
             // the out-param when the call returns CUDA_SUCCESS, leaving it untouched
             // otherwise — we never read it either way.
-            let probe = unsafe { cuCtxGetApiVersion(cu_ctx, ver.as_mut_ptr()) };
+            let probe = code(unsafe { sys::cuCtxGetApiVersion(cu_ctx, ver.as_mut_ptr()) });
             if probe == 0 {
                 ctx_ready = true;
                 break;
@@ -795,7 +767,7 @@ impl NvJpegDecoder {
                 "nvJPEG: primary context not ready (attempt {attempt}, probe={probe}), retrying"
             );
             // SAFETY: we just retained it; release before next attempt or final failure.
-            let _ = unsafe { cuDevicePrimaryCtxRelease(device) };
+            let _ = unsafe { release_primary(device) };
             if attempt < 2 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
@@ -807,9 +779,16 @@ impl NvJpegDecoder {
         }
 
         // Bind the now-verified primary context to the calling thread.
-        let r = unsafe { cuCtxSetCurrent(cu_ctx) };
+        // SAFETY: `cu_ctx` is non-null and retained above.
+        let r = unsafe { set_current(cu_ctx) };
         if r != 0 {
-            let _ = unsafe { cuDevicePrimaryCtxRelease(device) };
+            // SAFETY: the retain taken above is held and given up here, once;
+            // null is a valid argument of `cuCtxSetCurrent`, and leaves the
+            // thread bound to no released context.
+            unsafe {
+                let _ = release_primary(device);
+                let _ = set_current(ptr::null_mut());
+            }
             return Err(NvJpegError::CudaError(r));
         }
 
@@ -818,9 +797,14 @@ impl NvJpegDecoder {
         // and not to any internal context that NvJpeg::new() might push.
         let mut stream: CUstream = ptr::null_mut();
         // SAFETY: cuStreamCreate writes to `stream`; flags = 0 is default.
-        let r = unsafe { cuStreamCreate(&raw mut stream, 0) };
+        let r = code(unsafe { sys::cuStreamCreate(&raw mut stream, 0) });
         if r != 0 {
-            let _ = unsafe { cuDevicePrimaryCtxRelease(device) };
+            // SAFETY: as on the failure above: the retain is given up once,
+            // and the thread's binding cleared.
+            unsafe {
+                let _ = release_primary(device);
+                let _ = set_current(ptr::null_mut());
+            }
             return Err(NvJpegError::CudaError(r));
         }
         assert!(
@@ -833,8 +817,8 @@ impl NvJpegDecoder {
         let dec = NvJpeg::new().inspect_err(|_| {
             // SAFETY: stream was successfully created; no work enqueued yet.
             unsafe {
-                let _ = cuStreamDestroy(stream);
-                let _ = cuDevicePrimaryCtxRelease(device);
+                let _ = stream_destroy(stream);
+                let _ = release_primary(device);
             }
         })?;
 
@@ -860,7 +844,7 @@ impl NvJpegDecoder {
         // Rebind the primary context — required when decode_sync is called from
         // a thread pool where threads change between calls.
         // SAFETY: cu_ctx is valid for the lifetime of this struct.
-        let r = unsafe { cuCtxSetCurrent(self.cu_ctx) };
+        let r = unsafe { set_current(self.cu_ctx) };
         if r != 0 {
             return Err(NvJpegError::CudaError(r));
         }
@@ -869,7 +853,7 @@ impl NvJpegDecoder {
 
         // Block until the GPU DMA into the pinned buffer is complete.
         // SAFETY: stream is valid; cu_ctx is current.
-        let r = unsafe { cuStreamSynchronize(self.stream) };
+        let r = unsafe { stream_synchronize(self.stream) };
         if r != 0 {
             return Err(NvJpegError::CudaError(r));
         }
@@ -887,7 +871,7 @@ impl Drop for NvJpegDecoder {
         // SAFETY: cu_ctx is valid; we hold the primary-context retain.
         unsafe {
             // 1. Bind the context so all CUDA calls below land in the right context.
-            let _ = cuCtxSetCurrent(self.cu_ctx);
+            let _ = set_current(self.cu_ctx);
 
             // 2. Destroy the nvJPEG handle and state explicitly before releasing
             //    the context retain.  `dec` is ManuallyDrop so it does not run
@@ -896,11 +880,11 @@ impl Drop for NvJpegDecoder {
 
             // 3. Destroy the stream (no work enqueued at drop time).
             if !self.stream.is_null() {
-                let _ = cuStreamDestroy(self.stream);
+                let _ = stream_destroy(self.stream);
             }
 
             // 4. Release our retain of the primary context.
-            let _ = cuDevicePrimaryCtxRelease(self.device);
+            let _ = release_primary(self.device);
         }
     }
 }

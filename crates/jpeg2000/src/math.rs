@@ -35,8 +35,9 @@ mod inner {
 
         #[inline(always)]
         pub(crate) fn mul_add(self, mul: Self, addend: Self) -> Self {
+            // Not fused: see `super::mul_add`.
             Self {
-                inner: self.inner.mul_add(mul.inner, addend.inner),
+                inner: self.inner * mul.inner + addend.inner,
             }
         }
 
@@ -131,6 +132,109 @@ mod inner {
         }
     }
 
+    /// The number of `f32` lanes in one register at the level `S`.
+    #[inline(always)]
+    pub(crate) const fn f32_lanes<S: Simd>() -> usize {
+        <S::f32s as SimdBase<S>>::LEN
+    }
+
+    /// Sixteen lanes, for the loops whose operations need only the
+    /// [`super::Lanes`] set; it is one register at the AVX-512 level and two
+    /// or four below it.
+    #[derive(Copy, Clone)]
+    #[allow(non_camel_case_types)]
+    pub(crate) struct f32x16<S: Simd> {
+        inner: fearless_simd::f32x16<S>,
+    }
+
+    impl<S: Simd> super::Lanes<S> for f32x16<S> {
+        const LANES: usize = 16;
+
+        #[inline(always)]
+        fn from_slice(simd: S, slice: &[f32]) -> Self {
+            Self {
+                inner: fearless_simd::f32x16::from_slice(simd, slice),
+            }
+        }
+
+        #[inline(always)]
+        fn splat(simd: S, value: f32) -> Self {
+            Self {
+                inner: fearless_simd::f32x16::splat(simd, value),
+            }
+        }
+
+        #[inline(always)]
+        fn mul_add(self, mul: Self, addend: Self) -> Self {
+            // Not fused: see `super::mul_add`.
+            Self {
+                inner: self.inner * mul.inner + addend.inner,
+            }
+        }
+
+        #[inline(always)]
+        fn floor(self) -> Self {
+            Self {
+                inner: self.inner.floor(),
+            }
+        }
+
+        #[inline(always)]
+        fn store(self, slice: &mut [f32]) {
+            self.inner.store_slice(&mut slice[..16]);
+        }
+    }
+
+    impl<S: Simd> Add for f32x16<S> {
+        type Output = Self;
+        #[inline(always)]
+        fn add(self, rhs: Self) -> Self {
+            Self {
+                inner: self.inner + rhs.inner,
+            }
+        }
+    }
+
+    impl<S: Simd> Sub for f32x16<S> {
+        type Output = Self;
+        #[inline(always)]
+        fn sub(self, rhs: Self) -> Self {
+            Self {
+                inner: self.inner - rhs.inner,
+            }
+        }
+    }
+
+    impl<S: Simd> Mul for f32x16<S> {
+        type Output = Self;
+        #[inline(always)]
+        fn mul(self, rhs: Self) -> Self {
+            Self {
+                inner: self.inner * rhs.inner,
+            }
+        }
+    }
+
+    impl<S: Simd> Add<f32> for f32x16<S> {
+        type Output = Self;
+        #[inline(always)]
+        fn add(self, rhs: f32) -> Self {
+            Self {
+                inner: self.inner + rhs,
+            }
+        }
+    }
+
+    impl<S: Simd> Mul<f32> for f32x16<S> {
+        type Output = Self;
+        #[inline(always)]
+        fn mul(self, rhs: f32) -> Self {
+            Self {
+                inner: self.inner * rhs,
+            }
+        }
+    }
+
     impl<S: Simd> AddAssign for f32x8<S> {
         #[inline(always)]
         fn add_assign(&mut self, rhs: Self) {
@@ -206,33 +310,43 @@ mod inner {
 
     #[inline(always)]
     fn to_u8<S: Simd>(simd: S, values: &[f32; 16], scale: f32) -> fearless_simd::u8x16<S> {
-        let scale = fearless_simd::f32x8::splat(simd, scale);
-        let half = fearless_simd::f32x8::splat(simd, 0.5);
-        let convert = |i: usize| {
-            let v = fearless_simd::f32x8::from_slice(simd, &values[i..i + 8]) * scale + half;
-
-            // On NEON, the unsigned conversion and the narrowing saturate by themselves,
-            // which saves the explicit clamping.
-            #[cfg(target_arch = "aarch64")]
-            {
-                let (a, b) = simd.split_u32x8(simd.cvt_u32_precise_f32x8(v));
-                simd.saturating_narrow_u32x4(a, b)
-            }
-
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                use fearless_simd::Bytes;
-
-                let zero = fearless_simd::f32x8::splat(simd, 0.0);
-                let max = fearless_simd::f32x8::splat(simd, 255.0);
-                let (a, b) = simd
-                    .split_i32x8(simd.cvt_i32_f32x8(simd.min_f32x8(simd.max_f32x8(v, zero), max)));
-                simd.relaxed_narrow_i32x4(a, b).bitcast()
-            }
-        };
         // A relaxed narrow here makes LLVM fuse both steps into a 32-to-8-bit truncation,
         // which it scalarizes on wasm.
-        simd.saturating_narrow_u16x8(convert(0), convert(8))
+        simd.saturating_narrow_u16x8(
+            to_u16(simd, &values[..8], scale),
+            to_u16(simd, &values[8..], scale),
+        )
+    }
+
+    /// Eight samples times `scale`, rounded and clamped to `0..=255`.
+    ///
+    /// A function rather than a closure: a closure is compiled without the
+    /// target features of the function it is inlined into, so the vector
+    /// operations it calls would stay out of line.
+    #[inline(always)]
+    fn to_u16<S: Simd>(simd: S, values: &[f32], scale: f32) -> fearless_simd::u16x8<S> {
+        let scale = fearless_simd::f32x8::splat(simd, scale);
+        let half = fearless_simd::f32x8::splat(simd, 0.5);
+        let v = fearless_simd::f32x8::from_slice(simd, values) * scale + half;
+
+        // On NEON, the unsigned conversion and the narrowing saturate by themselves,
+        // which saves the explicit clamping.
+        #[cfg(target_arch = "aarch64")]
+        {
+            let (a, b) = simd.split_u32x8(simd.cvt_u32_precise_f32x8(v));
+            simd.saturating_narrow_u32x4(a, b)
+        }
+
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            use fearless_simd::Bytes;
+
+            let zero = fearless_simd::f32x8::splat(simd, 0.0);
+            let max = fearless_simd::f32x8::splat(simd, 255.0);
+            let (a, b) =
+                simd.split_i32x8(simd.cvt_i32_f32x8(simd.min_f32x8(simd.max_f32x8(v, zero), max)));
+            simd.relaxed_narrow_i32x4(a, b).bitcast()
+        }
     }
 
     const THREE_WAY: [[[u8; 16]; 3]; 3] = three_way_indices();
@@ -432,6 +546,121 @@ mod inner {
         }
     }
 
+    /// The number of `f32` lanes in one register: one, without SIMD.
+    #[inline(always)]
+    pub(crate) const fn f32_lanes<S: Simd>() -> usize {
+        1
+    }
+
+    /// Sixteen lanes, for the loops whose operations need only the
+    /// [`super::Lanes`] set.
+    #[derive(Copy, Clone)]
+    #[allow(non_camel_case_types)]
+    pub(crate) struct f32x16<S: Simd> {
+        val: [f32; 16],
+        _marker: PhantomData<S>,
+    }
+
+    impl<S: Simd> f32x16<S> {
+        #[inline(always)]
+        fn map(self, f: impl Fn(f32) -> f32) -> Self {
+            Self {
+                val: self.val.map(f),
+                _marker: PhantomData,
+            }
+        }
+
+        #[inline(always)]
+        fn zip(self, rhs: Self, f: impl Fn(f32, f32) -> f32) -> Self {
+            Self {
+                val: core::array::from_fn(|i| f(self.val[i], rhs.val[i])),
+                _marker: PhantomData,
+            }
+        }
+    }
+
+    impl<S: Simd> super::Lanes<S> for f32x16<S> {
+        const LANES: usize = 16;
+
+        #[inline(always)]
+        fn from_slice(_simd: S, slice: &[f32]) -> Self {
+            let mut val = [0.0_f32; 16];
+            val.copy_from_slice(&slice[..16]);
+            Self {
+                val,
+                _marker: PhantomData,
+            }
+        }
+
+        #[inline(always)]
+        fn splat(_simd: S, value: f32) -> Self {
+            Self {
+                val: [value; 16],
+                _marker: PhantomData,
+            }
+        }
+
+        #[inline(always)]
+        fn mul_add(self, mul: Self, addend: Self) -> Self {
+            Self {
+                val: core::array::from_fn(|i| {
+                    super::mul_add(self.val[i], mul.val[i], addend.val[i])
+                }),
+                _marker: PhantomData,
+            }
+        }
+
+        #[inline(always)]
+        fn floor(self) -> Self {
+            self.map(super::floor_f32)
+        }
+
+        #[inline(always)]
+        fn store(self, slice: &mut [f32]) {
+            slice[..16].copy_from_slice(&self.val);
+        }
+    }
+
+    impl<S: Simd> Add for f32x16<S> {
+        type Output = Self;
+        #[inline(always)]
+        fn add(self, rhs: Self) -> Self {
+            self.zip(rhs, |a, b| a + b)
+        }
+    }
+
+    impl<S: Simd> Sub for f32x16<S> {
+        type Output = Self;
+        #[inline(always)]
+        fn sub(self, rhs: Self) -> Self {
+            self.zip(rhs, |a, b| a - b)
+        }
+    }
+
+    impl<S: Simd> Mul for f32x16<S> {
+        type Output = Self;
+        #[inline(always)]
+        fn mul(self, rhs: Self) -> Self {
+            self.zip(rhs, |a, b| a * b)
+        }
+    }
+
+    impl<S: Simd> Add<f32> for f32x16<S> {
+        type Output = Self;
+        #[inline(always)]
+        fn add(self, rhs: f32) -> Self {
+            self.map(|a| a + rhs)
+        }
+    }
+
+    impl<S: Simd> Mul<f32> for f32x16<S> {
+        type Output = Self;
+        #[inline(always)]
+        fn mul(self, rhs: f32) -> Self {
+            self.map(|a| a * rhs)
+        }
+    }
+
     impl<S: Simd> AddAssign for f32x8<S> {
         #[inline(always)]
         fn add_assign(&mut self, rhs: Self) {
@@ -495,38 +724,18 @@ mod inner {
     pub(crate) use simd_dispatch as dispatch;
 }
 
-// Note that these polyfills can be very imprecise, but hopefully good enough
-// for the vast majority of cases.
-
+/// `a × b + c` with the product rounded to `f32` before the sum.
+///
+/// The operation is not fused, here or in the vector kernels: a fused
+/// multiply-add rounds once, so a decoder that fused where the CPU or the
+/// build offers the instruction would return samples that depend on both.
 #[inline(always)]
 pub(crate) fn mul_add(a: f32, b: f32, c: f32) -> f32 {
-    #[cfg(all(
-        feature = "std",
-        any(
-            all(
-                any(target_arch = "x86", target_arch = "x86_64"),
-                target_feature = "fma"
-            ),
-            all(target_arch = "aarch64", target_feature = "neon")
-        )
-    ))]
-    {
-        f32::mul_add(a, b, c)
-    }
-    #[cfg(not(all(
-        feature = "std",
-        any(
-            all(
-                any(target_arch = "x86", target_arch = "x86_64"),
-                target_feature = "fma"
-            ),
-            all(target_arch = "aarch64", target_feature = "neon")
-        )
-    )))]
-    {
-        a * b + c
-    }
+    a * b + c
 }
+
+// Note that these polyfills can be very imprecise, but hopefully good enough
+// for the vast majority of cases.
 
 #[inline(always)]
 pub(crate) fn floor_f32(x: f32) -> f32 {
@@ -594,6 +803,79 @@ pub(crate) fn max_f32(a: f32, b: f32) -> f32 {
 }
 
 pub(crate) use inner::*;
+
+/// The operations of a vector of [`Lanes::LANES`] samples that the wavelet
+/// lifting steps use, so that one formula serves every width.
+pub(crate) trait Lanes<S: Simd>:
+    Copy
+    + core::ops::Add<Output = Self>
+    + core::ops::Sub<Output = Self>
+    + core::ops::Mul<Output = Self>
+    + core::ops::Add<f32, Output = Self>
+    + core::ops::Mul<f32, Output = Self>
+{
+    const LANES: usize;
+
+    /// The first `LANES` samples of `slice`.
+    fn from_slice(simd: S, slice: &[f32]) -> Self;
+
+    fn splat(simd: S, value: f32) -> Self;
+
+    /// `self × mul + addend`, the product rounded before the sum.
+    fn mul_add(self, mul: Self, addend: Self) -> Self;
+
+    fn floor(self) -> Self;
+
+    /// Stores the lanes in the first `LANES` samples of `slice`.
+    fn store(self, slice: &mut [f32]);
+}
+
+impl<S: Simd> Lanes<S> for f32x8<S> {
+    const LANES: usize = SIMD_WIDTH;
+
+    #[inline(always)]
+    fn from_slice(simd: S, slice: &[f32]) -> Self {
+        Self::from_slice(simd, slice)
+    }
+
+    #[inline(always)]
+    fn splat(simd: S, value: f32) -> Self {
+        Self::splat(simd, value)
+    }
+
+    #[inline(always)]
+    fn mul_add(self, mul: Self, addend: Self) -> Self {
+        Self::mul_add(self, mul, addend)
+    }
+
+    #[inline(always)]
+    fn floor(self) -> Self {
+        Self::floor(self)
+    }
+
+    #[inline(always)]
+    fn store(self, slice: &mut [f32]) {
+        Self::store(self, slice);
+    }
+}
+
+#[cfg(all(test, feature = "simd"))]
+std::thread_local! {
+    /// The level [`level`] returns on this thread instead of the detected
+    /// one.
+    pub(crate) static FORCED_LEVEL: core::cell::Cell<Option<Level>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// The SIMD level the kernels run at: the highest the CPU supports.
+#[inline]
+pub(crate) fn level() -> Level {
+    #[cfg(all(test, feature = "simd"))]
+    if let Some(level) = FORCED_LEVEL.get() {
+        return level;
+    }
+    Level::new()
+}
 
 /// A wrapper around `Vec<f32>` that pads the vector to a multiple of `N` elements.
 /// This allows SIMD operations to safely process the data without bounds checking

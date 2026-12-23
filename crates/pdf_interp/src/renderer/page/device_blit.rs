@@ -4,14 +4,14 @@
 
 #![cfg(feature = "cache")]
 
-#[cfg(device_pages)]
+#[cfg(any(feature = "vulkan", all(windows, feature = "d3d12")))]
 use std::sync::Arc;
 
 use gpu::GpuCtx;
 use gpu::blit::BlitBbox;
-#[cfg(device_pages)]
+#[cfg(any(feature = "vulkan", all(windows, feature = "d3d12")))]
 use gpu::cache::{CacheBackend, DeviceImageCache, ImageCache};
-use gpu::cache::{CachedDeviceImage, CachedImage, DevicePageBuffer};
+use gpu::cache::{CachedDeviceImage, CachedImage};
 use raster::pipe::ChannelMask;
 
 use super::super::color::PROCESS_CHANNELS;
@@ -70,7 +70,7 @@ impl PageRenderer<'_> {
         let ImageData::Gpu(cached) = &img.data else {
             return None;
         };
-        let cache = &self.cache_state.as_ref()?.cache;
+        let cache = &self.devices.cache_state.as_ref()?.cache;
         let pixels = cache
             .download(cached)
             .map_err(|e| {
@@ -112,7 +112,10 @@ impl PageRenderer<'_> {
         (overprint, separator): (Option<ChannelMask>, &Separator),
     ) -> Result<Option<crate::resources::ImageDescriptor>, String> {
         debug_assert!(img.smask.is_none(), "device-resident images carry no mask");
-        if self.canvas.kind().depth() == color::SampleDepth::Sixteen {
+        if !self.promote_to_rgb() {
+            return Ok(None);
+        }
+        if self.target.canvas.kind().depth() == color::SampleDepth::Sixteen {
             return self
                 .host_copy(img, "a 16-bit canvas")
                 .map(Some)
@@ -124,7 +127,8 @@ impl PageRenderer<'_> {
         }
         match self.try_gpu_blit_image(cached, grid, grid_clip, (overprint, separator)) {
             BlitOutcome::Drawn => {
-                self.diag.device_image_blits = self.diag.device_image_blits.saturating_add(1);
+                self.page.diag.device_image_blits =
+                    self.page.diag.device_image_blits.saturating_add(1);
                 Ok(None)
             }
             // Nothing is on the bitmap yet: the host copy, when the
@@ -186,7 +190,7 @@ impl PageRenderer<'_> {
             )
         };
         let page = (self.width, self.height);
-        let Some(cache_state) = self.cache_state.as_mut() else {
+        let Some(cache_state) = self.devices.cache_state.as_mut() else {
             // Shouldn't happen: ImageData::Gpu only originates from a
             // wired-in cache.  Defensive check; cheap.
             return BlitOutcome::NotStarted;
@@ -194,15 +198,15 @@ impl PageRenderer<'_> {
         // The kernel's samples are sRGB: on an RGB canvas they map through
         // the transfer function here, on an ink canvas the compositor
         // converts them to ink and maps that, as the CPU blit does.
-        let kind = self.canvas.kind();
+        let kind = self.target.canvas.kind();
         debug_assert_eq!(
             kind.depth(),
             color::SampleDepth::Eight,
             "a 16-bit canvas draws the host copy"
         );
         let rgb_transfer = transfer.as_deref().filter(|_| kind == CanvasKind::Rgb);
-        let gpu_ctx = self.gpu_ctx.as_deref();
-        with_canvas!(&mut self.canvas, |bitmap| {
+        let gpu_ctx = self.devices.gpu_ctx.as_deref();
+        with_canvas!(&mut self.target.canvas, |bitmap| {
             let mut compositor = ImageCompositor::new(bitmap, &paint, separator);
             match kind {
                 CanvasKind::Rgb => {}
@@ -259,10 +263,14 @@ fn blit_on_cuda(
         log::debug!("blit_image: GPU image blit skipped — no GpuCtx attached");
         return BlitOutcome::NotStarted;
     };
-    // Lazy-allocate the per-page device buffer on first GPU
-    // image; subsequent images on the same page reuse it.
+    if gpu_ctx.is_lost() {
+        log::debug!("blit_image: GPU image blit skipped — the CUDA context is lost");
+        return BlitOutcome::NotStarted;
+    }
+    // Lend the page's device buffer from the context's pool on the first
+    // GPU image; later images on the same page reuse it.
     if state.page_buffer.is_none() {
-        match DevicePageBuffer::new(gpu_ctx.stream(), width, height) {
+        match gpu_ctx.page_buffer(width, height) {
             Ok(buf) => state.page_buffer = Some(buf),
             Err(e) => {
                 log::warn!("blit_image: DevicePageBuffer alloc failed: {e}");
@@ -313,7 +321,7 @@ fn blit_on_cuda(
 /// kernel and the target's download run as one page on `cache`'s backend
 /// ([`gpu::backend::blit_image`], with buffers pooled on the backend), and
 /// the box is passed to `composite` whole.
-#[cfg(device_pages)]
+#[cfg(any(feature = "vulkan", all(windows, feature = "d3d12")))]
 fn blit_on_device<B: CacheBackend<Device = Arc<B>>>(
     cache: &DeviceImageCache<B>,
     image: &CachedDeviceImage<B>,
@@ -356,7 +364,7 @@ fn blit_on_device<B: CacheBackend<Device = Arc<B>>>(
 }
 
 /// The outcome of an image whose backend is not that of the page's cache.
-#[cfg(device_pages)]
+#[cfg(any(feature = "vulkan", all(windows, feature = "d3d12")))]
 fn backend_mismatch() -> BlitOutcome {
     log::warn!("blit_image: an image reached a cache of another backend");
     BlitOutcome::NotStarted
@@ -392,6 +400,7 @@ mod tests {
                 filter: ImageFilter::Dct,
             },
             source_width: 8,
+            source_height: 8,
             interpolate: false,
             own_soft_mask: false,
             partial: None,
@@ -400,7 +409,10 @@ mod tests {
             intent: crate::RenderingIntent::RelativeColorimetric,
         };
         r.blit_image(&decoded, Some(b"Im0"));
-        (r.rgb_canvas().data().to_vec(), r.diag.image_failures.len())
+        (
+            r.rgb_canvas().data().to_vec(),
+            r.page.diag.image_failures.len(),
+        )
     }
 
     /// A CUDA image the blit cannot draw (the page has no CUDA context)

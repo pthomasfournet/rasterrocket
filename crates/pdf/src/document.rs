@@ -7,10 +7,9 @@
 //! memory.
 
 use std::{
-    collections::HashMap,
     path::Path,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -19,12 +18,13 @@ use memmap2::Mmap;
 
 use crate::{
     crypt::{OpenOptions, Password, SecurityHandler},
-    derived::DerivedCache,
-    dictionary::Dictionary,
+    derived::{ContentKey, Derived, DerivedCache, Source},
+    dictionary::{DictRef, Dictionary},
     direct_nodes::{DirectNodes, PAGES_ROOT_SLOT},
-    error::PdfError,
+    error::{EncryptionError, PdfError},
     linearization::LinearizationHints,
     object::{MAX_OBJECT_NUMBER, Object, ObjectId, parse_indirect_object},
+    object_cache::ObjectCache,
     objstm::ObjStmCache,
     repair::scan_objects,
     stream::decode_stream,
@@ -171,8 +171,9 @@ pub struct Document {
     /// document's lifetime.  A reference resolves by number alone: one whose
     /// generation differs from the entry's still reaches that object rather
     /// than null (§7.3.10), since writers emit such references in files that
-    /// display correctly elsewhere.
-    cache: Mutex<HashMap<u32, Arc<Object>>>,
+    /// display correctly elsewhere.  Stream objects, which hold their
+    /// bodies, are kept within a byte budget.
+    cache: ObjectCache,
     /// Object-stream decompression cache (shared across threads).
     objstm: ObjStmCache,
     /// Catalogue object ID, resolved once from the trailer.
@@ -426,7 +427,7 @@ impl Document {
             data,
             base,
             xref,
-            cache: Mutex::new(HashMap::new()),
+            cache: ObjectCache::default(),
             objstm: ObjStmCache::new(),
             catalog_id: OnceLock::new(),
             pages_root_id: OnceLock::new(),
@@ -442,9 +443,7 @@ impl Document {
         };
         if let Some(encrypt) = doc.xref.trailer.get(b"Encrypt").cloned() {
             if !options.decrypt_authorized {
-                return Err(PdfError::EncryptedDocument(
-                    crate::crypt::msg_gate_declined(),
-                ));
+                return Err(PdfError::EncryptedDocument(EncryptionError::NotAuthorised));
             }
             doc.install_security_handler(
                 &encrypt,
@@ -469,17 +468,19 @@ impl Document {
             Object::Reference(id) => {
                 self.encrypt_id = Some(id.0);
                 self.get_dict(*id).map_err(|e| {
-                    PdfError::EncryptedDocument(format!(
-                        "document is encrypted but its /Encrypt dictionary cannot be read: {e}"
+                    PdfError::EncryptedDocument(EncryptionError::UnreadableDictionary(
+                        e.to_string(),
                     ))
                 })?
             }
-            Object::Dictionary(d) => Arc::new(d.clone()),
+            Object::Dictionary(d) => DictRef::direct(d),
             other => {
-                return Err(PdfError::EncryptedDocument(format!(
-                    "document is encrypted but /Encrypt is {}, not a dictionary",
-                    other.enum_variant()
-                )));
+                return Err(PdfError::EncryptedDocument(
+                    EncryptionError::UnreadableDictionary(format!(
+                        "/Encrypt is {}, not a dictionary",
+                        other.enum_variant()
+                    )),
+                ));
             }
         };
         let id0 = self
@@ -547,41 +548,61 @@ impl Document {
                     detail: "above the largest object number and no direct page-tree node".into(),
                 });
         }
-        {
-            // Poison recovery: a previous panic while holding the lock left the
-            // mutex poisoned. The cache is just a memo of immutable parses, so
-            // the inner state is safe to keep using.
-            let guard = self
-                .cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(obj) = guard.get(&id.0) {
-                return Ok(Arc::clone(obj));
-            }
+        if let Some(obj) = self.cache.get(id.0) {
+            return Ok(obj);
         }
-
         let obj = self.parse_object_uncached(id, depth)?;
-        let arc = Arc::new(self.with_direct_filters(obj, depth));
-        let _ = self
+        Ok(self
             .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.0, Arc::clone(&arc));
-        Ok(arc)
+            .insert(id.0, self.with_direct_filters(obj, depth)))
     }
 
     /// The value of type `T` derived from object `id`, computed by `make` on
-    /// the first request and shared by every later one for the lifetime of
-    /// the document.  A `None` from `make` is memoised as well.
+    /// the first request and shared by every later one while the document
+    /// holds it.  A `None` from `make` is memoised as well.
     ///
     /// For values that are expensive to compute and depend only on the
     /// object, such as a decoded dictionary that many streams refer to.
-    pub fn derived<T: std::any::Any + Send + Sync>(
+    /// The document holds derived values up to
+    /// [`DERIVED_BUDGET`](crate::DERIVED_BUDGET) bytes, dropping those least
+    /// recently requested past it; a value dropped is computed again by
+    /// the `make` of its next request.
+    pub fn derived<T: Derived>(
         &self,
         id: ObjectId,
         make: impl FnOnce() -> Option<T>,
     ) -> Option<Arc<T>> {
-        self.derived.get_or_derive(id, make)
+        self.derived.get_or_derive(Source::Object(id), make)
+    }
+
+    /// The value of type `T` derived from the content of digest `key`,
+    /// computed by `make` on the first request and shared, as
+    /// [`Self::derived`] shares a value, by every request of the same key,
+    /// whichever objects hold the content.
+    pub fn derived_from_content<T: Derived>(
+        &self,
+        key: ContentKey,
+        make: impl FnOnce() -> Option<T>,
+    ) -> Option<Arc<T>> {
+        self.derived.get_or_derive(Source::Content(key), make)
+    }
+
+    /// Weigh again `value`, derived from object `id`, after a part of it
+    /// made after its request grew it, so the budget counts it at once;
+    /// nothing when the document no longer holds it.
+    pub fn reweigh_derived<T: Derived>(&self, id: ObjectId, value: &Arc<T>) {
+        self.derived.reweigh(Source::Object(id), value);
+    }
+
+    /// [`Self::reweigh_derived`] for a value derived from content `key`.
+    pub fn reweigh_from_content<T: Derived>(&self, key: ContentKey, value: &Arc<T>) {
+        self.derived.reweigh(Source::Content(key), value);
+    }
+
+    /// Bytes of derived values the document holds, as last weighed.
+    #[must_use]
+    pub fn derived_bytes(&self) -> usize {
+        self.derived.bytes()
     }
 
     /// Replace indirect references in a stream's `/Filter` and `/DecodeParms`
@@ -885,35 +906,26 @@ impl Document {
 
     // ── Typed dictionary accessors ────────────────────────────────────────────
 
-    /// Resolve `id` and return it as a dictionary.
-    ///
-    /// Currently clones the dictionary out of the cached `Arc<Object>` because
-    /// stable Rust has no zero-copy way to project an `Arc<Object>` to an
-    /// `Arc<Dictionary>` (the dict lives inside the enum variant). Hot
-    /// repeat-lookup callers (e.g. per-page resource resolution) should cache
-    /// the result themselves; the dict is hashed and small (~tens of entries)
-    /// so the clone cost is bounded.
+    /// Resolve `id` and return it as a dictionary: the object itself, or a
+    /// stream's dictionary, shared with the object cache.
     ///
     /// # Errors
     /// The errors of [`Self::get_object`], and [`PdfError::BadObject`] when
     /// the object is neither a dictionary nor a stream.
-    pub fn get_dict(&self, id: ObjectId) -> Result<Arc<Dictionary>, PdfError> {
+    pub fn get_dict(&self, id: ObjectId) -> Result<DictRef<'static>, PdfError> {
         let obj = self.get_object(id)?;
-        match obj.as_ref() {
-            Object::Dictionary(d) => Ok(Arc::new(d.clone())),
-            Object::Stream(s) => Ok(Arc::new(s.dict.clone())),
-            _ => Err(PdfError::BadObject {
-                id: id.0,
-                detail: format!("expected Dictionary or Stream, got {}", obj.enum_variant()),
-            }),
-        }
+        let variant = obj.enum_variant();
+        DictRef::shared(obj).ok_or_else(|| PdfError::BadObject {
+            id: id.0,
+            detail: format!("expected Dictionary or Stream, got {variant}"),
+        })
     }
 
     /// Alias for [`Self::get_dict`].
     ///
     /// # Errors
     /// The errors of [`Self::get_dict`].
-    pub fn get_dictionary(&self, id: ObjectId) -> Result<Arc<Dictionary>, PdfError> {
+    pub fn get_dictionary(&self, id: ObjectId) -> Result<DictRef<'static>, PdfError> {
         self.get_dict(id)
     }
 
@@ -947,7 +959,7 @@ impl Document {
     /// [`PdfError::MissingKey`] or [`PdfError::BadObject`] when the trailer
     /// `/Root` is absent or not a reference, and the errors of
     /// [`Self::get_dict`].
-    pub fn catalog(&self) -> Result<Arc<Dictionary>, PdfError> {
+    pub fn catalog(&self) -> Result<DictRef<'static>, PdfError> {
         let id = self.catalog_id()?;
         self.get_dict(id)
     }

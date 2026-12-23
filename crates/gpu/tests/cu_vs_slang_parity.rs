@@ -1,17 +1,14 @@
-//! Parity tests: same kernel via CUDA (`.cu`-via-`nvcc`) and Vulkan
-//! (`.slang`-via-`slangc`).
+//! Parity tests of the Vulkan kernels (`.slang` via `slangc`) against the
+//! host's evaluators: each test runs a small representative input
+//! through a Vulkan kernel and asserts byte-equal output with the CPU
+//! reference.  The file name is historical: it holds no CUDA test (the
+//! CUDA ICC kernel is checked against the host in
+//! `cuda_backend_per_page.rs`).
 //!
-//! Each test composes a small representative input, runs it through
-//! the Vulkan kernel and a reference (the CUDA kernel or the host evaluator),
-//! and asserts byte-equal output.
-//!
-//! Gated on the `vulkan` feature.  CUDA-side tests are additionally
-//! gated on `gpu-validation` so machines without a CUDA device still
-//! run the Vulkan side and validate against a CPU reference.
+//! Gated on the `vulkan` feature.
 //!
 //! Run with:
 //!   `cargo test -p rasterrocket-gpu --features vulkan --test cu_vs_slang_parity`
-//!   `cargo test -p rasterrocket-gpu --features 'vulkan,gpu-validation' --test cu_vs_slang_parity`
 
 #![cfg(feature = "vulkan")]
 #![expect(

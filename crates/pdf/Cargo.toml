@@ -18,6 +18,8 @@ categories  = ["parser-implementations", "encoding"]
 flate2      = { workspace = true }
 libdeflater = { version = "1", optional = true }
 memmap2     = { version = "0.9" }
+# Substring search for stream terminators.
+memchr      = { version = "2" }
 weezl       = { workspace = true }
 brotli-decompressor = { version = "6" }
 log         = { workspace = true }

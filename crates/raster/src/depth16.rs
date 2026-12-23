@@ -10,8 +10,8 @@
 
 use crate::bitmap::Bitmap;
 use crate::clip::Clip;
-use crate::fill::fill;
-use crate::pipe::{GroupBackdrop, PipeSrc, PipeState, TransferSet, blend, render_span};
+use crate::fill::{FillRule, FillShape, fill};
+use crate::pipe::{GroupBackdrop, PipeSrc, PipeState, blend, render_span};
 use crate::shading::ColorRamp;
 use crate::shading::axial::AxialPattern;
 use crate::testutil::{identity_matrix, rect_path};
@@ -57,7 +57,6 @@ fn pipe<S: Sample>(mode: BlendMode, a_input: S) -> PipeState<'static, S> {
     PipeState {
         blend_mode: mode,
         a_input,
-        transfer: TransferSet::identity_rgb(),
         backdrop: None,
         overprint: None,
         gray: None,
@@ -351,22 +350,28 @@ fn an_antialiased_shaded_fill_agrees_with_8_bits() {
     fill::<Rgb8>(
         &mut b8,
         &clip,
-        &path,
+        &FillShape {
+            path: &path,
+            matrix: &m,
+            flatness: 1.0,
+            antialias: true,
+            rule: FillRule::NonZero,
+        },
         &pipe(BlendMode::Normal, 200),
         &PipeSrc::Pattern(&a8),
-        &m,
-        1.0,
-        true,
     );
     fill::<Rgb16>(
         &mut b16,
         &clip,
-        &path,
+        &FillShape {
+            path: &path,
+            matrix: &m,
+            flatness: 1.0,
+            antialias: true,
+            rule: FillRule::NonZero,
+        },
         &pipe(BlendMode::Normal, <u16 as Sample>::from_u8(200)),
         &PipeSrc::Pattern(&a16),
-        &m,
-        1.0,
-        true,
     );
     for y in 0..h {
         assert!(worst(b16.row_samples(y), b8.row_samples(y)) <= 1, "row {y}");
@@ -388,17 +393,20 @@ fn a_transparency_group_agrees_with_8_bits() {
             y_max: 7,
             isolated: true,
         };
-        let mut group = begin_group(&parent, None, &clip, params, Bitmap::new(w, h, 1, true));
+        let mut group = begin_group(&parent, &clip, params, Bitmap::new(w, h, 1, true));
         let colour = vec![paint; P::NCOMPS];
         fill::<P>(
             &mut group.bitmap,
             &clip,
-            &rect_path(1.4, 1.2, 14.7, 6.6),
+            &FillShape {
+                path: &rect_path(1.4, 1.2, 14.7, 6.6),
+                matrix: &identity_matrix(),
+                flatness: 1.0,
+                antialias: true,
+                rule: FillRule::NonZero,
+            },
             &pipe(BlendMode::Normal, P::Sample::MAX),
             &PipeSrc::Solid(&colour),
-            &identity_matrix(),
-            1.0,
-            true,
         );
         let _ = paint_group(&mut parent, group, &pipe(BlendMode::Multiply, opacity));
         parent

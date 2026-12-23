@@ -55,10 +55,10 @@ pub(crate) mod testutil;
 
 pub use bitmap::{Bitmap, BitmapAllocError, BitmapBuffers, interleave_alpha, push_with_alpha};
 pub use clip::{Clip, ClipResult, ClipRows, RegionKey, RowClip};
-pub use fill::{eo_fill, fill, fill_area};
+pub use fill::{FillRule, FillShape, fill, fill_area};
 pub use glyph::{GlyphBitmap, blit_glyph, fill_glyph};
 pub use path::{Path, PathBuilder, PathFlags, PathPoint, StrokeAdjustHint};
-pub use pipe::{ChannelMask, GrayBlend, Pattern, PipeSrc, PipeState, TransferSet};
+pub use pipe::{ChannelMask, GrayBlend, Pattern, PipeSrc, PipeState};
 pub use scanner::iter::ScanIterator;
 pub use scanner::{Intersect, ScannerTooLarge, XPathScanner};
 pub use screen::HalftoneScreen;
@@ -68,10 +68,11 @@ pub use shading::function::FunctionPattern;
 pub use shading::gouraud::{GouraudVertex, gouraud_triangle_fill, gouraud_triangle_spans};
 pub use shading::radial::RadialPattern;
 pub use shading::shaded_fill;
-pub use simd::{blend_solid_gray8, blend_solid_rgb8, composite_aa_rgb8_opaque, unpack_mono_row};
-pub use stroke::{
-    StrokeParams, aa_stroke_coverage, aa_stroke_outline, hairline_runs, stroke, stroke_outline,
+pub use simd::{
+    CanvasInFlight, Kernel, blend_solid_gray8, blend_solid_rgb8, composite_aa_rgb8_opaque,
+    expand_gray8_to_rgb8, unpack_mono_row, vectorised,
 };
+pub use stroke::{StrokeParams, aa_stroke_outline, hairline_runs, stroke, stroke_outline};
 pub use tiling::{CELL_PHASES, CellPhase, Lattice, TiledPattern};
 pub use types::*;
 pub use xpath::{PixelModel, XPath, XPathFlags, XPathSeg};

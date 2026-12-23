@@ -7,12 +7,9 @@
 //! linearly from `[0, 2^bits − 1]` onto their `Decode` interval, and the
 //! coordinates then through the CTM to device space.
 
-use pdf::Dictionary;
-
 use super::mesh::{CornerSource, MeshVertex};
 use super::transform_point;
-use crate::resources::dict_ext::DictExt;
-use crate::resources::obj_to_f64;
+use crate::resources::DictView;
 
 /// Bit-stream reader for packed mesh vertex data.
 ///
@@ -84,8 +81,8 @@ const VALID_FLAG_BITS: &[u8] = &[2, 4, 8];
 
 /// The integer under `key` when it is one of `valid`; `None`, with a
 /// warning naming mesh type `shading_type`, otherwise.
-fn parse_bits_field(sh: &Dictionary, key: &str, valid: &[u8], shading_type: u8) -> Option<u8> {
-    let Some(v) = sh.get_i64(key.as_bytes()) else {
+fn parse_bits_field(sh: DictView<'_>, key: &str, valid: &[u8], shading_type: u8) -> Option<u8> {
+    let Some(v) = sh.i64(key.as_bytes()) else {
         log::warn!("shading/type{shading_type}: {key} is missing — skipping the shading");
         return None;
     };
@@ -100,7 +97,7 @@ fn parse_bits_field(sh: &Dictionary, key: &str, valid: &[u8], shading_type: u8) 
 
 /// `BitsPerFlag` of mesh type `shading_type`; `None`, logged, when absent
 /// or not a legal value.
-pub(super) fn parse_bits_per_flag(sh: &Dictionary, shading_type: u8) -> Option<u8> {
+pub(super) fn parse_bits_per_flag(sh: DictView<'_>, shading_type: u8) -> Option<u8> {
     parse_bits_field(sh, "BitsPerFlag", VALID_FLAG_BITS, shading_type)
 }
 
@@ -120,7 +117,7 @@ impl<'a> VertexFormat<'a> {
     /// intervals `decode` and target-space CTM `ctm`.  `None`, logged, when
     /// `BitsPerCoordinate` or `BitsPerComponent` is absent or not legal.
     pub(super) fn parse(
-        sh: &Dictionary,
+        sh: DictView<'_>,
         shading_type: u8,
         decode: &'a [f64],
         ctm: &'a [f64; 6],
@@ -210,12 +207,9 @@ const fn max_value(bits: u8) -> f64 {
 /// `[xmin xmax ymin ymax c0min c0max …]` (PDF Table 83).  An absent array,
 /// or one of the wrong length, is logged and replaced by `[0, 1]` for each
 /// slot.
-pub(super) fn read_decode_array(sh: &Dictionary, n_channels: usize) -> Vec<f64> {
+pub(super) fn read_decode_array(sh: DictView<'_>, n_channels: usize) -> Vec<f64> {
     let expected = 4 + n_channels * 2;
-    let parsed: Option<Vec<f64>> = sh
-        .get(b"Decode")
-        .and_then(pdf::Object::as_array)
-        .map(|arr| arr.iter().filter_map(obj_to_f64).collect());
+    let parsed: Option<Vec<f64>> = sh.array(b"Decode").map(|arr| arr.numbers().collect());
     match parsed {
         Some(v) if v.len() == expected => v,
         Some(v) => {
@@ -270,15 +264,16 @@ mod tests {
 
     #[test]
     fn illegal_field_widths_are_rejected() {
-        let mut sh = Dictionary::new();
+        let doc = crate::test_helpers::empty_doc();
+        let mut sh = pdf::Dictionary::new();
         sh.set("BitsPerCoordinate", pdf::Object::Integer(8));
         sh.set("BitsPerComponent", pdf::Object::Integer(3));
         let ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-        assert!(VertexFormat::parse(&sh, 4, &[], &ctm, 0.0).is_none());
+        assert!(VertexFormat::parse(DictView::new(&doc, &sh), 4, &[], &ctm, 0.0).is_none());
         sh.set("BitsPerComponent", pdf::Object::Integer(16));
-        assert!(VertexFormat::parse(&sh, 4, &[], &ctm, 0.0).is_some());
-        assert_eq!(parse_bits_per_flag(&sh, 4), None);
+        assert!(VertexFormat::parse(DictView::new(&doc, &sh), 4, &[], &ctm, 0.0).is_some());
+        assert_eq!(parse_bits_per_flag(DictView::new(&doc, &sh), 4), None);
         sh.set("BitsPerFlag", pdf::Object::Integer(8));
-        assert_eq!(parse_bits_per_flag(&sh, 4), Some(8));
+        assert_eq!(parse_bits_per_flag(DictView::new(&doc, &sh), 4), Some(8));
     }
 }

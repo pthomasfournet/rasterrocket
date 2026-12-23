@@ -34,9 +34,6 @@
 //! refuses the recording with a reason, and the content stream stops
 //! there: the caller renders the page on the CPU, whole.
 
-use std::collections::HashSet;
-use std::rc::Rc;
-
 use color::{Sample, SampleDepth};
 use gpu::backend::BackendError;
 use gpu::backend::page_device::PageDevice;
@@ -49,9 +46,9 @@ use raster::types::BlendMode;
 use raster::{aa_stroke_outline, hairline_runs};
 
 use super::canvas::{CanvasKind, PageCanvas};
-use super::image_memo::SharedImageMemo;
-use super::paint::FillRule;
-use super::{DEVICE_MATRIX, PageRenderer, WorkBudget};
+use super::paint::PathFill;
+use super::shared::{PageMemos, WarnedOps, Watchdog, WorkBudget};
+use super::{DEVICE_MATRIX, PageRenderer};
 use crate::content::Operator;
 use clips::HeldClips;
 use glyphs::HeldMasks;
@@ -126,14 +123,14 @@ const fn ineligible_canvas(ink: bool, group: bool, vector_antialias: bool) -> Op
 /// paint is made under, the way a glyph is drawn or the way an image is
 /// sampled.
 #[must_use]
-pub fn device_page_ineligible(
+pub fn device_page_ineligible<'o>(
     ink: bool,
     group: bool,
     vector_antialias: bool,
-    ops: &[Operator<'_>],
+    ops: impl IntoIterator<Item = Operator<'o>>,
 ) -> Option<&'static str> {
     ineligible_canvas(ink, group, vector_antialias)
-        .or_else(|| ops.iter().find_map(unsupported_operator))
+        .or_else(|| ops.into_iter().find_map(|op| unsupported_operator(&op)))
 }
 
 /// The refusal reason of a command the page cannot take.
@@ -150,15 +147,17 @@ const fn command_refusal(e: &PageCommandsError) -> &'static str {
 ///
 /// It holds the page's deadline and cancellation flag, which the two
 /// passes share, the unsupported operators already warned about, and the
-/// page's image decodes, which the second pass draws without decoding
-/// again.
+/// page's memos, which the second pass draws from without decoding,
+/// parsing or resolving again.
 pub struct DeviceFallback {
     budget: WorkBudget,
-    warned_unknown_ops: HashSet<Vec<u8>>,
-    warned_unknown_ops_capped: bool,
-    /// The images the first pass decoded, and the device colour
-    /// conversions their decodes counted.
-    image_memo: SharedImageMemo,
+    warned: WarnedOps,
+    /// The page's memos: the images, forms, shadings and tiling cells the
+    /// first pass decoded, parsed and resolved, and its tint-transform
+    /// budget, which the first pass's decodes drew on, so the two passes
+    /// together spend what one CPU pass would.
+    memos: PageMemos,
+    /// The device colour conversions the first pass's decodes counted.
     device_icc: (u32, u32),
 }
 
@@ -262,13 +261,14 @@ impl PageRenderer<'_> {
     /// canvas, paints as a page group, or fills without antialiasing.  The
     /// renderer is unchanged then.
     pub fn record_for_device(&mut self, paths: bool) -> Result<(), &'static str> {
-        if self.trace.is_some() {
+        self.require_unstarted("record_for_device");
+        if self.page.trace.is_some() {
             return Err("paint trace");
         }
-        let kind = self.canvas.kind();
+        let kind = self.target.canvas.kind();
         if let Some(reason) = ineligible_canvas(
             !matches!(kind, CanvasKind::Rgb | CanvasKind::Rgb16),
-            self.canvas.has_alpha() || self.page_group.is_some(),
+            self.target.canvas.has_alpha() || self.page_group.is_some(),
             self.vector_antialias,
         ) {
             return Err(reason);
@@ -307,13 +307,12 @@ impl PageRenderer<'_> {
     #[must_use]
     pub fn take_device_fallback(&mut self) -> DeviceFallback {
         DeviceFallback {
-            budget: self.remaining_budget(),
-            warned_unknown_ops: std::mem::take(&mut self.warned_unknown_ops),
-            warned_unknown_ops_capped: self.warned_unknown_ops_capped,
-            image_memo: Rc::clone(&self.image_memo),
+            budget: self.page.watchdog.remaining(),
+            warned: std::mem::take(&mut self.page.warned),
+            memos: self.page.memos.clone(),
             device_icc: (
-                self.diag.device_icc_conversions,
-                self.diag.device_icc_failures,
+                self.page.diag.device_icc_conversions,
+                self.page.diag.device_icc_failures,
             ),
         }
     }
@@ -323,20 +322,23 @@ impl PageRenderer<'_> {
     /// page deadline and cancellation flag, this pass with its own operator
     /// budget, so the page executes the operators it would execute on the
     /// CPU alone; an operator warned about in the first pass is not warned
-    /// about again; an image the first pass decoded is drawn from its
-    /// decode, whose device colour conversions this pass counts.  Call
-    /// before [`Self::execute`].
+    /// about again; an image, form, shading or tiling cell the first pass
+    /// decoded, parsed or resolved is drawn from the page's memos, the
+    /// device colour conversions of the first pass's decodes counted by
+    /// this pass, and the images this pass decodes draw on the
+    /// tint-transform budget the first pass left.  Call before
+    /// [`Self::execute`].
     pub fn resume_after_device(&mut self, fallback: DeviceFallback) {
-        self.adopt_budget(WorkBudget {
-            ops: self.op_budget,
+        self.require_unstarted("resume_after_device");
+        self.page.watchdog = Watchdog::continuing(WorkBudget {
+            ops: self.page.watchdog.op_budget,
             ..fallback.budget
         });
-        self.warned_unknown_ops = fallback.warned_unknown_ops;
-        self.warned_unknown_ops_capped = fallback.warned_unknown_ops_capped;
-        self.image_memo = fallback.image_memo;
+        self.page.warned = fallback.warned;
+        self.page.memos = fallback.memos;
         let (conversions, failures) = fallback.device_icc;
-        self.diag.device_icc_conversions = conversions;
-        self.diag.device_icc_failures = failures;
+        self.page.diag.device_icc_conversions = conversions;
+        self.page.diag.device_icc_failures = failures;
     }
 
     /// Render `page`, a recording of this page, on `backend` into the
@@ -351,7 +353,7 @@ impl PageRenderer<'_> {
         backend: &B,
         page: &PageCommands,
     ) -> Result<(), BackendError> {
-        match &mut self.canvas {
+        match &mut self.target.canvas {
             PageCanvas::Rgb(bitmap) => {
                 let stride = bitmap.stride;
                 backend.render_page(page, bitmap.data_mut(), stride)
@@ -360,7 +362,7 @@ impl PageRenderer<'_> {
                 let stride = bitmap.stride;
                 backend.render_page(page, bitmap.data_mut(), stride)
             }
-            PageCanvas::Ink(_) | PageCanvas::Ink16(_) => {
+            PageCanvas::Gray(_) | PageCanvas::Ink(_) | PageCanvas::Ink16(_) => {
                 Err(BackendError::msg("a device page paints an RGB canvas"))
             }
         }
@@ -423,7 +425,7 @@ impl PageRenderer<'_> {
         if gs.blend_mode != BlendMode::Normal {
             return Err("blend mode");
         }
-        let (rgb, alpha) = match self.canvas.kind().depth() {
+        let (rgb, alpha) = match self.target.canvas.kind().depth() {
             SampleDepth::Eight => (colour.bytes().map(u16::from), u16::from(alpha)),
             SampleDepth::Sixteen => (*colour.rgb16(), u16::from_u8(alpha)),
         };
@@ -436,7 +438,7 @@ impl PageRenderer<'_> {
 
     /// Record the fill of `path` under `rule` that [`Self::fill_within`]
     /// would paint.
-    pub(super) fn record_device_fill(&mut self, path: &raster::path::Path, rule: FillRule) {
+    pub(super) fn record_device_fill(&mut self, path: &raster::path::Path, rule: PathFill) {
         let paint = match self.solid_device_paint(false) {
             Ok(paint) => paint,
             Err(reason) => return self.refuse_device(reason),
@@ -449,7 +451,7 @@ impl PageRenderer<'_> {
             &paint.clip,
             self.width,
             self.height,
-            rule.even_odd,
+            rule.rule,
             rule.zero_area_lines,
         );
         if let Some(recording) = self.device_page.as_mut()
@@ -474,7 +476,8 @@ impl PageRenderer<'_> {
         };
         let shape = self.stroke_shape(path, line_width);
         let params = shape.params();
-        if params.line_width == 0.0 && paint.alpha != self.canvas.kind().depth().max_sample() {
+        if params.line_width == 0.0 && paint.alpha != self.target.canvas.kind().depth().max_sample()
+        {
             return self.refuse_device("translucent hairline");
         }
         let (width, height) = (self.width, self.height);

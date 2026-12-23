@@ -377,7 +377,7 @@ fn device_cmyk_images_paint_their_samples_on_the_preview() {
     );
     let mut renderer = PageRenderer::new_ink(10, 10, &doc, (4, 0));
     renderer.execute(&crate::content::parse(b"10 0 0 10 0 0 cm /Im Do"));
-    let PageCanvas::Ink(ink) = &renderer.canvas else {
+    let PageCanvas::Ink(ink) = &renderer.target.canvas else {
         panic!("an ink canvas");
     };
     let i = (5 * 10 + 5) * 8;

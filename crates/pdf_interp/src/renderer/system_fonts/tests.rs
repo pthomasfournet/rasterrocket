@@ -168,7 +168,7 @@ fn installed_japanese_face_resolves_by_serif_class() {
 fn libraries_are_shared_per_directory_list() {
     let dir = PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../font_test_data/test_data/ttf"
+        "/../../tests/fixtures/fonts"
     ));
     let standard = FontLibrary::shared(&[], true);
     assert!(Arc::ptr_eq(&standard, &FontLibrary::shared(&[], true)));
@@ -208,7 +208,7 @@ fn fonts_installed_after_indexing_are_seen() {
     ));
     let ahem = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../font_test_data/test_data/ttf/ahem.ttf"
+        "/../../tests/fixtures/fonts/ahem.ttf"
     );
     let _bytes = std::fs::copy(ahem, sub.join("ahem.ttf")).expect("install");
     let after = FontLibrary::shared(std::slice::from_ref(&dir), false);

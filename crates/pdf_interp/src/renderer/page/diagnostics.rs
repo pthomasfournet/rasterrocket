@@ -74,6 +74,10 @@ impl GroupSpaceApproximations {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct PageDiagnostics {
+    /// Why the render stopped before executing every operator, `None` when
+    /// it ran to the end; the bitmap of a page with a reason is partial.
+    /// The same value [`super::PageRenderer::budget_status`] reports.
+    pub aborted: Option<RenderAbort>,
     /// `true` when at least one image `XObject` or inline image was blitted.
     pub has_images: bool,
     /// `true` when at least one text-showing operator (`Tj`, `TJ`, `'`, `"`)
@@ -167,7 +171,8 @@ pub struct PageDiagnostics {
     pub device_page: DevicePage,
     /// The rendering intents in force at the page's marking operators:
     /// the graphics state's (`ri`, `ExtGState` `RI`) for paths, text and
-    /// shadings, an image's own `Intent` where it has one.  Empty on a
+    /// shadings, an image's own `Intent` where it has one, including the
+    /// marks inside tiling-pattern cells and Type 3 glyphs.  Empty on a
     /// page that marks nothing.
     pub content_intents: crate::IntentSet,
     /// The rendering intent the page was converted to its output profile
@@ -285,8 +290,10 @@ pub enum DevicePage {
     /// The page paints with something the GPU raster does not render,
     /// named here; it was rendered on the CPU.
     Ineligible(&'static str),
-    /// The page exceeds the device's limits or the memory it has left; it
-    /// was rendered on the CPU, and the device stays in service.
+    /// The page's commands, or one tile row of its pixels, exceed the
+    /// device's limits or the memory it has left (a page past them in
+    /// whole tile rows renders on the device in bands); it was rendered on
+    /// the CPU, and the device stays in service.
     DeviceLimit,
     /// The device failed on the page, which retired it; the page was
     /// rendered on the CPU.
@@ -468,7 +475,7 @@ impl PageRenderer<'_> {
     /// [`PageDiagnostics::image_failures`] by [`finish`](Self::finish).
     #[must_use]
     pub fn image_failures(&self) -> &[ImageFailure] {
-        &self.diag.image_failures
+        &self.page.diag.image_failures
     }
 
     /// Form `XObjects` skipped on this page for their nesting depth; also
@@ -476,13 +483,13 @@ impl PageRenderer<'_> {
     /// [`finish`](Self::finish).
     #[must_use]
     pub fn forms_too_deep(&self) -> &[pdf::ObjectId] {
-        &self.diag.forms_too_deep
+        &self.page.diag.forms_too_deep
     }
 
     /// Record the form `id`, entered at [`MAX_FORM_DEPTH`] forms deep, as
     /// skipped, once per page.
     pub(super) fn record_form_too_deep(&mut self, id: pdf::ObjectId) {
-        if self.diag.forms_too_deep.contains(&id) {
+        if self.page.diag.forms_too_deep.contains(&id) {
             return;
         }
         log::warn!(
@@ -491,7 +498,7 @@ impl PageRenderer<'_> {
             id.0,
             id.1
         );
-        self.diag.forms_too_deep.push(id);
+        self.page.diag.forms_too_deep.push(id);
     }
 
     /// Shadings skipped on this page for a `Function` that yields no
@@ -499,7 +506,7 @@ impl PageRenderer<'_> {
     /// [`finish`](Self::finish).
     #[must_use]
     pub fn shading_failures(&self) -> &[ShadingFailure] {
-        &self.diag.shading_failures
+        &self.page.diag.shading_failures
     }
 
     /// Record the shading `name` (of a shading pattern with `pattern`) as
@@ -517,23 +524,23 @@ impl PageRenderer<'_> {
             name: String::from_utf8_lossy(name).into_owned(),
             pattern,
         };
-        if self.diag.shading_failures.contains(&failure) {
+        if self.page.diag.shading_failures.contains(&failure) {
             return;
         }
         log::debug!("rasterrocket-interp: skipped {failure}");
-        self.diag.shading_failures.push(failure);
+        self.page.diag.shading_failures.push(failure);
     }
 
     /// Content streams skipped on this page; also returned in
     /// [`PageDiagnostics::content_failures`] by [`finish`](Self::finish).
     #[must_use]
     pub fn content_failures(&self) -> &[ContentFailure] {
-        &self.diag.content_failures
+        &self.page.diag.content_failures
     }
 
     /// Record the page content streams that were skipped before execution.
     pub fn record_content_failures(&mut self, failures: Vec<ContentFailure>) {
-        self.diag.content_failures.extend(failures);
+        self.page.diag.content_failures.extend(failures);
     }
 
     /// Record an image that could not be drawn, once per page.  The image
@@ -557,23 +564,23 @@ impl PageRenderer<'_> {
             reason,
             partial,
         };
-        if self.diag.image_failures.contains(&failure) {
+        if self.page.diag.image_failures.contains(&failure) {
             return;
         }
         let skipped = if partial { "" } else { "skipped " };
         log::debug!("rasterrocket-interp: {skipped}{failure}");
-        self.diag.image_failures.push(failure);
+        self.page.diag.image_failures.push(failure);
     }
 
     /// Record a font resource `name` that `Tf` selected but the resources in
     /// effect do not define, once per page.
     pub(super) fn record_missing_font(&mut self, name: &[u8]) {
         let name = String::from_utf8_lossy(name);
-        if self.diag.missing_fonts.iter().any(|n| *n == name) {
+        if self.page.diag.missing_fonts.iter().any(|n| *n == name) {
             return;
         }
         log::warn!("rasterrocket-interp: font resource /{name} is not defined — drawing Helvetica");
-        self.diag.missing_fonts.push(name.into_owned());
+        self.page.diag.missing_fonts.push(name.into_owned());
     }
 }
 

@@ -161,6 +161,27 @@ impl Tile {
     }
 }
 
+/// `channels`, the channels a cell's paints wrote, narrowed to those
+/// written at a pixel the content covers when `bitmap` records the
+/// channels painted at each pixel: a paint that reaches no pixel (outside
+/// the cell's `BBox`, or clipped away) writes none.  The carried channels
+/// are kept.
+fn reached_channels<P: Pixel>(bitmap: &Bitmap<P>, channels: InkChannels) -> InkChannels {
+    let Some(painted) = bitmap.painted_plane() else {
+        return channels;
+    };
+    let alpha = bitmap.alpha_plane();
+    let reached = painted
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| alpha.is_none_or(|a| a[i] != P::Sample::default()))
+        .fold(0u8, |acc, (_, &bits)| acc | bits);
+    InkChannels {
+        paints: ChannelMask::new(channels.paints.bits() & reached),
+        ..channels
+    }
+}
+
 /// The mean colour, coverage and channels of a cell as the pattern memo
 /// keeps them.
 type KeptMean<'a, S> = (&'a [S], S, InkChannels);
@@ -197,7 +218,10 @@ impl CellPixel for Rgb8 {
     fn bitmap(canvas: PageCanvas) -> Option<Bitmap<Self>> {
         match canvas {
             PageCanvas::Rgb(b) => Some(b),
-            PageCanvas::Rgb16(_) | PageCanvas::Ink(_) | PageCanvas::Ink16(_) => None,
+            PageCanvas::Gray(_)
+            | PageCanvas::Rgb16(_)
+            | PageCanvas::Ink(_)
+            | PageCanvas::Ink16(_) => None,
         }
     }
 
@@ -232,7 +256,10 @@ impl CellPixel for Rgb16 {
     fn bitmap(canvas: PageCanvas) -> Option<Bitmap<Self>> {
         match canvas {
             PageCanvas::Rgb16(b) => Some(b),
-            PageCanvas::Rgb(_) | PageCanvas::Ink(_) | PageCanvas::Ink16(_) => None,
+            PageCanvas::Gray(_)
+            | PageCanvas::Rgb(_)
+            | PageCanvas::Ink(_)
+            | PageCanvas::Ink16(_) => None,
         }
     }
 
@@ -267,7 +294,10 @@ impl CellPixel for DeviceN8 {
     fn bitmap(canvas: PageCanvas) -> Option<Bitmap<Self>> {
         match canvas {
             PageCanvas::Ink(b) => Some(b),
-            PageCanvas::Rgb(_) | PageCanvas::Rgb16(_) | PageCanvas::Ink16(_) => None,
+            PageCanvas::Gray(_)
+            | PageCanvas::Rgb(_)
+            | PageCanvas::Rgb16(_)
+            | PageCanvas::Ink16(_) => None,
         }
     }
 
@@ -302,7 +332,10 @@ impl CellPixel for DeviceN16 {
     fn bitmap(canvas: PageCanvas) -> Option<Bitmap<Self>> {
         match canvas {
             PageCanvas::Ink16(b) => Some(b),
-            PageCanvas::Rgb(_) | PageCanvas::Rgb16(_) | PageCanvas::Ink(_) => None,
+            PageCanvas::Gray(_)
+            | PageCanvas::Rgb(_)
+            | PageCanvas::Rgb16(_)
+            | PageCanvas::Ink(_) => None,
         }
     }
 
@@ -337,6 +370,8 @@ impl CellPixel for DeviceN16 {
 struct CellContent<'a> {
     desc: &'a crate::resources::tiling::TilingDescriptor,
     ops: &'a [crate::content::Operator<'static>],
+    /// Where the intents the content marks under are kept once it has run.
+    intents: &'a std::cell::Cell<Option<crate::IntentSet>>,
     /// The colour of a `PaintType` 2 (uncoloured) pattern; `None` for
     /// `PaintType` 1 (coloured), whose content supplies its own colours.
     tint: Option<&'a RasterColor>,
@@ -438,6 +473,57 @@ impl CellGeometry {
 }
 
 impl PageRenderer<'_> {
+    /// Record the intents the marks of the named tiling pattern's cell are
+    /// made under, for a paint with the pattern that reaches no pixel of
+    /// the window, so that the page's intents do not depend on the window
+    /// drawn (see [`Self::record_intent`]).  A cell not yet run on the
+    /// page runs once on a one-pixel canvas to find them.
+    pub(super) fn record_cell_intents(&mut self, name: &[u8]) {
+        if self.stream.pattern_depth >= MAX_PATTERN_DEPTH {
+            return;
+        }
+        let Some(tiling) = self.memo_tiling_cell(name) else {
+            return;
+        };
+        if tiling.intents.get().is_none() {
+            let Some(mut child) = self.try_child(
+                self.target.canvas.kind().painted(),
+                1,
+                1,
+                tiling.desc.stream_id,
+            ) else {
+                return;
+            };
+            child.stream.pattern_depth = self.stream.pattern_depth.saturating_add(1);
+            if !tiling.desc.has_own_resources {
+                child.stream.resources = self.stream.resources.inherited();
+            }
+            child.execute_content_stream(&tiling.ops);
+            child.fold_budget_into(self);
+            tiling.intents.set(Some(child.page.diag.content_intents));
+        }
+        if let Some(intents) = tiling.intents.get() {
+            self.page.diag.content_intents = self.page.diag.content_intents.union(intents);
+        }
+    }
+
+    /// [`Self::resolve_pattern`] over `region`, the device pixels the
+    /// painting operator can touch in the window; `None` when it touches
+    /// none, the intents of a tiling cell's marks recorded all the same
+    /// (see [`Self::record_cell_intents`]).
+    pub(super) fn resolve_pattern_over(
+        &mut self,
+        name: &[u8],
+        region: Option<PixelRect>,
+        extent: u64,
+    ) -> Option<PatternPaint> {
+        if let Some(region) = region {
+            return self.resolve_pattern(name, region, extent);
+        }
+        self.record_cell_intents(name);
+        None
+    }
+
     /// Resolve the named `Pattern` resource as a shading or tiling pattern.
     /// A shading pattern's colours are read, and a tiling pattern is
     /// composited, over `region`, the device pixels the painting operator
@@ -477,7 +563,7 @@ impl PageRenderer<'_> {
         // above its parent's (see `render_cells`), so the cap bounds the
         // recursion of a pattern whose content paints with a pattern,
         // itself included.
-        if self.pattern_depth >= MAX_PATTERN_DEPTH {
+        if self.stream.pattern_depth >= MAX_PATTERN_DEPTH {
             log::warn!(
                 "rasterrocket-interp: Pattern /{} nesting depth {MAX_PATTERN_DEPTH} exceeded — skipping",
                 String::from_utf8_lossy(name),
@@ -496,11 +582,11 @@ impl PageRenderer<'_> {
             && !gs.fill_pattern_components.is_empty()
         {
             Some(resolve_pattern_tint(
-                self.resources.doc(),
+                self.stream.resources.doc(),
                 self.colour_target(),
                 &gs.fill_color_space,
                 &gs.fill_pattern_components,
-                self.canvas.kind().depth(),
+                self.target.canvas.kind().depth(),
             ))
         } else {
             None
@@ -511,7 +597,7 @@ impl PageRenderer<'_> {
         // device pixels: the lattice is placed there, and moved onto the
         // window by whole pixels last, so a window stamps the cells where
         // the page does.
-        let pat_ctm = ctm_multiply(&desc.matrix, &self.pattern_ctm);
+        let pat_ctm = ctm_multiply(&desc.matrix, &self.stream.pattern_ctm);
         let device = flip_y(&pat_ctm, f64::from(self.page_height));
         let geometry = match CellGeometry::new(&device, desc) {
             Ok(geometry) => geometry,
@@ -526,18 +612,19 @@ impl PageRenderer<'_> {
         let cell = CellContent {
             desc,
             ops: &tiling.ops,
+            intents: &tiling.intents,
             tint: tint.as_ref(),
         };
-        let kind = self.canvas.kind();
+        let kind = self.target.canvas.kind().painted();
         let key = RasterKey::new(
             desc.stream_id,
             &device,
             tint.as_ref(),
-            (!desc.has_own_resources).then(|| self.resources.identity()),
-            (kind, self.space, &self.ink),
+            (!desc.has_own_resources).then(|| self.stream.resources.identity()),
+            (kind, self.target.space, &self.target.ink),
         );
         match kind {
-            CanvasKind::Rgb => self
+            CanvasKind::Gray | CanvasKind::Rgb => self
                 .tile::<Rgb8>(name, &cell, &geometry, (region, extent), key)
                 .map(|(pattern, _)| Tile::Rgb(pattern)),
             CanvasKind::Rgb16 => self
@@ -748,9 +835,9 @@ impl PageRenderer<'_> {
         // and deadline, which the parent cannot check while the cell runs.
         let mut child = self.try_child(P::KIND, width, height, desc.stream_id)?;
         // One level deeper, bounded by MAX_PATTERN_DEPTH.
-        child.pattern_depth = self.pattern_depth.saturating_add(1);
+        child.stream.pattern_depth = self.stream.pattern_depth.saturating_add(1);
         if self.simulates_overprint()
-            && let Err(e) = child.canvas.track_painted()
+            && let Err(e) = child.target.canvas.track_painted()
         {
             self.abort_allocation(e);
             return None;
@@ -759,12 +846,12 @@ impl PageRenderer<'_> {
         // A pattern without resources of its own inherits the resources in
         // effect, whichever dictionary they came from.
         if !desc.has_own_resources {
-            child.resources = self.resources.inherited();
+            child.stream.resources = self.stream.resources.inherited();
         }
 
         for placement in placements {
             let ctm = flip_y(placement, f64::from(height));
-            child.pattern_ctm = ctm;
+            child.stream.pattern_ctm = ctm;
             child.gstate.save();
             let gs = child.gstate.current_mut();
             gs.ctm = ctm;
@@ -777,15 +864,20 @@ impl PageRenderer<'_> {
             child.clip_to_user_rect(&desc.bbox, false);
             child.execute_content_stream(cell.ops);
             child.gstate.restore();
-            if child.budget_exceeded.is_some() {
+            if child.page.watchdog.budget_exceeded.is_some() {
                 break;
             }
         }
         // The cells' operations and any budget breach pass to the parent,
-        // whose execution stops on a breach.
+        // whose execution stops on a breach; the intents their marks were
+        // made under are the page's.
+        cell.intents.set(Some(child.page.diag.content_intents));
         child.fold_child_into(self);
         let channels = child.painted_channels();
-        P::bitmap(child.finish_canvas()).map(|bitmap| (bitmap, channels))
+        P::bitmap(child.finish_canvas()).map(|bitmap| {
+            let channels = reached_channels(&bitmap, channels);
+            (bitmap, channels)
+        })
     }
 
     /// Intersect the clip with `bbox`, a rectangle `[x0, y0, x1, y1]` in
@@ -912,7 +1004,8 @@ mod tests {
         )
         .unwrap();
         let mut renderer = PageRenderer::new(8, 8, &doc, (4, 0));
-        renderer.resources = renderer
+        renderer.stream.resources = renderer
+            .stream
             .resources
             .with_resources((0, 0), resources.as_dict().unwrap());
         renderer.execute(&crate::content::parse(b"/Pattern cs /P scn 0 0 8 8 re f"));

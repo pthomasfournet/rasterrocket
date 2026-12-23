@@ -8,7 +8,7 @@ use super::ComponentData;
 use super::codestream::{Header, WaveletTransform};
 use super::rect::IntRect;
 use crate::error::{ColorError, Result, bail, err};
-use crate::math::{self, Level, Simd, dispatch, f32x8};
+use crate::math::{self, Simd, dispatch, f32x8};
 
 /// An inverse MCT that has been validated but not yet applied, together with
 /// the DC level shift of each of the first three components.
@@ -62,7 +62,7 @@ pub(crate) fn apply_inverse(
 ) {
     let (s, _) = components.split_at_mut(3);
     let [s0, s1, s2] = s else { unreachable!() };
-    dispatch!(Level::new(), simd => apply_inner_impl(
+    dispatch!(crate::math::level(), simd => apply_inner_impl(
         simd,
         pending,
         maxima.map(|max| (0.0, max)),
@@ -89,7 +89,7 @@ pub(crate) fn apply_inverse_in(
     };
     for y in area.y0 as usize..area.y1 as usize {
         let row = y * image_width + area.x0 as usize..y * image_width + area.x1 as usize;
-        dispatch!(Level::new(), simd => apply_row_impl(
+        dispatch!(crate::math::level(), simd => apply_row_impl(
             simd,
             pending,
             [
@@ -138,7 +138,7 @@ fn apply_row_impl<S: Simd>(simd: S, pending: PendingMct, [s0, s1, s2]: [&mut [f3
 pub(crate) fn inverse_into_rgb8(components: &[ComponentData], pending: PendingMct) -> Vec<u8> {
     let pixels = components[0].container.truncated().len();
     let mut out = vec![0_u8; pixels * 3];
-    dispatch!(Level::new(), simd => into_rgb8_impl(
+    dispatch!(crate::math::level(), simd => into_rgb8_impl(
         simd,
         pending,
         &components[0].container,
@@ -205,17 +205,12 @@ fn into_rgb8_impl<S: Simd>(
         .zip(s2.as_chunks::<16>().0)
         .zip(head.as_chunks_mut::<{ 16 * 3 }>().0)
     {
-        let [low, high] = [0, 8].map(|half| {
-            inverse_chunk(
-                simd,
-                pending,
-                f32x8::from_slice(simd, &y0[half..half + 8]),
-                f32x8::from_slice(simd, &y1[half..half + 8]),
-                f32x8::from_slice(simd, &y2[half..half + 8]),
-            )
-        });
-        let planes: [[f32; 16]; 3] = core::array::from_fn(|c| math::join16([low[c], high[c]]));
-        let [r, g, b] = &planes;
+        let [r0, g0, b0] = inverse_half(simd, pending, [y0, y1, y2], 0);
+        let [r1, g1, b1] = inverse_half(simd, pending, [y0, y1, y2], 8);
+        let r = math::join16([r0, r1]);
+        let g = math::join16([g0, g1]);
+        let b = math::join16([b0, b1]);
+        let [r, g, b] = [&r, &g, &b];
         math::round_and_interleave(simd, [r, g, b], 1.0, rgb);
     }
 
@@ -248,6 +243,28 @@ fn into_rgb8_impl<S: Simd>(
             ];
         }
     }
+}
+
+/// [`inverse_chunk`] of the eight samples from `at` of each of the three
+/// sixteen-sample blocks.
+///
+/// A function rather than a closure: a closure is compiled without the
+/// target features of the function it is inlined into, so the vector
+/// operations it calls would stay out of line.
+#[inline(always)]
+fn inverse_half<S: Simd>(
+    simd: S,
+    pending: PendingMct,
+    [y0, y1, y2]: [&[f32; 16]; 3],
+    at: usize,
+) -> [f32x8<S>; 3] {
+    inverse_chunk(
+        simd,
+        pending,
+        f32x8::from_slice(simd, &y0[at..at + 8]),
+        f32x8::from_slice(simd, &y1[at..at + 8]),
+        f32x8::from_slice(simd, &y2[at..at + 8]),
+    )
 }
 
 /// The inverse MCT of one chunk of eight samples per component, plus the DC

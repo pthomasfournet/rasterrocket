@@ -53,10 +53,13 @@
 
 //! # Cost
 //!
-//! The inner loop scatters weights into a `u32` row-sum array at
-//! data-dependent indices, scalar code that does not vectorise.  The sweep
-//! angles run in parallel; each refinement step evaluates its two new
-//! angles in parallel.
+//! The shear offset depends on the column alone, so the columns of an
+//! angle fall into runs of equal offset, about `w · |tan θ|` of them.  Each
+//! run of a pixel row adds to one row sum, the weight of the run's pixels
+//! summed over the row slice, a loop that vectorises.  The sums are
+//! integers, so adding a run at once equals adding its pixels one by one.
+//! The sweep angles run in parallel; each refinement step evaluates its
+//! two new angles in parallel.
 
 use color::Gray8;
 use raster::Bitmap;
@@ -177,6 +180,124 @@ fn refine(img: &Bitmap<Gray8>, mut centre: f32, mut delta: f32) -> f32 {
 /// The differential square sum of the row projections of `img` sheared by
 /// `deg` degrees; see the module documentation.
 fn score_angle(img: &Bitmap<Gray8>, deg: f32) -> f64 {
+    let Some(shear) = Shear::new(img, deg) else {
+        return 0.0;
+    };
+    let w = img.width as usize;
+    // The runs of columns of one offset, as `(first column, offset)`, in
+    // column order; the offset of each column is that of the per-pixel
+    // definition.
+    let mut runs: Vec<(usize, isize)> = Vec::new();
+    for x in 0..w {
+        let offset = shear.offset(x);
+        if runs.last().is_none_or(|&(_, o)| o != offset) {
+            runs.push((x, offset));
+        }
+    }
+    let mut sums = vec![0u32; shear.rows];
+    for y in 0..img.height as usize {
+        #[expect(clippy::cast_possible_truncation, reason = "y < img.height, a u32")]
+        let row = &img.row_bytes(y as u32)[..w];
+        for (i, &(start, offset)) in runs.iter().enumerate() {
+            let Some(slot) = shear.slot(&mut sums, y, offset) else {
+                continue;
+            };
+            let end = runs.get(i + 1).map_or(w, |&(next, _)| next);
+            let pixels = &row[start..end];
+            // Weights `255 − px` summed as `255 · n − Σ px`; a run holds at
+            // most 16384 pixels, so neither term exceeds `u32`.
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a run holds ≤ 16384 pixels"
+            )]
+            let full = 255 * pixels.len() as u32;
+            *slot += full - pixels.iter().map(|&px| u32::from(px)).sum::<u32>();
+        }
+    }
+    differential_square_sum(&sums)
+}
+
+/// The shear of an image by one trial angle: the row offset of each column
+/// and the projection window.
+struct Shear {
+    /// `tan θ`.
+    tan: f32,
+    /// The offset of the centre column, `round(w/2 · tan θ)`.
+    shift: isize,
+    /// Rows dropped at the top and at the bottom of the window.
+    margin: usize,
+    /// Rows in the window.
+    rows: usize,
+}
+
+impl Shear {
+    /// The shear of `img` by `deg` degrees; `None` when the window holds
+    /// fewer than two rows.
+    fn new(img: &Bitmap<Gray8>, deg: f32) -> Option<Self> {
+        // Sides are at most DESKEW_MAX_SIDE / 2 = 16384 after the 2× reduction.
+        let tan = deg.to_radians().tan();
+        #[expect(clippy::cast_precision_loss, reason = "w ≤ 16384 is exact in f32")]
+        let cx = img.width as f32 / 2.0;
+        let margin = window_margin(cx);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "|cx · tan| < 1100 fits in isize"
+        )]
+        let shift = (cx * tan).round() as isize;
+        let rows = (img.height as usize)
+            .checked_sub(2 * margin)
+            .filter(|&n| n >= 2)?;
+        Some(Self {
+            tan,
+            shift,
+            margin,
+            rows,
+        })
+    }
+
+    /// The row offset of column `x`, `round(x · tan θ) − shift`.
+    #[inline]
+    fn offset(&self, x: usize) -> isize {
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "x < 16384 is exact in f32; |round(x · tan)| < 2100 fits in isize"
+        )]
+        let column = (x as f32 * self.tan).round() as isize;
+        column - self.shift
+    }
+
+    /// The window sum that pixel row `y` adds to at row offset `offset`:
+    /// window row `y + offset − margin`, `None` outside the window.
+    /// `|offset|` is at most `cx · |tan| + 1 ≤ margin`, so every column
+    /// reaches every row of the window.
+    #[inline]
+    fn slot<'a>(&self, sums: &'a mut [u32], y: usize, offset: isize) -> Option<&'a mut u32> {
+        y.checked_add_signed(offset)
+            .and_then(|r| r.checked_sub(self.margin))
+            .and_then(|i| sums.get_mut(i))
+    }
+}
+
+/// `Σ (s[i] − s[i−1])²` over the row sums `sums`.
+fn differential_square_sum(sums: &[u32]) -> f64 {
+    sums.windows(2)
+        .map(|pair| {
+            let diff = i64::from(pair[1]) - i64::from(pair[0]);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "diff² ≤ (255 · 16384)² < 2^45 is exact in f64; a score needs no more than f64's relative precision"
+            )]
+            let sq = (diff * diff) as f64;
+            sq
+        })
+        .sum()
+}
+
+/// [`score_angle`] pixel by pixel: each pixel's weight added to the row
+/// sum of its own column's offset.
+#[cfg(test)]
+fn score_angle_per_pixel(img: &Bitmap<Gray8>, deg: f32) -> f64 {
     // Sides are at most DESKEW_MAX_SIDE / 2 = 16384 after the 2× reduction.
     let w = img.width as usize;
     let h = img.height as usize;
@@ -283,6 +404,69 @@ mod tests {
         for fill in [0, 128, 250, 255] {
             let img = Bitmap::<Gray8>::new_filled(256, 256, 1, false, fill);
             assert_eq!(detect(&img), None, "fill {fill}");
+        }
+    }
+
+    /// A page of text-like strokes, skewed by `deg` degrees, with every
+    /// gray level and ink reaching each edge.
+    fn striped_page(w: u32, h: u32, deg: f32) -> Bitmap<Gray8> {
+        let mut img = Bitmap::<Gray8>::new_filled(w, h, 1, false, 255);
+        let tan = deg.to_radians().tan();
+        let mut seed = 0x2545_f491_u32;
+        for y in 0..h {
+            let row = img.row_bytes_mut(y);
+            for (x, px) in row.iter_mut().enumerate().take(w as usize) {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                #[expect(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    reason = "small test coordinates"
+                )]
+                let line = ((x as f32).mul_add(tan, y as f32) as i64).rem_euclid(12) < 3;
+                let noise = seed.to_le_bytes()[0];
+                *px = if line { noise / 4 } else { 255 - noise / 16 };
+            }
+        }
+        img
+    }
+
+    /// The scorer that sums runs of equal-offset columns at once matches
+    /// the one that adds each pixel, exactly, at the sweep angles, at
+    /// refinement angles between them, and on page sizes that leave
+    /// partial runs at either edge.
+    #[test]
+    fn run_sums_match_the_per_pixel_scorer() {
+        for (w, h, skew) in [
+            (300, 400, 1.3),
+            (517, 389, -2.7),
+            (64, 64, 0.0),
+            (1000, 90, 4.0),
+        ] {
+            let img = striped_page(w, h, skew);
+            let mut degs: Vec<f32> = (-SWEEP_HALF..=SWEEP_HALF)
+                .map(|k| {
+                    #[expect(clippy::cast_precision_loss, reason = "|k| ≤ 28")]
+                    let k = k as f32;
+                    k * SWEEP_STEP_DEG
+                })
+                .collect();
+            degs.extend([
+                0.0117,
+                -0.3337,
+                1.2903,
+                -6.9921,
+                MAX_SEARCH_DEG,
+                -MAX_SEARCH_DEG,
+            ]);
+            for deg in degs {
+                assert_eq!(
+                    score_angle(&img, deg).to_bits(),
+                    score_angle_per_pixel(&img, deg).to_bits(),
+                    "{w}x{h} skew {skew} at {deg}°"
+                );
+            }
         }
     }
 

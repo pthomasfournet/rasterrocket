@@ -28,17 +28,22 @@ gpu-deskew       = ["pdf_raster/gpu-deskew"]
 cache            = ["pdf_raster/cache"]
 vulkan           = ["pdf_raster/vulkan"]
 d3d12            = ["pdf_raster/d3d12"]
+cuda             = ["pdf_raster/cuda"]
 gpu-validation   = ["pdf_raster/gpu-validation"]
 # Bundled Noto fallback faces; on by default, off with --no-default-features.
-default          = ["bundled-fonts", "av1-asm"]
+default          = ["bundled-fonts", "comic"]
 bundled-fonts    = ["pdf_raster/bundled-fonts"]
-# Assembly kernels of the AV1 decoder behind AVIF comic pages; on by default.
-# An x86 build with it needs the nasm executable.
-av1-asm          = ["comic/av1-asm"]
+# Assembly kernels of the AV1 decoder behind AVIF comic pages; off by
+# default (see the comic crate's feature).  An x86 build with it needs the
+# nasm executable.
+av1-asm          = ["comic", "comic/av1-asm"]
+# Comic-archive input (.cbz/.cb7/.cbt/.cbr and their JPEG, PNG, WebP, TIFF,
+# JPEG XL and AVIF pages); on by default.  Without it such input is refused.
+comic            = ["dep:comic"]
 
 [dependencies]
 pdf_raster  = { package = "rasterrocket",        path = "../pdf_raster", version = "2.5", default-features = false }
-comic       = { package = "rasterrocket-comic",  path = "../comic",      version = "2.5", default-features = false }
+comic       = { package = "rasterrocket-comic",  path = "../comic",      version = "2.5", default-features = false, optional = true }
 camera      = { package = "rasterrocket-camera", path = "../camera",     version = "2.5" }
 encode      = { package = "rasterrocket-encode", path = "../encode",     version = "2.5" }
 color       = { package = "rasterrocket-color",  path = "../color",      version = "2.5" }

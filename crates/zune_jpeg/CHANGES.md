@@ -33,12 +33,15 @@ unless the entry says otherwise.
   by the files themselves). Left out: `fuzz/` (upstream's fuzz targets) and
   `.gitignore`.
 
-- `Cargo.toml`: `rust-version` is inherited from the workspace, so every
-  crate of the repository builds with the same minimum toolchain;
-  `publish = false`; `zune-core` is the crates.io release instead of
-  upstream's sibling directory (the crate builds against 0.5.3 unchanged);
-  the unused `zune-ppm` dev-dependency is dropped; the lint table is
-  empty, so the crate is linted with clippy's defaults.
+- `Cargo.toml`: `rust-version` is 1.89: upstream's 1.77.1, raised by this
+  fork's AVX-512 tier, whose intrinsics are stable since 1.89, and its
+  `as_chunks` and `is_multiple_of` calls, so clippy's MSRV-gated lints judge
+  upstream's code by about the toolchain it was written for (the
+  repository's own crates declare 1.100); `publish = false`; `zune-core` is
+  the crates.io release instead of upstream's sibling directory (the crate
+  builds against 0.5.3 unchanged); the unused `zune-ppm` dev-dependency is
+  dropped; the lint table is empty, so the crate is linted with clippy's
+  defaults.
 
 - `tests/`: the images the suites read from upstream's repository-level
   `test-images/jpeg/` directory are copied into `tests/images/` and the
@@ -209,6 +212,71 @@ unless the entry says otherwise.
   checksums identical. Rendered at 150 dpi, one thread: corpus-07
   20.4 → 19.8 G user cycles (−2.7 %), corpus-08 and -09 (pages 1–60)
   −0.5 %; page hashes identical.
+
+- The AVX-512 tests' feature check (`supported` in each `tests` module)
+  goes through the repository's `tests/support/simd_tier.rs`, included as
+  the test-only module `simd_tier` (`lib.rs`): a CPU without the features
+  prints a skip line naming the test, and under `RR_REQUIRE_SIMD=1` a skip
+  for a feature `/proc/cpuinfo` lists fails the test.
+
+- **`JpegDecoder::adobe_transform` and `JpegDecoder::set_input_colorspace`
+  (new API): the APP14 transform, and an input colour space chosen by the
+  caller.** `adobe_transform` returns the colour transform of the stream's
+  Adobe APP14 segment once the headers are decoded (`None` without one, or
+  before). `set_input_colorspace`, after the headers, replaces the colour
+  space resolved from them for the decode that follows; it fails before
+  the headers and for a colour space whose component count is not the
+  frame's. A container that carries the transform outside the stream (the
+  PDF `DCTDecode` filter's `/ColorTransform`) decides with the first and
+  applies with the second. Decodes that call neither are unchanged. Tests
+  in `tests/app14.rs`: `adobe_transform_is_reported_once_the_headers_are_decoded`,
+  `an_input_colorspace_set_after_the_headers_replaces_the_resolved_one`
+  (three components without APP0/APP14 taken as RGB give the YCbCr
+  samples unconverted), `four_components_can_be_taken_as_ycck`,
+  `an_input_colorspace_needs_the_headers_and_the_frame_component_count`.
+
+- **`JpegDecoder::set_scale_denominator` (new API): decoding at 1/2, 1/4
+  or 1/8 of the frame's size.** Output changes only for a decoder that
+  calls it. Each block is transformed straight to 4 × 4, 2 × 2 or 1 × 1
+  samples (`src/idct/scaled.rs`): each sample is the mean of the square
+  of samples the full 8 × 8 transform gives, computed from the
+  coefficients in 13-bit fixed point with two fractional bits between the
+  passes (the full transform's), then rounded and clamped once; the
+  kernels read the coefficients only, so the 4×4-IDCT contract that they
+  stay zero past the first 4 × 4 holds. A component sampled at `1/r` of
+  the highest rate is transformed to blocks `r` times larger (at most
+  8 × 8), so every component lands on one grid and nothing is
+  up-sampled; a frame whose components are subsampled by different
+  ratios along the two axes (4:2:2, 4:4:0) or past what the scale
+  leaves room for decodes in full, and `scale_denominator()` reports the
+  denominator in effect (1 then), `scaled_dimensions()` the output size,
+  `ceil(W / d) × ceil(H / d)`. Luma output from a YCbCr frame decodes and
+  checks only the first component, so a 4:2:2 frame reduces for gray.
+  Baseline, progressive, restart-interval and arithmetic-coded frames
+  all reduce; `intact_rows` stays in frame rows. The blocks and the
+  per-component strides carry their block size (`Components::block`,
+  `JpegDecoder::block`); at denominator 1 every path is the one before,
+  byte for byte. Tests: `idct::scaled::tests` (500 blocks from DC-only to
+  dense, each sample within one level of the clamped mean of the
+  floating-point 8 × 8 transform; the padding between rows untouched;
+  flat DC blocks), `tests/scaled.rs` (every test image of `tests/images/`
+  but the cut ones, in each output colour space, at 1/2, 1/4 and 1/8,
+  against the full decode box-averaged: gray within 12 levels, mean 0.5;
+  colour, whose subsampled chroma is not up-sampled first and whose
+  32 × 32 Adobe CMYK image clamps at 81 % of its samples, within 64,
+  mean 6; 4:2:2 and 4:4:0 decoded in full for RGB and reduced for gray;
+  an unsupported denominator decoding in full; a cut stream's intact rows
+  in frame rows at every scale).
+
+- **Eleven-bit Huffman lookahead (output unchanged).** `HUFF_LOOKAHEAD`
+  (`huffman.rs`) is 11 instead of 9, so the lookup tables resolve more
+  codes, and the combined AC table more code-plus-magnitude pairs, in one
+  read. The packed AC entry still fits: code length plus magnitude bits is
+  at most 11 in its four-bit field. Decoded samples are identical
+  (checksums of corpus-07's 162 baseline and corpus-08's 388 progressive
+  JPEGs unchanged; the suite passes). One core, best of the runs: baseline
+  −7.1 % (Ryzen 9 9900X3D), −5.8 % (i7-8700K); progressive +0.7 %
+  and −1.7 %. 12 bits was slower than 11 on the baseline set.
 
 ## Upstream review (9706202c..7fd6c70b)
 
@@ -478,10 +546,10 @@ The 21 upstream commits to the crate after `7fd6c70b` were read on
 - **Reduced-size (scaled IDCT) output**: `2cab1cf77`, `bdbef9073`,
   `4950ae18e`, `8e1139199`, `8ce33f43f`, `1194b07dd`. Built on the
   incremental decoding and raw-plane output left out above, and
-  `1194b07dd` needs an unreleased zune-core. Its scaled IDCT kernels
-  (`idct_scaled_4x4`, `_2x2`, `_1x1`, and the 3/8–7/8 bases of
-  `scaled_basis.rs`) are the piece to lift if reduced-size decoding is
-  taken up again.
+  `1194b07dd` needs an unreleased zune-core. Reduced-size decoding is
+  this fork's own (see "Changes in this fork"): its 4×4, 2×2 and 1×1
+  kernels are written here, from the box-average derivation in
+  `src/idct/scaled.rs`, not lifted; the 3/8–7/8 bases are not taken.
 - **Strict mode only**: `391427486` (scan layouts outside T.81 B.2.3),
   `7fb841600` (scans out of progression). Lenient decoding, which the
   renderer and the comic reader use, is unchanged by both.

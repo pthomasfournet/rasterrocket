@@ -209,6 +209,8 @@ pub(crate) fn setup_component_params<T: ZByteReaderTrait>(
 
     img.mcu_width = img.h_max * 8;
     img.mcu_height = img.v_max * 8;
+    let block = img.base_block();
+    img.block = block;
 
     // Number of MCU's per width
     img.mcu_x = usize::from(img.info.width).div_ceil(img.mcu_width);
@@ -222,8 +224,16 @@ pub(crate) fn setup_component_params<T: ZByteReaderTrait>(
         component.w2 = img.mcu_x * component.horizontal_sample * 8;
         // probably not needed. :)
         component.y = y;
+        // At a reduced size a component sampled below the frame's highest
+        // rate has blocks that much larger, so that every component is
+        // decoded on the same grid.
+        component.block = if block == 8 {
+            8
+        } else {
+            block * (img.h_max / component.horizontal_sample.max(1))
+        };
         // initially stride contains its horizontal sub-sampling
-        component.width_stride *= img.mcu_x * 8;
+        component.width_stride *= img.mcu_x * component.block;
     }
     {
         // Sampling factors are one thing that suck

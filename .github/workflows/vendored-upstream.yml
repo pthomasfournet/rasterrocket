@@ -2,9 +2,12 @@ name: Vendored upstream
 
 # Vendored crates (crates/*/UPSTREAM.toml) are path dependencies, so
 # cargo-deny and cargo-audit never see their advisories and no upstream fix
-# arrives on its own.  This job reports upstream commits, crates.io releases
-# and RustSec advisories that appeared after each vendored base, and fails
-# when there is any, so the Actions tab shows it.  It only reads public APIs.
+# arrives on its own.  This job reports upstream commits and crates.io
+# releases after each vendored base or last review, and the RustSec
+# advisories filed against each crate.  The report goes to the job summary.
+# An advisory, or a lookup that failed (the check is then incomplete),
+# fails the job; upstream commits and releases alone leave it green with a
+# warning annotation.  It only reads public APIs.
 
 on:
   schedule:
@@ -20,7 +23,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # Exit status of the script: 0 nothing new, 1 upstream commits or
+      # releases only, 2 a lookup failed, 3 a RustSec advisory.
       - name: Report upstream changes since each vendored base
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/check_vendored.py
+        run: |
+          status=0
+          python3 -I scripts/check_vendored.py > "$RUNNER_TEMP/vendored.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/vendored.txt"
+          {
+            echo "### Vendored crates against upstream (exit status $status)"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/vendored.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          case "$status" in
+            0) ;;
+            1) echo "::warning title=Vendored upstream::upstream commits or releases for vendored crates; the job summary lists them" ;;
+            2) echo "::error title=Vendored upstream::a lookup failed, so the check is incomplete"; exit 1 ;;
+            3) echo "::error title=Vendored upstream::a RustSec advisory names a vendored crate"; exit 1 ;;
+            *) echo "::error title=Vendored upstream::check_vendored.py exited with status $status"; exit 1 ;;
+          esac

@@ -24,8 +24,9 @@ valgrind and needs a build without AVX-512 code paths in use (build with
 RUSTFLAGS="-C target-cpu=generic").  The default is perf when it works,
 else callgrind.
 
-Exit status: 0, or 1 when the total or any document regresses by more than
---fail-above percent (default: never fail).
+Exit status: 2 when a render of either build fails (the table still
+shows the documents that rendered); else 1 when the total or any document
+regresses by more than --fail-above percent (default: never); else 0.
 """
 
 import argparse
@@ -81,7 +82,7 @@ def text_page() -> bytes:
         )
         lines.append(b"BT %s %d Tf 20 %d Td (%s) Tj ET" % (font, size, 780 - i * 12, text))
     widths = b"[" + b" ".join([b"1000"] * 95) + b"]"
-    ttf = ROOT / "crates/font_test_data/test_data/ttf"
+    ttf = ROOT / "tests/fixtures/fonts"
     return one_page(
         b"\n".join(lines),
         b"/Font << /F1 5 0 R /F2 6 0 R >>",
@@ -354,10 +355,13 @@ def main() -> None:
     if args.markdown:
         args.markdown.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+    failed = [name for name, b, h in rows if b is None or h is None]
+    if failed:
+        print(f"renders failed: {', '.join(failed)}", file=sys.stderr)
+        sys.exit(2)
     if args.fail_above is not None:
-        failed = any(b is None or h is None for _, b, h in rows)
         changes = [change(b, h) for _, b, h in rows] + [total]
-        if failed or any(p is not None and p > args.fail_above for p in changes):
+        if any(p is not None and p > args.fail_above for p in changes):
             sys.exit(1)
 
 

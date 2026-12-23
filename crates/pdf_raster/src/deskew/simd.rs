@@ -687,6 +687,10 @@ fn has_avx2() -> bool {
     is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
 }
 
+#[cfg(all(test, target_arch = "x86_64"))]
+#[path = "../../../../tests/support/simd_tier.rs"]
+mod simd_tier;
+
 #[cfg(test)]
 mod tests {
     use color::{Gray8, Gray16, Sample};
@@ -794,7 +798,14 @@ mod tests {
                 unsafe { rotate_row_avx512(row, s, p) }
             });
         }
-        if !has_avx512() {
+        if !simd_tier::tier_present(
+            "avx512_rotate_rows_match_scalar_reference",
+            &[
+                ("avx512f", is_x86_feature_detected!("avx512f")),
+                ("avx512bw", is_x86_feature_detected!("avx512bw")),
+                ("avx512vl", is_x86_feature_detected!("avx512vl")),
+            ],
+        ) {
             return;
         }
         check::<Gray8>();

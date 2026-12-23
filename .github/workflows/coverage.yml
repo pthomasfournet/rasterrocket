@@ -10,10 +10,10 @@ name: Coverage
 # workflow, with its own cache, beside CI rather than inside its jobs.
 #
 # Out of the report: the vendored forks (hayro-jpeg2000, hayro-jbig2,
-# hayro-ccitt, read-fonts, skrifa, harfrust, rav1d, zune-jpeg,
-# font_test_data), whose tests are upstream's; pdf_bridge, which is not
-# built; and the bench crate, which has no tests.  Code behind the GPU
-# features is not compiled, so it is not in the report either.
+# hayro-ccitt, read-fonts, skrifa, harfrust, rav1d, zune-jpeg), whose tests are upstream's; pdf_bridge, which is not
+# built; and the bench crate, a measuring tool.  Code behind the GPU
+# backend and decoder features is not compiled, so it is not in the report
+# either; the GPU crate's image cache (`cache`) is.
 
 on:
   push:
@@ -38,7 +38,7 @@ env:
   # use debug info.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   # Paths dropped from every report.
-  COVERAGE_IGNORE: "crates/(ccitt|jbig2|jpeg2000|read_fonts|skrifa|harfrust|rav1d|zune_jpeg|font_test_data|pdf_bridge|bench)/"
+  COVERAGE_IGNORE: "crates/(ccitt|jbig2|jpeg2000|read_fonts|skrifa|harfrust|rav1d|zune_jpeg|pdf_bridge|bench)/"
 
 jobs:
   coverage:
@@ -84,7 +84,7 @@ jobs:
         run: |
           cargo llvm-cov --no-report -p rasterrocket-interp --tests
           cargo llvm-cov --no-report -p rasterrocket-render --lib
-          cargo llvm-cov --no-report -p rasterrocket-gpu --lib -- cmyk
+          bash scripts/ci_test_ran.sh cargo llvm-cov --no-report -p rasterrocket-gpu --features cache --lib
           cargo llvm-cov --no-report -p rasterrocket --tests
           cargo llvm-cov --no-report -p rasterrocket-parser --lib
           cargo llvm-cov --no-report -p rasterrocket-cli

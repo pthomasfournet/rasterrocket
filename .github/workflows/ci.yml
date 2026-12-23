@@ -9,11 +9,11 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # Overrides `.cargo/config.toml`'s `-C target-cpu=native`.  Hosted runners
-  # vary in CPU and share the `target/` cache, so a native build restored on
-  # a runner without the original CPU's extensions dies with SIGILL (as a
-  # build script did for v1.4.1).  SIMD selection is runtime-dispatched, so
-  # the baseline target loses no coverage.
+  # The baseline target, stated so that no `target-cpu=native` reaches the
+  # cache: hosted runners vary in CPU and share the `target/` cache, so a
+  # native build restored on a runner without the original CPU's extensions
+  # dies with SIGILL (as a build script did for v1.4.1).  SIMD selection is
+  # runtime-dispatched, so the baseline target loses no coverage.
   RUSTFLAGS: "-C target-cpu=generic"
 
 jobs:
@@ -35,6 +35,9 @@ jobs:
       # About fifty integration-test binaries are linked; line tables keep
       # panic backtraces readable at half the size of full debug info.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # A SIMD kernel test that would skip for a CPU feature /proc/cpuinfo
+      # lists fails (tests/support/simd_tier.rs).
+      RR_REQUIRE_SIMD: "1"
     steps:
       - uses: actions/checkout@v7
 
@@ -50,8 +53,9 @@ jobs:
       # with qpdf at test time and skips without it.
       # nasm assembles the x86 kernels of the AV1 decoder (crates/rav1d,
       # behind AVIF comic pages).
-      # liblcms2-utils provides transicc, the independent CMM the output
-      # profile conversion is checked against.
+      # liblcms2-utils provides transicc, the independent CMM the input
+      # profile, output profile and soft-proof conversions are checked
+      # against.
       - name: Install qpdf, nasm and transicc
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qpdf nasm liblcms2-utils
 
@@ -72,14 +76,35 @@ jobs:
       - name: Test rasterrocket-interp (unit suite + decoder property harness)
         run: cargo test -p rasterrocket-interp --tests
 
-      - name: Test the output profile conversion against transicc (ΔE00 ≤ 1)
-        run: cargo test -p rasterrocket-interp --release --test output_profile_transicc -- --include-ignored
+      # The tests that call transicc are ignored by default (it is not a
+      # build dependency); here they all run.
+      - name: Test the colour conversions against transicc (input, output, proof)
+        run: |
+          bash scripts/ci_test_ran.sh cargo test -p rasterrocket-interp --release --test output_profile_transicc --test proof_transicc -- --include-ignored
+          bash scripts/ci_test_ran.sh cargo test -p rasterrocket --release --test input_profile_transicc -- --include-ignored
 
       - name: Test rasterrocket-render (full unit suite — SIMD dispatch, fill, blend, popcnt)
         run: cargo test -p rasterrocket-render --lib
 
-      - name: Test rasterrocket-gpu (CMYK matrix — AVX2 and scalar parity)
-        run: cargo test -p rasterrocket-gpu --lib -- cmyk
+      # The hosted runners' CPU varies: some have AVX-512, few if any
+      # movdir64b.  The kernel tests of those tiers return early without
+      # them; this step shows the CPU, the tiers it has, and each test's
+      # skip line.  A skip for a feature the CPU lists fails (RR_REQUIRE_SIMD).
+      - name: AVX-512 and movdir64b kernel tests on this runner's CPU
+        run: |
+          grep -m1 '^model name' /proc/cpuinfo
+          for flag in avx512f avx512bw avx512vl avx512vbmi movdir64b; do
+            if grep -qw "$flag" /proc/cpuinfo; then echo "$flag: present"; else echo "$flag: absent"; fi
+          done
+          bash scripts/ci_test_ran.sh cargo test -p rasterrocket-render --lib -- avx512 movdir64b --nocapture
+          bash scripts/ci_test_ran.sh cargo test -p rasterrocket-color --lib -- avx512 --nocapture
+          bash scripts/ci_test_ran.sh cargo test -p rasterrocket --lib -- avx512 --nocapture
+          bash scripts/ci_test_ran.sh cargo test -p zune-jpeg --release --lib -- avx512 --nocapture
+
+      # Every unit test of the GPU crate that needs no device, the image
+      # cache's CPU side included.
+      - name: Test rasterrocket-gpu (device-free unit tests, image cache)
+        run: bash scripts/ci_test_ran.sh cargo test -p rasterrocket-gpu --features cache --lib
 
       # The integration suites assemble their PDFs in memory and assert
       # rendered pixels; suites that need the gitignored corpus skip.
@@ -98,20 +123,29 @@ jobs:
       - name: Test vendored JPEG decoder (upstream suite + fork tests)
         run: cargo test -p zune-jpeg --release
 
-      # The fork's own tests; its use by the comic crate is tested there.
-      # The second command keeps the build without assembly, which needs no
-      # nasm, compiling.
-      - name: Test vendored AV1 decoder, check it without assembly
+      # The fork's own tests (its default build has the assembly); its use
+      # by the comic crate is tested there.  The CLI's opt-in assembly
+      # build and its PDF-only build are checked, and the comic tests run
+      # with the assembly.
+      - name: Test vendored AV1 decoder; check the CLI with its assembly
         run: |
           cargo test -p rav1d --release --lib
           cargo check -p rav1d --no-default-features --features bitdepth_8,bitdepth_16
+          cargo check -p rasterrocket-cli --features av1-asm
           cargo check -p rasterrocket-cli --no-default-features --features bundled-fonts
+          cargo test -p rasterrocket-comic --features av1-asm
 
       - name: Test rasterrocket-cli (argument handling, end-to-end runs of the binary)
         run: cargo test -p rasterrocket-cli
 
       - name: Check bench binaries
         run: cargo check -p bench --bins
+
+      # The measuring tools' own logic: the OS benchmark's process and
+      # library runners and its summary statistics, and paint_trace's
+      # trace, diff and PNM readers.
+      - name: Test the bench crate
+        run: bash scripts/ci_test_ran.sh cargo test -p bench
 
       - name: Test rasterrocket-font (font programs, glyph rasteriser)
         run: cargo test -p rasterrocket-font
@@ -299,9 +333,13 @@ jobs:
         if: runner.os != 'Linux' || runner.arch == 'ARM64'
         run: cargo test -p rasterrocket-render --lib
 
-      - name: Test rasterrocket-gpu (NEON CMYK path)
+      - name: Test rasterrocket-color (NEON CMYK path)
         if: runner.os == 'Linux' && runner.arch == 'ARM64'
-        run: cargo test -p rasterrocket-gpu --lib -- cmyk
+        run: bash scripts/ci_test_ran.sh cargo test -p rasterrocket-color --lib
+
+      - name: Test rasterrocket-gpu (device-free unit tests, image cache)
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: bash scripts/ci_test_ran.sh cargo test -p rasterrocket-gpu --features cache --lib
 
       - name: Test rasterrocket (NEON deskew rotate + parity)
         if: runner.os == 'Linux' && runner.arch == 'ARM64'
@@ -327,7 +365,7 @@ jobs:
 
       - name: Test rasterrocket-cli (memory probe, RAM output)
         if: runner.os == 'macOS'
-        run: cargo test -p rasterrocket-cli --bin rrocket -- ram
+        run: bash scripts/ci_test_ran.sh cargo test -p rasterrocket-cli --bin rrocket -- ram
 
       - name: Test rasterrocket-cli (argument handling, end-to-end runs of the binary)
         if: runner.os == 'Windows'
@@ -335,14 +373,15 @@ jobs:
 
       # The --print tests print to Microsoft Print to PDF where the runner
       # has it and skip otherwise; this shows which, and the printers.
-      # pipefail: the step fails with cargo, not with grep alone.
+      # pipefail: the step fails with cargo or with no test run, not with
+      # grep alone.
       - name: Printers and the Print to PDF tests (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
           set -o pipefail
           powershell -NoProfile -Command "Get-Printer | Format-Table -AutoSize Name, PortName, DriverName" || echo "the printers could not be listed"
-          cargo test -p rasterrocket-cli --bin rrocket --test end_to_end -- print_to_pdf --nocapture 2>&1 | grep -E "ran$|skipped:|test result"
+          bash scripts/ci_test_ran.sh cargo test -p rasterrocket-cli --bin rrocket --test end_to_end -- print_to_pdf --nocapture 2>&1 | grep -E "ran$|skipped:|test result|ci_test_ran"
 
       - name: Test rasterrocket-parser
         if: runner.os == 'Windows'
@@ -350,7 +389,9 @@ jobs:
 
       - name: Test rasterrocket-color, -encode, -comic (AV1 assembly kernels)
         if: runner.os == 'Windows'
-        run: cargo test -p rasterrocket-color -p rasterrocket-encode -p rasterrocket-comic
+        run: |
+          cargo test -p rasterrocket-color -p rasterrocket-encode -p rasterrocket-comic
+          cargo test -p rasterrocket-comic --features av1-asm
 
       # As in the CPU-only job: test executables stay out of the cache.
       - name: Drop test executables from the build cache
@@ -401,8 +442,9 @@ jobs:
         run: cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
 
   # ── Minimum supported toolchain ───────────────────────────────────────────
-  # Every crate declares rust-version 1.100; the other jobs build with the
-  # latest stable, so this one holds the declared floor.
+  # The repository's own crates declare rust-version 1.100, and each vendored
+  # fork its upstream's floor or the higher one its changes need; the other
+  # jobs build with the latest stable, so this one holds the declared floors.
   msrv:
     name: Minimum toolchain (Rust 1.100)
     runs-on: ubuntu-latest
@@ -420,6 +462,17 @@ jobs:
           key: ${{ runner.os }}-cargo-msrv-${{ hashFiles('**/Cargo.lock') }}
       - name: Check the CLI, the library and the camera crate
         run: cargo check --locked -p rasterrocket-cli -p rasterrocket -p rasterrocket-camera
+      # Each fork on the toolchain its Cargo.toml declares.
+      - name: Check the vendored forks at their declared toolchains
+        run: |
+          for fork in rav1d read-fonts skrifa harfrust zune-jpeg hayro-jpeg2000 hayro-jbig2 hayro-ccitt; do
+            version=$(cargo metadata --locked --format-version 1 --no-deps |
+              jq -r --arg name "$fork" '.packages[] | select(.name == $name) | .rust_version')
+            [[ -n $version && $version != null ]] || { echo "$fork declares no rust-version" >&2; exit 1; }
+            echo "== $fork: Rust $version"
+            rustup toolchain install "$version" --profile minimal --no-self-update
+            cargo "+$version" check --locked -p "$fork"
+          done
 
   # ── Direct3D 12 backend on the pinned WARP ──────────────────────────────
   #
@@ -525,22 +578,30 @@ jobs:
           $dirs = @($exes | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
           foreach ($dir in $dirs) { ./scripts/fetch_warp.ps1 $dir }
 
+      # The test steps run under Git Bash for scripts/ci_test_ran.sh, which
+      # fails a step that runs no test.
       - name: Test the D3D12 backend on the pinned WARP
+        shell: bash
         env:
           RR_WARP_VERSION: 1.0.22.0
-        run: cargo test --locked --release -p rasterrocket-gpu --features d3d12,cache --test 'd3d12_*' -- --nocapture --test-threads=1
+        run: bash scripts/ci_test_ran.sh cargo test --locked --release -p rasterrocket-gpu --features d3d12,cache --test 'd3d12_*' -- --nocapture --test-threads=1
 
-      - name: Test the D3D12 backend's unit tests
+      # The whole unit-test binary: the D3D12 backend's own tests, and the
+      # device-page, scheduler, image-cache and backend-selection tests,
+      # which run on the WARP adapter here.
+      - name: Test the GPU crate's unit tests on the pinned WARP
+        shell: bash
         env:
           RR_WARP_VERSION: 1.0.22.0
-        run: cargo test --locked --release -p rasterrocket-gpu --features d3d12,cache --lib -- d3d12
+        run: bash scripts/ci_test_ran.sh cargo test --locked --release -p rasterrocket-gpu --features d3d12,cache --lib
 
       # The injected-error test shares the adapter's info queue with every
       # other test, so it runs by itself.
       - name: Test that a validation error fails the page
+        shell: bash
         env:
           RR_WARP_VERSION: 1.0.22.0
-        run: cargo test --locked --release -p rasterrocket-gpu --features d3d12,cache --lib -- --ignored --exact backend::d3d12::tests::a_validation_error_fails_the_page
+        run: bash scripts/ci_test_ran.sh cargo test --locked --release -p rasterrocket-gpu --features d3d12,cache --lib -- --ignored --exact backend::d3d12::tests::a_validation_error_fails_the_page
 
       # Byte-identity of GPU pages and of the ICC conversion against the CPU.
       # The corpus tests skip here, the fixtures not being in the repository
@@ -548,10 +609,108 @@ jobs:
       # this job leaves unset); the synthetic-page tests run, and
       # PDF_RASTER_REQUIRE_D3D12 makes a session that does not open a failure.
       - name: Test GPU page and ICC parity on the pinned WARP
+        shell: bash
         env:
           RR_WARP_VERSION: 1.0.22.0
           RR_GPU_PAGE_POLICY: d3d12
-        run: cargo test --locked --release -p rasterrocket --features d3d12,gpu-icc --test gpu_page_render_parity --test gpu_icc_render_parity -- --nocapture --test-threads=1
+        run: bash scripts/ci_test_ran.sh cargo test --locked --release -p rasterrocket --features d3d12,gpu-icc --test gpu_page_render_parity --test gpu_icc_render_parity -- --nocapture --test-threads=1
+
+  # ── Linux GPU features, and the Vulkan backend on lavapipe ──────────────
+  #
+  # The other jobs build without GPU features, so the Vulkan backend and the
+  # nvJPEG, nvJPEG2000, NPP and VA-API code compile only here.  The build
+  # scripts need nvcc (the CUDA kernels' PTX and the nvJPEG2000 C++ shim,
+  # with the CUDA runtime and nvJPEG2000 headers) and slangc (SPIR-V);
+  # nothing is linked against the CUDA or VA-API libraries, since clippy
+  # does not link.  The runner has no GPU: the Vulkan tests run on lavapipe,
+  # Mesa's software Vulkan device, as the D3D12 job's run on WARP, and
+  # PDF_RASTER_REQUIRE_VULKAN makes a device that does not open a failure.
+  gpu-features:
+    name: GPU features (clippy) and Vulkan on lavapipe (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Every GPU feature a Linux build of the library and the CLI takes.
+      GPU_FEATURES: nvjpeg,nvjpeg2k,vaapi,gpu-icc,gpu-deskew,cache,vulkan
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      # nasm assembles the AV1 decoder's x86 kernels (the CLI's comic
+      # input); mesa-vulkan-drivers holds lavapipe and pulls in the loader.
+      - name: Install nasm and lavapipe
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nasm mesa-vulkan-drivers
+          icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -n 1)
+          [[ -n $icd ]] || { echo "no lavapipe ICD manifest was installed" >&2; exit 1; }
+          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+
+      # NVIDIA's repository for Ubuntu 24.04; the keyring package's SHA-256
+      # is the one the repository's index lists.  CUDA 13.3 is the toolkit
+      # the project builds with.
+      - name: Install nvcc 13.3 and the CUDA runtime and nvJPEG2000 headers
+        run: |
+          deb="$RUNNER_TEMP/cuda-keyring.deb"
+          curl -fsSL -o "$deb" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          echo "d2a6b11c096396d868758b86dab1823b25e14d70333f1dfa74da5ddaf6a06dba  $deb" | sha256sum -c -
+          sudo dpkg -i "$deb"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-13-3 cuda-cudart-dev-13-3 libnvjpeg2k0-dev-cuda-13
+          echo "NVCC=/usr/local/cuda-13.3/bin/nvcc" >> "$GITHUB_ENV"
+
+      # The archive's SHA-256 is the digest of the release asset.
+      - name: Install slangc 2026.20
+        run: |
+          archive="$RUNNER_TEMP/slang.tar.gz"
+          curl -fsSL -o "$archive" https://github.com/shader-slang/slang/releases/download/v2026.20/slang-2026.20-linux-x86_64-glibc-2.28.tar.gz
+          echo "84ebd777968caceea26b21bfd014341078be6047be6c5a963a69f984f896cebd  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/slang"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/slang"
+          echo "SLANGC=$RUNNER_TEMP/slang/bin/slangc" >> "$GITHUB_ENV"
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-gpu-features-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-gpu-features-
+
+      # One package per invocation, so that features do not unify across
+      # them; each also lints the path dependencies it builds.
+      - name: Clippy with the GPU features
+        run: |
+          cargo clippy --locked -p rasterrocket-gpu --features nvjpeg,nvjpeg2k,vaapi,gpu-deskew,cache,vulkan,gpu-validation --tests -- -D warnings
+          cargo clippy --locked -p rasterrocket-interp --features nvjpeg,nvjpeg2k,vaapi,gpu-icc,cache,vulkan --tests -- -D warnings
+          cargo clippy --locked -p rasterrocket --features "$GPU_FEATURES,gpu-validation" --tests -- -D warnings
+          cargo clippy --locked -p rasterrocket-cli --features "$GPU_FEATURES" --tests -- -D warnings
+
+      - name: Check the Vulkan page benchmark
+        run: cargo check --locked -p bench --features vulkan --bin page_gpu_bench
+
+      # The backend's own tests and the session-level byte-identity of GPU
+      # pages, the ICC conversion and the image cache against the CPU, on
+      # synthetic pages (the corpus tests skip, the fixtures not being in
+      # the repository).
+      - name: Test the Vulkan backend on lavapipe
+        env:
+          PDF_RASTER_VULKAN_DEVICE: llvmpipe
+          PDF_RASTER_REQUIRE_VULKAN: "1"
+        run: |
+          bash scripts/ci_test_ran.sh cargo test --locked --release -p rasterrocket-gpu --features vulkan,cache --lib --test vulkan_backend_smoke
+          bash scripts/ci_test_ran.sh cargo test --locked --release -p rasterrocket --features vulkan,gpu-icc,cache --test gpu_page_render_parity --test gpu_icc_render_parity --test cache_render_parity --test vulkan_teardown -- --test-threads=1
+
+      # As in the CPU-only job: test executables stay out of the cache.
+      - name: Drop test executables from the build cache
+        run: bash scripts/ci_prune_test_executables.sh target/release
 
   # ── Format and spelling check ─────────────────────────────────────────────
   fmt:
@@ -568,6 +727,21 @@ jobs:
           cargo metadata --format-version 1 --no-deps | jq -e '
             (.workspace_default_members | sort) as $default
             | [.workspace_members[] | select(test("pdf_bridge") | not)] | sort == $default'
+      # The documented git dependency pins the release tag of the
+      # workspace version, which the release commit bumps (release.toml).
+      - name: The documented git dependency names the current release tag
+        run: |
+          version=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name == "rasterrocket") | .version')
+          stale=$(grep -rnF 'git = "https://github.com/pthomasfournet/rasterrocket"' README.md docs crates/*/README.md | grep -vF "tag = \"v$version\"" || true)
+          if [[ -n $stale ]]; then
+            echo "these git dependencies do not pin tag v$version:" >&2
+            echo "$stale" >&2
+            exit 1
+          fi
+      # The notices the release artifact carries (pgo.yml): every package
+      # the release build links has a licence file.
+      - name: Write the third-party notices of the release build
+        run: python3 -I scripts/third_party_notices.py --target x86_64-unknown-linux-gnu --output "$RUNNER_TEMP/THIRD-PARTY-NOTICES"
       - name: Install typos
         uses: taiki-e/install-action@v2
         with:

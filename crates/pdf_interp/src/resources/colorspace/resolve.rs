@@ -6,7 +6,6 @@ use pdf::{Dictionary, Document, Object, ObjectId};
 
 use super::icc::IccConversion;
 use super::{CalSpace, ColorSpace, Colorant, LabSpace, TintTransform};
-use crate::resources::dict_ext::DictExt as _;
 
 /// Maximum recursion depth for nested colour-space chains
 /// (Indexed/Pattern/Separation/DeviceN's `alternate` base). PDF spec
@@ -170,7 +169,7 @@ fn resolve_icc_based(doc: &Document, ref_obj: Option<&Object>) -> ColorSpace {
     let stream_id = reference_id(ref_obj);
     // Read N from the stream dict if reachable.
     let n = crate::resources::resolve_stream_dict(doc, ref_obj)
-        .and_then(|d| d.get_i64(b"N"))
+        .and_then(|d| crate::resources::DictView::new(doc, &d).i64(b"N"))
         .and_then(|n| u8::try_from(n).ok())
         .filter(|&n| matches!(n, 1 | 3 | 4))
         .unwrap_or(0);
@@ -205,6 +204,11 @@ fn resolve_indexed(doc: &Document, arr: &[Object], depth: u8) -> ColorSpace {
 fn indexed_lookup(doc: &Document, obj: &Object) -> Option<Arc<[u8]>> {
     /// Document-cache entry for an indirect lookup.
     struct Lookup(Arc<[u8]>);
+    impl pdf::Derived for Lookup {
+        fn heap_bytes(&self) -> usize {
+            self.0.len()
+        }
+    }
 
     let bytes = |o: &Object| match o {
         Object::String(b, _) => Some(Arc::<[u8]>::from(b.as_slice())),

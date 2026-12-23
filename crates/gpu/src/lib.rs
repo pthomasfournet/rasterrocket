@@ -28,7 +28,7 @@
 //!   and Intel iGPU/discrete hardware.  Requires `libva.so.2` and `libva-drm.so.2`
 //!   at link time.
 
-#[cfg(any(feature = "gpu-deskew", feature = "nvjpeg2k"))]
+#[cfg(any(feature = "gpu-deskew", feature = "nvjpeg2k", feature = "nvjpeg"))]
 pub(crate) mod cuda;
 
 pub mod backend;
@@ -45,6 +45,7 @@ mod build_tools;
 mod cuda_diag;
 mod lib_kernels;
 mod live;
+mod lost;
 
 #[cfg(feature = "cache")]
 pub mod blit;
@@ -56,7 +57,7 @@ pub(crate) mod decode_queue;
 #[cfg(feature = "vaapi")]
 pub(crate) mod jpeg;
 pub(crate) mod jpeg_sof;
-#[cfg(any(feature = "vulkan", feature = "d3d12"))]
+#[cfg(any(feature = "vulkan", feature = "d3d12", feature = "cuda"))]
 pub mod page;
 #[cfg(feature = "cache")]
 mod staging;
@@ -151,6 +152,12 @@ pub struct GpuCtx {
     pub(crate) kernels: GpuKernels,
     /// Scratch buffers of the backend operations run on this context.
     pub(crate) scratch: backend::DeviceScratch<backend::cuda::CudaBackend>,
+    /// Allocations of dropped page buffers ([`GpuCtx::page_buffer`]).
+    #[cfg(feature = "cache")]
+    pub(crate) page_buffers: Arc<cache::PageBufferPool>,
+    /// The first error that left the context unusable, shared with the
+    /// page buffers it lends.
+    pub(crate) lost: Arc<lost::LostLatch>,
 }
 
 thread_local! {
@@ -163,7 +170,8 @@ thread_local! {
 }
 
 impl GpuCtx {
-    /// Initialise CUDA device 0 and compile the embedded kernels.
+    /// Initialise CUDA device 0 and compile the embedded kernels
+    /// ([`GpuCtx::init_on`] of device 0).
     ///
     /// # Lazy-loading audit
     ///
@@ -192,6 +200,18 @@ impl GpuCtx {
     /// available (placeholder PTX); the message points at the build
     /// step rather than the driver, which is what's actually wrong.
     pub fn init() -> Result<Self, Box<dyn std::error::Error>> {
+        Self::init_on(0)
+    }
+
+    /// Initialise the CUDA device of ordinal `ordinal` (in the driver's
+    /// order; [`backend::cuda::resolve_cuda_device`] finds the ordinal a
+    /// selector names) and compile the embedded kernels.
+    ///
+    /// # Errors
+    ///
+    /// As [`GpuCtx::init`]; an ordinal past the last device fails as the
+    /// driver reports it.
+    pub fn init_on(ordinal: usize) -> Result<Self, Box<dyn std::error::Error>> {
         #[cfg(ptx_placeholder)]
         return Err(
             "GpuCtx::init: PTX kernels are placeholders — the `gpu` crate was \
@@ -203,19 +223,19 @@ impl GpuCtx {
         );
 
         #[cfg(not(ptx_placeholder))]
-        Self::init_inner()
+        Self::init_inner(ordinal)
     }
 
     /// Real init body — separate so the `cfg(ptx_placeholder)` early-return
     /// in `init` doesn't get tangled with the success path's borrow scopes.
     #[cfg(not(ptx_placeholder))]
-    fn init_inner() -> Result<Self, Box<dyn std::error::Error>> {
+    fn init_inner(ordinal: usize) -> Result<Self, Box<dyn std::error::Error>> {
         if !cuda_diag::driver_library_present() {
             return Err(cuda_diag::NO_DRIVER_LIBRARY.into());
         }
         let driver = cuda_diag::driver_cuda_version();
         let ctx: Arc<CudaContext> =
-            CudaContext::new(0).map_err(|e| cuda_diag::context_failure(e, driver))?;
+            CudaContext::new(ordinal).map_err(|e| cuda_diag::context_failure(e, driver))?;
         let device = ctx
             .compute_capability()
             .ok()
@@ -227,31 +247,50 @@ impl GpuCtx {
             return Err(message.into());
         }
 
-        let load =
-            |ptx_src: &str, name: &str| -> Result<CudaFunction, Box<dyn std::error::Error>> {
-                let header = cuda_diag::ptx_header(ptx_src);
-                if let Some(message) = device.and_then(|d| cuda_diag::arch_mismatch(&header, d)) {
-                    return Err(message.into());
-                }
-                let ptx = Ptx::from_src(ptx_src);
-                let module: Arc<CudaModule> = ctx
-                    .load_module(ptx)
-                    .map_err(|e| cuda_diag::load_failure(e, &header, driver, device))?;
-                Ok(module.load_function(name)?)
-            };
+        let load = |ptx_src: &str| -> Result<Arc<CudaModule>, Box<dyn std::error::Error>> {
+            let header = cuda_diag::ptx_header(ptx_src);
+            if let Some(message) = device.and_then(|d| cuda_diag::arch_mismatch(&header, d)) {
+                return Err(message.into());
+            }
+            let ptx = Ptx::from_src(ptx_src);
+            Ok(ctx
+                .load_module(ptx)
+                .map_err(|e| cuda_diag::load_failure(e, &header, driver, device))?)
+        };
 
+        // One module per PTX file; each holds every kernel of its file.
+        let icc = load(PTX_ICC_CLUT)?;
         let kernels = GpuKernels {
-            icc_cmyk_matrix: load(PTX_ICC_CLUT, "icc_cmyk_matrix")?,
-            icc_cmyk_clut: load(PTX_ICC_CLUT, "icc_cmyk_clut")?,
+            icc_cmyk_matrix: icc.load_function("icc_cmyk_matrix")?,
+            icc_cmyk_clut: icc.load_function("icc_cmyk_clut")?,
             #[cfg(feature = "cache")]
-            blit_image: load(PTX_BLIT_IMAGE, "blit_image")?,
+            blit_image: load(PTX_BLIT_IMAGE)?.load_function("blit_image")?,
         };
         live::register(&ctx);
         Ok(Self {
             cuda: ctx,
             scratch: backend::DeviceScratch::new(),
+            #[cfg(feature = "cache")]
+            page_buffers: Arc::default(),
+            lost: Arc::default(),
             kernels,
         })
+    }
+
+    /// Whether the context is lost: an operation on it failed with an
+    /// error that leaves a CUDA context unusable (an illegal address, a
+    /// launch failure or timeout, an uncorrectable ECC error), after which
+    /// every operation of the context, its backend and its page buffers
+    /// fails with that error before it queues work.
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        self.lost.error().is_some()
+    }
+
+    /// The ordinal of the CUDA device of this context.
+    #[must_use]
+    pub fn ordinal(&self) -> usize {
+        self.cuda.ordinal()
     }
 
     /// The calling thread's CUDA stream on this context.

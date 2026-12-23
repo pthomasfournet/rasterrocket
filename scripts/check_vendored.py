@@ -3,17 +3,21 @@
 
 Each vendored crate carries an `UPSTREAM.toml` (crate, version, repository,
 path, commit, date, and optionally reviewed, reviewed_date,
-reviewed_version).  The reference point is the last review when `reviewed`
+reviewed_version, advisories_reviewed).  The reference point is the last review when `reviewed`
 is set, else the base commit.  For each crate this reports:
 
 - upstream commits touching the crate's directory after the reference
   commit;
 - crates.io releases newer than the reference version;
 - RustSec advisories filed against the crate (cargo-deny and cargo-audit do
-  not see path dependencies).
+  not see path dependencies).  An advisory whose identifier is listed in
+  `advisories_reviewed` (for example `"RUSTSEC-2026-0001"`) has been judged
+  for the fork and is reported as reviewed without raising the status.
 
-It only reads public APIs.  Exit status: 0 nothing new, 1 something new, 2 a
-lookup failed.  Set GITHUB_TOKEN to raise the GitHub API rate limit.
+It only reads public APIs.  Exit status, the highest that applies: 0 nothing
+new; 1 upstream commits or releases only; 2 a lookup failed; 3 a RustSec
+advisory names a vendored crate.  Set GITHUB_TOKEN to raise the GitHub API
+rate limit.
 """
 
 import json
@@ -29,6 +33,11 @@ from typing import Any, NamedTuple
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PER_PAGE = 100
 MAX_PAGES = 10
+
+NOTHING_NEW = 0
+UPSTREAM_CHANGES = 1
+LOOKUP_FAILED = 2
+ADVISORY = 3
 
 
 class LookupFailedError(Exception):
@@ -145,12 +154,27 @@ def subject(message: str) -> str:
     return message.partition("\n")[0]
 
 
-def check(manifest: pathlib.Path) -> tuple[str, list[str]]:
-    """Return the crate name of `manifest` and what changed upstream since its reference."""
+class Report(NamedTuple):
+    """What changed upstream for one vendored crate since its reference."""
+
+    name: str
+    changes: list[str]  # upstream commits and crates.io releases, for the report
+    advisories: list[str]  # RustSec advisories not yet reviewed for the fork
+    reviewed: list[str]  # RustSec advisories listed in `advisories_reviewed`
+
+    def status(self) -> int:
+        """Return the exit status this report alone calls for."""
+        if self.advisories:
+            return ADVISORY
+        return UPSTREAM_CHANGES if self.changes else NOTHING_NEW
+
+
+def check(manifest: pathlib.Path) -> Report:
+    """Return what changed upstream for the crate of `manifest` since its reference."""
     base = tomllib.loads(manifest.read_text(encoding="utf-8"))
     name, repo, path = base["crate"], base["repository"], base["path"]
     ref = reference(base, repo)
-    findings = []
+    changes = []
 
     commits = get_paged(
         f"https://api.github.com/repos/{repo}/commits?path={path}&since={ref.since}"
@@ -158,22 +182,29 @@ def check(manifest: pathlib.Path) -> tuple[str, list[str]]:
     after = unreached(repo, ref.commit) if commits else set()
     new = [c for c in commits if c["sha"] in after]
     if new:
-        findings.append(
+        changes.append(
             f"{len(new)} upstream commit(s) touch {path}/ since {ref.what} {ref.commit[:9]}:"
         )
-        findings += [f"    {c['sha'][:9]} {subject(c['commit']['message'])}" for c in new]
+        changes += [f"    {c['sha'][:9]} {subject(c['commit']['message'])}" for c in new]
 
     crate = get_json(f"https://crates.io/api/v1/crates/{name}")
     if crate:
         latest = crate["crate"]["max_stable_version"] or crate["crate"]["max_version"]
         if version_key(latest) > version_key(ref.version):
-            findings.append(f"crates.io has {name} {latest} ({ref.what} {ref.version})")
+            changes.append(f"crates.io has {name} {latest} ({ref.what} {ref.version})")
 
     advisories = get_list(
         f"https://api.github.com/repos/rustsec/advisory-db/contents/crates/{name}"
     )
-    findings += [f"RustSec advisory: {a['name']} ({a['html_url']})" for a in advisories]
-    return name, findings
+    known = set(base.get("advisories_reviewed", []))
+    found, reviewed = [], []
+    for a in advisories:
+        ident = a["name"].removesuffix(".md")
+        line = f"RustSec advisory: {ident} ({a['html_url']})"
+        (reviewed if ident in known else found).append(line)
+    stale = sorted(known - {a["name"].removesuffix(".md") for a in advisories})
+    changes += [f"advisories_reviewed lists {s}, which names no advisory" for s in stale]
+    return Report(name, changes, found, [f"{r} (reviewed)" for r in reviewed])
 
 
 def main() -> int:
@@ -181,11 +212,11 @@ def main() -> int:
     manifests = sorted(ROOT.glob("crates/*/UPSTREAM.toml"))
     if not manifests:
         print("no vendored crates found")
-        return 0
-    status = 0
+        return NOTHING_NEW
+    status = NOTHING_NEW
     for manifest in manifests:
         try:
-            name, findings = check(manifest)
+            report = check(manifest)
         except (
             urllib.error.URLError,
             TimeoutError,
@@ -195,15 +226,17 @@ def main() -> int:
             LookupFailedError,
         ) as e:
             print(f"{manifest.parent.name}: lookup failed: {type(e).__name__}: {e}")
-            status = max(status, 2)
+            status = max(status, LOOKUP_FAILED)
             continue
-        if findings:
-            print(f"{name}:")
-            for f in findings:
+        if report.status() == NOTHING_NEW:
+            print(f"{report.name}: nothing new upstream")
+            for f in report.reviewed:
                 print(f"  {f}")
-            status = max(status, 1)
-        else:
-            print(f"{name}: nothing new upstream")
+            continue
+        print(f"{report.name}:")
+        for f in report.advisories + report.reviewed + report.changes:
+            print(f"  {f}")
+        status = max(status, report.status())
     return status
 
 

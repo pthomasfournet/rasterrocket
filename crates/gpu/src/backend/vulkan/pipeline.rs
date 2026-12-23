@@ -261,10 +261,10 @@ impl KernelId {
             Self::IccClut => 12,
             // src_w, src_h, src_layout, dst_w, dst_h, bbox[4], filter
             Self::BlitImage => 40,
-            // the 14 words of `Params` in page_raster.slang
-            Self::PageRaster | Self::PageRasterPaths => 56,
+            // the 16 words of `Params` in page_raster.slang
+            Self::PageRaster | Self::PageRasterPaths => 64,
             #[cfg(test)]
-            Self::PageRasterPathsPoisoned => 56,
+            Self::PageRasterPathsPoisoned => 64,
             // n, max_steps
             #[cfg(test)]
             Self::FloorDivProbe | Self::FloorDivProbePoisoned => 8,
@@ -491,8 +491,11 @@ impl PipelineCache {
         let pl_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&layouts)
             .push_constant_ranges(&push_ranges);
+        // SAFETY: the device is live and `pl_info` and the arrays it points to outlive the call.
         let pipeline_layout = unsafe { self.device.device.create_pipeline_layout(&pl_info, None) }
             .map_err(vk_err("vkCreatePipelineLayout"))
+            // SAFETY: the layout was created above from this device and is referenced by nothing
+            // yet.
             .inspect_err(|_| unsafe {
                 self.device
                     .device
@@ -500,8 +503,11 @@ impl PipelineCache {
             })?;
 
         let sm_info = vk::ShaderModuleCreateInfo::default().code(&words);
+        // SAFETY: the device is live and `words` outlives the call.
         let shader_module = unsafe { self.device.device.create_shader_module(&sm_info, None) }
             .map_err(vk_err("vkCreateShaderModule"))
+            // SAFETY: the two objects were created above from this device and are referenced by
+            // nothing yet.
             .inspect_err(|_| unsafe {
                 self.device
                     .device
@@ -530,6 +536,8 @@ impl PipelineCache {
         let pipeline = match pipelines {
             Ok(mut v) => v.remove(0),
             Err((_partial, code)) => {
+                // SAFETY: pipeline creation failed, so nothing references the three objects created
+                // above from this device.
                 unsafe {
                     self.device
                         .device

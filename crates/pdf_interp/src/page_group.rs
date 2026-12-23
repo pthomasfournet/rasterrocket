@@ -20,13 +20,12 @@
 
 use std::collections::HashMap;
 
-use pdf::{Dictionary, Document, Object, ObjectId};
+use pdf::{DictRef, Dictionary, Document, Object, ObjectId};
 use raster::types::BlendMode;
 
 use crate::renderer::page::MAX_FORM_DEPTH;
-use crate::resources::dict_ext::DictExt;
 use crate::resources::{
-    GroupSpace, TransparencyGroupParams, parse_blend_mode, resolve_array, resolve_dict,
+    DictView, GroupSpace, TransparencyGroupParams, parse_blend_mode, resolve_array, resolve_dict,
 };
 
 /// The page group of `page_id` when the page is to be painted as a group.
@@ -103,30 +102,24 @@ fn page_reaches(
     page_id: ObjectId,
     page: &Dictionary,
     annotations: bool,
-    pred: &dyn Fn(&Dictionary) -> bool,
+    pred: &dyn Fn(DictView<'_>) -> bool,
 ) -> bool {
     let mut scan = Scan {
         doc,
         visited: HashMap::new(),
     };
-    inherited_resources(doc, page_id).is_some_and(|r| scan.resources_reach(&r, 0, pred))
-        || (annotations && scan.annotations_reach(page, pred))
+    let resources = crate::resources::PageResources::new(doc, page_id).effective_dictionary();
+    scan.resources_reach(&resources, 0, pred) || (annotations && scan.annotations_reach(page, pred))
 }
 
 /// Whether an `ExtGState` names a blend mode other than `Normal`.
-fn sets_blend_mode(gs: &Dictionary) -> bool {
+fn sets_blend_mode(gs: DictView<'_>) -> bool {
     parse_blend_mode(gs).is_some_and(|bm| bm != BlendMode::Normal)
 }
 
 /// Whether an `ExtGState` turns stroking or non-stroking overprint on.
-fn sets_overprint(gs: &Dictionary) -> bool {
-    gs.get_bool(b"OP") == Some(true) || gs.get_bool(b"op") == Some(true)
-}
-
-/// The `/Resources` of `page_id` or of its nearest ancestor that has one
-/// (ISO 32000-2 §7.7.3.4).
-fn inherited_resources(doc: &Document, page_id: ObjectId) -> Option<Dictionary> {
-    resolve_dict(doc, &doc.get_inherited_page_attr(page_id, b"Resources")?)
+fn sets_overprint(gs: DictView<'_>) -> bool {
+    gs.bool(b"OP") == Some(true) || gs.bool(b"op") == Some(true)
 }
 
 /// A walk over resource dictionaries that stops at the first `ExtGState` a
@@ -151,16 +144,16 @@ impl Scan<'_> {
         &mut self,
         resources: &Dictionary,
         depth: u32,
-        pred: &dyn Fn(&Dictionary) -> bool,
+        pred: &dyn Fn(DictView<'_>) -> bool,
     ) -> bool {
         if depth > MAX_FORM_DEPTH {
             return false;
         }
         let sub = |key: &[u8]| resources.get(key).and_then(|o| resolve_dict(self.doc, o));
         if let Some(gstates) = sub(b"ExtGState")
-            && gstates
-                .iter()
-                .any(|(_, o)| resolve_dict(self.doc, o).is_some_and(|gs| pred(&gs)))
+            && gstates.iter().any(|(_, o)| {
+                resolve_dict(self.doc, o).is_some_and(|gs| pred(DictView::new(self.doc, &gs)))
+            })
         {
             return true;
         }
@@ -180,10 +173,11 @@ impl Scan<'_> {
         }
         sub(b"Font").is_some_and(|fonts| {
             fonts.iter().any(|(_, o)| {
-                self.visit(o, depth + 1)
-                    .and_then(|font| font.get(b"Resources").cloned())
-                    .and_then(|r| resolve_dict(self.doc, &r))
-                    .is_some_and(|r| self.resources_reach(&r, depth + 1, pred))
+                self.visit(o, depth + 1).is_some_and(|font| {
+                    font.get(b"Resources")
+                        .and_then(|r| resolve_dict(self.doc, r))
+                        .is_some_and(|r| self.resources_reach(&r, depth + 1, pred))
+                })
             })
         })
     }
@@ -195,13 +189,15 @@ impl Scan<'_> {
         &mut self,
         obj: &Object,
         depth: u32,
-        pred: &dyn Fn(&Dictionary) -> bool,
+        pred: &dyn Fn(DictView<'_>) -> bool,
     ) -> bool {
         self.visit(obj, depth + 1)
-            .filter(|dict| dict.get_name(b"Subtype") != Some(b"Image"))
-            .and_then(|dict| dict.get(b"Resources").cloned())
-            .and_then(|r| resolve_dict(self.doc, &r))
-            .is_some_and(|r| self.resources_reach(&r, depth + 1, pred))
+            .filter(|dict| !DictView::new(self.doc, dict).name_is(b"Subtype", b"Image"))
+            .is_some_and(|dict| {
+                dict.get(b"Resources")
+                    .and_then(|r| resolve_dict(self.doc, r))
+                    .is_some_and(|r| self.resources_reach(&r, depth + 1, pred))
+            })
     }
 
     /// Whether the pattern `obj`, named by resources at `depth`, reaches an
@@ -211,7 +207,7 @@ impl Scan<'_> {
         &mut self,
         obj: &Object,
         depth: u32,
-        pred: &dyn Fn(&Dictionary) -> bool,
+        pred: &dyn Fn(DictView<'_>) -> bool,
     ) -> bool {
         let Some(pattern) = self.visit(obj, depth + 1) else {
             return false;
@@ -219,7 +215,7 @@ impl Scan<'_> {
         if let Some(gs) = pattern
             .get(b"ExtGState")
             .and_then(|o| resolve_dict(self.doc, o))
-            && pred(&gs)
+            && pred(DictView::new(self.doc, &gs))
         {
             return true;
         }
@@ -231,13 +227,16 @@ impl Scan<'_> {
 
     /// Whether an appearance stream of an annotation of `page` reaches an
     /// `ExtGState` accepted by `pred`.
-    fn annotations_reach(&mut self, page: &Dictionary, pred: &dyn Fn(&Dictionary) -> bool) -> bool {
+    fn annotations_reach(
+        &mut self,
+        page: &Dictionary,
+        pred: &dyn Fn(DictView<'_>) -> bool,
+    ) -> bool {
         resolve_array(self.doc, page.get(b"Annots"))
             .iter()
             .any(|annot| {
                 let Some(normal) = resolve_dict(self.doc, annot)
-                    .and_then(|a| resolve_dict(self.doc, a.get(b"AP")?))
-                    .and_then(|ap| ap.get(b"N").cloned())
+                    .and_then(|a| resolve_dict(self.doc, a.get(b"AP")?)?.get(b"N").cloned())
                 else {
                     return false;
                 };
@@ -265,7 +264,7 @@ impl Scan<'_> {
     /// resources lie at `depth`, unless the indirect object was already met
     /// with its resources at `depth` or shallower; `None` then, or when it
     /// is not a dictionary.
-    fn visit(&mut self, obj: &Object, depth: u32) -> Option<Dictionary> {
+    fn visit<'o>(&mut self, obj: &'o Object, depth: u32) -> Option<DictRef<'o>> {
         if let Object::Reference(id) = obj {
             let seen = self.visited.entry(*id).or_insert(u32::MAX);
             if *seen <= depth {
@@ -516,5 +515,28 @@ mod tests {
             )],
         );
         assert!(page_group(&doc, (4, 0)).is_some(), "appearance stream");
+    }
+
+    /// A page whose own `/Resources` has no `ExtGState` takes its parent's
+    /// for the walk as the renderer takes it: the blend mode and the
+    /// overprint that its content can set from there are found.
+    #[test]
+    fn the_walk_inherits_each_resource_category_as_the_renderer_does() {
+        let doc = make_doc_with_objects(&[
+            (
+                4,
+                "<< /Type /Page /Parent 5 0 R /Resources << /Font << >> >> >>".to_owned(),
+            ),
+            (
+                5,
+                "<< /Type /Pages /Kids [4 0 R] /Count 1 /Resources << /ExtGState << \
+                 /D << /BM /Difference >> /O << /OP true >> >> >> >>"
+                    .to_owned(),
+            ),
+        ]);
+        let resources = crate::resources::PageResources::new(&doc, (4, 0));
+        assert!(resources.ext_gstate(b"D").is_some(), "the renderer's rule");
+        assert!(page_group(&doc, (4, 0)).is_some(), "blend mode");
+        assert!(page_uses_overprint(&doc, (4, 0), false), "overprint");
     }
 }

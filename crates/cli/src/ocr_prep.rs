@@ -12,29 +12,29 @@ use color::{Gray8, Pixel};
 use pdf_raster::{rgb_to_gray, rgb16_to_gray16};
 use raster::Bitmap;
 
-use crate::args::Args;
+use crate::args::Config;
 use crate::cleanup::{Page, gray_bitmap, packed_samples, rgb_bitmap, split_channels, view};
 use crate::render::RenderError;
 
 /// `page` with its scanner borders whitened under `--clean-borders`, then
 /// its background normalised under `--clean-background`.
-pub(crate) fn prepare(page: Page, args: &Args) -> Result<Page, RenderError> {
-    if !(args.clean_borders || args.clean_background) {
+pub(crate) fn prepare(page: Page, config: &Config) -> Result<Page, RenderError> {
+    if !(config.flags.clean_borders || config.flags.clean_background) {
         return Ok(page);
     }
-    let mut page = if args.luma_output() {
+    let mut page = if config.luma_output() {
         page.into_luma_model()
     } else {
         page
     };
-    if args.clean_borders
+    if config.flags.clean_borders
         && let Detected::Found(mask) = camera::find_border_junk(view(&luma8(&page)))?
     {
         page = map_planes(page, &mask)?;
     }
-    if args.clean_background {
+    if config.flags.clean_background {
         let (width, height) = page_size(&page);
-        let tile = camera::background_tile_px(args.ocr_dpi(width, height));
+        let tile = camera::background_tile_px(config.ocr_dpi(width, height));
         if let Detected::Found(background) = camera::measure_background(view(&luma8(&page)), tile)?
         {
             page = map_planes(page, &background)?;

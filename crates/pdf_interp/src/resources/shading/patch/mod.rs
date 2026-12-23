@@ -4,13 +4,13 @@
 //! [`decode_patch_mesh`] reads the packed patch records and tessellates each
 //! patch adaptively into Gouraud triangles.
 
-use pdf::Dictionary;
 use raster::shading::gouraud::GouraudVertex;
 
 use super::mesh::{
     Corner, CornerSource, MIN_SUBDIVISION_EXTENT, TriangleSink, color_delta, extent,
 };
 use super::stream::{BitReader, VertexFormat, parse_bits_per_flag};
+use crate::resources::DictView;
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -493,7 +493,7 @@ impl PatchKind {
 /// record that cannot be placed (a shared-edge flag with no previous patch,
 /// or a flag above 3) is skipped.
 pub(super) fn decode_patch_mesh<const N: usize, S: CornerSource<N>>(
-    sh: &Dictionary,
+    sh: DictView<'_>,
     data: &[u8],
     source: &S,
     format: &VertexFormat<'_>,

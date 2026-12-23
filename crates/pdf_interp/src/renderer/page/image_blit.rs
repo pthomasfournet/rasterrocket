@@ -35,25 +35,49 @@ impl PageRenderer<'_> {
     /// `CalRGB` or ICC RGB space, which draws an image of that space as
     /// its components, those of the RGB images as well.
     pub(super) const fn keeps_tints(&self) -> KeptTints {
-        if !self.canvas.kind().is_ink() {
+        if !self.target.canvas.kind().is_ink() {
             KeptTints::None
-        } else if self.ink.separator.has_own_space() {
+        } else if self.target.ink.separator.has_own_space() {
             KeptTints::InkAndRgb
         } else {
             KeptTints::Ink
         }
     }
 
+    /// Whether `img` paints nothing in the current state.
+    fn image_paints_nothing(&self, img: &ImageDescriptor) -> bool {
+        let state = self.gstate.current();
+        if img.color_space == ImageColorSpace::Mask {
+            // A stencil mask paints the fill colour, which may paint nothing.
+            state.fill_paints_nothing()
+        } else {
+            // A shape-only (`d1`) glyph description is a stencil in the text
+            // fill colour (PDF §9.6.5): an image mask paints in that colour,
+            // and an image carrying its own colours, which the description
+            // may not contain, paints nothing.
+            state.colour_locked
+        }
+    }
+
     /// Count the drawn image in the page diagnostics (presence, filter) and
     /// raise the source-resolution hint to that of its `source_width`
-    /// samples across the page (see [`super::diagnostics::source_ppi`]).
+    /// samples across the page, or of its mask's where the mask is wider
+    /// (see [`super::diagnostics::source_ppi`]).
     fn record_image_diagnostics(&mut self, img: &ImageDescriptor, source_width: u32) {
-        self.diag.has_images = true;
+        self.page.diag.has_images = true;
         let filter_idx = img.filter as usize;
-        self.filter_counts[filter_idx] = self.filter_counts[filter_idx].saturating_add(1);
-        if let Some(ppi) = super::diagnostics::source_ppi(source_width, self.unrotated_width_pts) {
-            self.diag.source_ppi_hint =
-                Some(self.diag.source_ppi_hint.map_or(ppi, |prev| prev.max(ppi)));
+        self.page.filter_counts[filter_idx] = self.page.filter_counts[filter_idx].saturating_add(1);
+        let width = img
+            .smask
+            .as_ref()
+            .map_or(source_width, |m| m.width().max(source_width));
+        if let Some(ppi) = super::diagnostics::source_ppi(width, self.unrotated_width_pts) {
+            self.page.diag.source_ppi_hint = Some(
+                self.page
+                    .diag
+                    .source_ppi_hint
+                    .map_or(ppi, |prev| prev.max(ppi)),
+            );
         }
     }
 
@@ -83,15 +107,8 @@ impl PageRenderer<'_> {
         if img.width == 0 || img.height == 0 {
             return;
         }
-        // A shape-only (`d1`) glyph description is a stencil in the text
-        // fill colour (PDF §9.6.5): an image mask paints in that colour, and
-        // an image carrying its own colours, which the description may not
-        // contain, paints nothing.
-        if self.gstate.current().colour_locked && img.color_space != ImageColorSpace::Mask {
-            return;
-        }
-        // A stencil mask paints the fill colour, which may paint nothing.
-        if img.color_space == ImageColorSpace::Mask && self.gstate.current().fill_paints_nothing() {
+        // An image that paints is painted on an RGB canvas.
+        if self.image_paints_nothing(img) || !self.promote_to_rgb() {
             return;
         }
         // PDF §8.9.6: stencil masks (/ImageMask true → ImageColorSpace::Mask)
@@ -283,14 +300,15 @@ impl PageRenderer<'_> {
     /// `None` on an RGB canvas, for an image without tints or whose space
     /// paints its sRGB samples, and in a shape-only glyph.
     fn tint_plan(&self, decoded: &crate::resources::DecodedImage) -> Option<ColorantPlan> {
-        if !self.canvas.kind().is_ink() || self.gstate.current().colour_locked {
+        if !self.target.canvas.kind().is_ink() || self.gstate.current().colour_locked {
             return None;
         }
         let tints = decoded.tints.as_ref()?;
         let separator = self.separator_for(false, Some(decoded.intent));
-        self.ink_map
+        self.target
+            .ink_map
             .borrow_mut()
-            .plan(self.resources.doc(), &tints.space, &separator)
+            .plan(self.stream.resources.doc(), &tints.space, &separator)
     }
 
     /// The bitmap images are sampled onto: this renderer's window of the

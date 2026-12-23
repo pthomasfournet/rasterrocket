@@ -15,7 +15,7 @@ mod system_fonts;
 pub(crate) mod text;
 
 pub use document_images::{DOCUMENT_IMAGE_BUDGET_BYTES, DocumentImages};
-pub use font_cache::DocumentFonts;
+pub use font_cache::{DOCUMENT_FONT_BUDGET, DocumentFonts};
 pub use page::{
     CanvasBuffers, DevicePage, FinishedCanvas, GlyphCounts, GroupSpaceApproximations, ImageFailure,
     MAX_FORM_DEPTH, PageDiagnostics, PageRenderer, PageState, PageView, PaintTrace, RenderAbort,

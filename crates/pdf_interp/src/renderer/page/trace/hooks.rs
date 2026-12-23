@@ -28,9 +28,10 @@ impl PageRenderer<'_> {
     /// [`Self::execute`].  Only the renderer of a page's first window
     /// records: [`Self::adopt_page_state`] stops a later window's trace.
     pub fn set_paint_trace(&mut self) {
+        self.require_unstarted("set_paint_trace");
         let m = &self.initial_ctm;
         let scale = m[0].mul_add(m[3], -(m[1] * m[2])).abs().sqrt();
-        self.trace = Some(Box::new(PaintTrace::new(
+        self.page.trace = Some(Box::new(PaintTrace::new(
             self.page_width,
             self.page_height,
             scale,
@@ -39,13 +40,13 @@ impl PageRenderer<'_> {
 
     /// The paint trace recorded since [`Self::set_paint_trace`], if any.
     pub fn take_paint_trace(&mut self) -> Option<PaintTrace> {
-        self.trace.take().map(|t| *t)
+        self.page.trace.take().map(|t| *t)
     }
 
     /// Whether the page's paint trace is being recorded.
     #[inline]
     pub(in crate::renderer::page) fn tracing(&self) -> bool {
-        self.trace.as_deref().is_some_and(PaintTrace::records)
+        self.page.trace.as_deref().is_some_and(PaintTrace::records)
     }
 
     /// Run `f` with no operation recorded: content whose effect on the
@@ -54,11 +55,11 @@ impl PageRenderer<'_> {
         &mut self,
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        if let Some(trace) = self.trace.as_deref_mut() {
+        if let Some(trace) = self.page.trace.as_deref_mut() {
             trace.quiet += 1;
         }
         let out = f(self);
-        if let Some(trace) = self.trace.as_deref_mut() {
+        if let Some(trace) = self.page.trace.as_deref_mut() {
             trace.quiet -= 1;
         }
         out
@@ -67,7 +68,7 @@ impl PageRenderer<'_> {
     /// Append the line `body` to the trace.
     #[inline]
     pub(in crate::renderer::page) fn trace_line(&mut self, body: &str) {
-        if let Some(trace) = self.trace.as_deref_mut() {
+        if let Some(trace) = self.page.trace.as_deref_mut() {
             trace.line(body);
         }
     }
@@ -75,7 +76,7 @@ impl PageRenderer<'_> {
     /// Append `body` to the trace and indent what follows, up to
     /// [`Self::trace_close`].
     pub(in crate::renderer::page) fn trace_open(&mut self, body: &str) {
-        if let Some(trace) = self.trace.as_deref_mut() {
+        if let Some(trace) = self.page.trace.as_deref_mut() {
             trace.open(body);
         }
     }
@@ -83,7 +84,7 @@ impl PageRenderer<'_> {
     /// End the indentation of the latest [`Self::trace_open`], then append
     /// `body`, if any.
     pub(in crate::renderer::page) fn trace_close(&mut self, body: Option<&str>) {
-        if let Some(trace) = self.trace.as_deref_mut() {
+        if let Some(trace) = self.page.trace.as_deref_mut() {
             trace.close(body);
         }
     }
@@ -117,7 +118,7 @@ impl PageRenderer<'_> {
         if let Some(name) = pattern {
             out.push_str("pattern");
             push_name(out, name);
-            if let Some(key) = self.resources.pattern_key(name) {
+            if let Some(key) = self.stream.resources.pattern_key(name) {
                 push_key(out, &key);
             }
             if !components.is_empty() {
@@ -306,7 +307,7 @@ impl PageRenderer<'_> {
     /// Record the string of line `text` and the lines of its glyphs
     /// `glyphs`, one per line, nested under it.
     pub(in crate::renderer::page) fn trace_text(&mut self, text: &str, glyphs: &str) {
-        let Some(trace) = self.trace.as_deref_mut() else {
+        let Some(trace) = self.page.trace.as_deref_mut() else {
             return;
         };
         trace.open(text);
@@ -324,9 +325,13 @@ impl PageRenderer<'_> {
         }
         let mut out = String::from("image ");
         push_name(&mut out, name);
-        let dict = self.resources.xobject_id(name).and_then(|id| {
+        let dict = self.stream.resources.xobject_id(name).and_then(|id| {
             let _ = write!(out, "({} {} R)", id.0, id.1);
-            crate::resources::resolve_stream_dict(self.resources.doc(), &Object::Reference(id))
+            crate::resources::resolve_stream_dict(
+                self.stream.resources.doc(),
+                &Object::Reference(id),
+            )
+            .map(pdf::DictRef::into_owned)
         });
         self.push_image(&mut out, dict.as_ref());
         self.trace_line(&out);
@@ -421,7 +426,7 @@ impl PageRenderer<'_> {
         }
         let mut out = String::from("sh ");
         push_name(&mut out, name);
-        if let Some(key) = self.resources.shading_key(name) {
+        if let Some(key) = self.stream.resources.shading_key(name) {
             push_key(&mut out, &key);
         }
         out.push_str(" ctm=[");

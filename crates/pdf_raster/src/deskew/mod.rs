@@ -216,17 +216,18 @@ pub fn apply<P: DeskewPixel>(
 }
 
 /// [`apply`] writing the corrected image to `out`, row `y` at
-/// `out[y * stride..y * stride + img.width]`, and leaving `img` as it is.
+/// `out[y * stride..y * stride + img.width]`, and leaving `img` as it is;
+/// `stride` and the length of `out` count samples.
 ///
-/// `out` must hold `(img.height - 1) * stride + img.width` bytes and
+/// `out` must hold `(img.height - 1) * stride + img.width` samples and
 /// `stride ≥ img.width`.
 ///
 /// # Errors
 ///
 /// As [`apply`]; `out` is then untouched.
-pub(crate) fn apply_into(
-    img: &Bitmap<Gray8>,
-    out: &mut [u8],
+pub(crate) fn apply_into<P: DeskewPixel>(
+    img: &Bitmap<P>,
+    out: &mut [P::Sample],
     stride: usize,
     policy: BackendPolicy,
 ) -> Result<Option<Skew>, DeskewError> {
@@ -261,11 +262,12 @@ fn check_size<P: Pixel>(img: &Bitmap<P>) -> Result<(), DeskewError> {
     Ok(())
 }
 
-/// Copy the rows of `img` to `out`, row `y` at `out[y * stride..]`.
-fn copy_rows(img: &Bitmap<Gray8>, out: &mut [u8], stride: usize) {
+/// Copy the rows of `img` to `out`, row `y` at `out[y * stride..]`, in
+/// samples.
+fn copy_rows<P: Pixel>(img: &Bitmap<P>, out: &mut [P::Sample], stride: usize) {
     let w = img.width as usize;
     for y in 0..img.height {
-        out[y as usize * stride..][..w].copy_from_slice(&img.row_bytes(y)[..w]);
+        out[y as usize * stride..][..w].copy_from_slice(&img.row_samples(y)[..w]);
     }
 }
 

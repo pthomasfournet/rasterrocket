@@ -17,20 +17,24 @@
 //! colorants composed with the working space's
 //! ([`working_space::composite`]); into it, the working space's curve, the
 //! inverse composite and the inverse of its tone curves.  A profile of
-//! device ↔ PCS tables converts through two [`GridTable`]s, tabulated from
-//! the converter's transforms between the profile and the working space
-//! under relative colorimetry.
+//! device ↔ PCS tables converts through two [`GridTable`]s, each node the
+//! working space's matrix/TRC model and the profile's table for relative
+//! colorimetry ([`DeviceModel`]) evaluated in floating point.
 
 use std::sync::{Arc, OnceLock};
 
 use color::Sample;
-use moxcms::{ColorProfile, Layout, TransformOptions};
+use moxcms::ColorProfile;
 use pdf::Document;
 
 use crate::WorkingSpace;
 use crate::pcs::grid::GridTable;
+use crate::pcs::lut::Direction;
+use crate::pcs::model::{DeviceModel, colorant_matrix};
 use crate::resources::colorspace::icc::IccConversion;
-use crate::resources::icc_shaper::{Mat3, eval_trc, fetch_profile_bytes, mat_inverse};
+use crate::resources::icc_shaper::{
+    Mat3, eval_trc, fetch_profile_bytes, mat_inverse, srgb_decode, srgb_encode,
+};
 use crate::resources::{ColorSpace, RgbGroupSpace};
 use crate::working_space::{self, LinearRgb};
 
@@ -46,6 +50,14 @@ enum RgbMap {
 }
 
 impl RgbMap {
+    /// Bytes the map holds on the heap.
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Linear(linear) => linear.heap_bytes(),
+            Self::Grid(grid) => grid.heap_bytes(),
+        }
+    }
+
     /// The converted value of `rgb`, at its depth.
     fn convert<S: Sample>(&self, rgb: [S; 3]) -> [S; 3] {
         match self {
@@ -98,6 +110,16 @@ impl Eq for GroupRgb {}
 #[derive(Default)]
 struct IccGroupSpaces([OnceLock<Option<Arc<GroupRgb>>>; WorkingSpace::ALL.len()]);
 
+impl pdf::Derived for IccGroupSpaces {
+    fn heap_bytes(&self) -> usize {
+        self.0
+            .iter()
+            .filter_map(|s| s.get().cloned().flatten())
+            .map(|s| size_of::<GroupRgb>() + s.into.heap_bytes() + s.out.heap_bytes())
+            .sum()
+    }
+}
+
 impl GroupRgb {
     /// The conversions of `space`, a `CalRGB` or ICC group space of `doc`,
     /// to and from `working`; those of an ICC space are built once per
@@ -122,7 +144,17 @@ impl GroupRgb {
         match space {
             RgbGroupSpace::Icc(id) => {
                 let spaces = doc.derived(id, || Some(IccGroupSpaces::default()))?;
-                spaces.0[working.index()].get_or_init(build).clone()
+                let mut made = false;
+                let space = spaces.0[working.index()]
+                    .get_or_init(|| {
+                        made = true;
+                        build()
+                    })
+                    .clone();
+                if made {
+                    doc.reweigh_derived(id, &spaces);
+                }
+                space
             }
             RgbGroupSpace::Cal(_) => build(),
             _ => None,
@@ -140,7 +172,7 @@ impl GroupRgb {
             RgbGroupSpace::Icc(id) => {
                 let bytes =
                     fetch_profile_bytes(doc, id).ok_or("the profile stream does not decode")?;
-                let profile = ColorProfile::new_from_slice(&bytes).map_err(|e| e.to_string())?;
+                let profile = crate::pcs::guard::parse(&bytes)?;
                 if profile.color_space != moxcms::DataColorSpace::Rgb {
                     return Err("the profile is not RGB".to_owned());
                 }
@@ -240,37 +272,78 @@ fn linear_maps(curves: [Arc<[f32]>; 3], in_working: &Mat3) -> Result<(RgbMap, Rg
 
 /// The conversions of the matrix/TRC `profile` into and out of `working`.
 fn matrix_maps(profile: &ColorProfile, working: WorkingSpace) -> Result<(RgbMap, RgbMap), String> {
-    let column = |c: &moxcms::Xyzd| [c.x, c.y, c.z];
-    let cols = [
-        column(&profile.red_colorant),
-        column(&profile.green_colorant),
-        column(&profile.blue_colorant),
-    ];
-    let colorants = [0, 1, 2].map(|r| [cols[0][r], cols[1][r], cols[2][r]]);
+    let colorants = colorant_matrix(profile);
     let trcs = [&profile.red_trc, &profile.green_trc, &profile.blue_trc];
     let curves = curves(trcs.map(|trc| move |x| trc.as_ref().and_then(|t| eval_trc(t, x))))?;
     linear_maps(curves, &working_space::composite(working, &colorants))
 }
 
 /// The conversions of the table-based `profile` into and out of
-/// `working`, tabulated from the converter's transforms under relative
-/// colorimetry.
+/// `working`, tabulated under relative colorimetry: into it, a working
+/// value decoded by the sRGB curve, to the PCS by the working colorants and
+/// through the profile's PCS → device model; out of it, the profile's
+/// device → PCS model, the working space's PCS → linear matrix and the
+/// sRGB curve, each component clipped to `[0, 1]`.
 fn grid_maps(profile: &ColorProfile, working: WorkingSpace) -> Result<(RgbMap, RgbMap), String> {
-    let options = TransformOptions {
-        rendering_intent: moxcms::RenderingIntent::RelativeColorimetric,
-        prefer_fixed_point: false,
-        ..TransformOptions::default()
+    let relative = moxcms::RenderingIntent::RelativeColorimetric;
+    let model = |direction| {
+        DeviceModel::new(profile, relative, direction, 3)
+            .ok_or("the profile has no RGB model of relative colorimetry it reads")
     };
-    let space = working.profile();
-    let grid = |from: &ColorProfile, to: &ColorProfile| -> Result<RgbMap, String> {
-        let xform = from
-            .create_transform_f64(Layout::Rgb, to, Layout::Rgb, options)
-            .map_err(|e| e.to_string())?;
-        GridTable::tabulate(SPAN, 3, |src, dst| xform.transform(src, dst))
-            .map(RgbMap::Grid)
-            .map_err(|e| e.to_string())
+    let (to_device, to_pcs) = (model(Direction::ToDevice)?, model(Direction::ToPcs)?);
+    let colorants = colorant_matrix(&working.profile());
+    let to_linear = working.pcs_to_linear();
+    let product = |m: &Mat3, v: [f64; 3]| {
+        m.map(|row| row[2].mul_add(v[2], row[0].mul_add(v[0], row[1] * v[1])))
     };
-    Ok((grid(&space, profile)?, grid(profile, &space)?))
+    let into = GridTable::tabulate(SPAN, 3, |src, dst| {
+        for (px, out) in src
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<3>().0)
+        {
+            if !to_device.to_device(product(&colorants, px.map(srgb_decode)), out) {
+                return Err("a tone curve does not invert".to_owned());
+            }
+        }
+        Ok(())
+    })?;
+    let out = GridTable::tabulate(SPAN, 3, |src, dst| {
+        for (px, out) in src
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<3>().0)
+        {
+            let lin = product(&to_linear, to_pcs.to_pcs(px));
+            *out = lin.map(srgb_encode);
+        }
+        Ok::<_, String>(())
+    })?;
+    Ok((RgbMap::Grid(into), RgbMap::Grid(out)))
+}
+
+/// A 16-bit conversion of RGB values.
+#[cfg(test)]
+pub(crate) type Map16 = Box<dyn Fn([u16; 3]) -> [u16; 3]>;
+
+/// The 16-bit conversions into and out of the RGB `profile` as a group
+/// space over `working`.
+#[cfg(test)]
+pub(crate) fn profile_maps(
+    profile: &ColorProfile,
+    working: WorkingSpace,
+) -> Result<(Map16, Map16), String> {
+    let (into, out) = if is_matrix_trc(profile) {
+        matrix_maps(profile, working)?
+    } else {
+        grid_maps(profile, working)?
+    };
+    Ok((
+        Box::new(move |px| into.convert(px)),
+        Box::new(move |px| out.convert(px)),
+    ))
 }
 
 /// The process ink `[C, M, Y, K]` of the canvas value `rgb`, at its
@@ -339,6 +412,8 @@ impl AdditiveRgb {
 
 #[cfg(test)]
 mod tests {
+    use moxcms::{Layout, TransformOptions};
+
     use super::*;
     use crate::test_helpers::make_doc_with_objects;
 

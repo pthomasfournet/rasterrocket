@@ -1,16 +1,20 @@
 //! Rendering one page of a [`RasterSession`] to an RGB bitmap.
 
+use std::mem::DropGuard;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use color::{Rgb8, SampleDepth};
-use pdf_interp::renderer::{CanvasBuffers, FinishedCanvas};
+use pdf_interp::renderer::{CanvasBuffers, DevicePage, FinishedCanvas};
 use raster::Bitmap;
 
-use crate::decoders::{DecoderReclaim, lend_decoders};
+use crate::decoders::{lend_decoders, reclaim_decoders};
 use crate::gray::{rgb_into_gray, rgb16_into_gray16};
 use crate::page::gray_alpha_rendered_page;
-use crate::{RasterError, RasterOptions, RasterSession, RenderParams, RenderRegion, RenderedPage};
+use crate::{
+    BudgetExceeded, RasterError, RasterOptions, RasterSession, RenderParams, RenderRegion,
+    RenderedPage,
+};
 
 /// Render one whole page to an RGB bitmap at `scale` device pixels per point.
 ///
@@ -181,7 +185,8 @@ fn reject_rgb_profile(session: &RasterSession) -> Result<(), RasterError> {
 /// [`depth`](RasterOptions::depth), [`deskew`](RasterOptions::deskew),
 /// [`intent`](RasterOptions::intent),
 /// [`black_point_compensation`](RasterOptions::black_point_compensation),
-/// [`preserve_black`](RasterOptions::preserve_black) and
+/// [`preserve_black`](RasterOptions::preserve_black),
+/// [`draft_jpeg`](RasterOptions::draft_jpeg) and
 /// [`cancel`](RasterOptions::cancel);
 /// [`transparent_background`](RasterOptions::transparent_background) is
 /// [`render_page_rgba`]'s.
@@ -206,11 +211,14 @@ pub fn render_page_gray(
     let dpi = opts.dpi;
     let page_id = session.resolve_page(page_num)?;
     let geom = session.geometry_by_id(page_id)?;
-    let mut params = RenderParams::new(f64::from(dpi) / 72.0).with_depth(opts.depth);
+    let mut params = RenderParams::new(f64::from(dpi) / 72.0)
+        .with_depth(opts.depth)
+        .with_gray();
     params.cancel.clone_from(&opts.cancel);
     params.intent = opts.intent;
     params.black_point_compensation = opts.black_point_compensation;
     params.preserve_black = opts.preserve_black;
+    params.jpeg_draft = jpeg_draft(opts);
     let (canvas, diagnostics) = render_page_canvas_with_geom(
         session,
         page_num,
@@ -238,6 +246,16 @@ pub fn render_page_gray(
             RenderedPage { skew, ..page }
         }
     })
+}
+
+/// The JPEG draft of a page rendered under `opts`
+/// ([`RasterOptions::draft_jpeg`]).
+pub(crate) const fn jpeg_draft(opts: &RasterOptions) -> crate::JpegDraft {
+    if opts.draft_jpeg {
+        crate::JpegDraft::Scaled
+    } else {
+        crate::JpegDraft::Exact
+    }
 }
 
 /// A gray page at the depth it was rendered at.
@@ -270,7 +288,8 @@ fn deskewed<P: crate::deskew::DeskewPixel>(
 /// Of `opts`, only the per-page fields apply: [`dpi`](RasterOptions::dpi),
 /// [`depth`](RasterOptions::depth), [`intent`](RasterOptions::intent),
 /// [`black_point_compensation`](RasterOptions::black_point_compensation),
-/// [`preserve_black`](RasterOptions::preserve_black) and
+/// [`preserve_black`](RasterOptions::preserve_black),
+/// [`draft_jpeg`](RasterOptions::draft_jpeg) and
 /// [`cancel`](RasterOptions::cancel); [`deskew`](RasterOptions::deskew) is
 /// refused.
 ///
@@ -365,6 +384,7 @@ fn render_transparent(
     params.intent = opts.intent;
     params.black_point_compensation = opts.black_point_compensation;
     params.preserve_black = opts.preserve_black;
+    params.jpeg_draft = jpeg_draft(opts);
     render_page_canvas_with_geom(
         session,
         page_num,
@@ -385,7 +405,8 @@ fn render_transparent(
 /// Of `opts`, only [`dpi`](RasterOptions::dpi),
 /// [`depth`](RasterOptions::depth), [`intent`](RasterOptions::intent),
 /// [`black_point_compensation`](RasterOptions::black_point_compensation),
-/// [`preserve_black`](RasterOptions::preserve_black) and
+/// [`preserve_black`](RasterOptions::preserve_black),
+/// [`draft_jpeg`](RasterOptions::draft_jpeg) and
 /// [`cancel`](RasterOptions::cancel) apply.
 ///
 /// # Errors
@@ -413,6 +434,7 @@ pub fn render_page_cmyk(
     params.intent = opts.intent;
     params.black_point_compensation = opts.black_point_compensation;
     params.preserve_black = opts.preserve_black;
+    params.jpeg_draft = jpeg_draft(opts);
     let (canvas, diagnostics) = render_page_canvas_with_geom(
         session,
         page_num,
@@ -575,7 +597,6 @@ pub(crate) fn with_page_job<R>(
     let unsupported_features = pdf_interp::page_unsupported_features(doc, page_id);
     warn_unsupported(session, page_num, &unsupported_features);
     let content = page_content(session, page_id)?;
-    let ops = pdf_interp::parse_page_content(doc, page_id, &content.bytes);
 
     // The view carries the full-precision scales that also sized the page,
     // so the CTM's translation terms are consistent with the bitmap extent.
@@ -584,7 +605,7 @@ pub(crate) fn with_page_job<R>(
         page_num,
         page_id,
         &view,
-        &ops,
+        &content.bytes,
         params,
         effective_policy,
     )?;
@@ -604,17 +625,56 @@ fn render_job(
     page: PageFindings,
     buffers: &mut CanvasBuffers,
 ) -> Result<(FinishedCanvas, pdf_interp::renderer::PageDiagnostics), RasterError> {
+    #[cfg(device_pages)]
+    let (renderer, device_page) = crate::device_pages::render(job, buffers)?;
+    #[cfg(not(device_pages))]
+    let (renderer, device_page) = (job.run(buffers)?, DevicePage::NotOffered);
+    finish_job(job, page, renderer, device_page, buffers)
+}
+
+/// Render `job`, with what [`with_page_job`] found about its page, on one
+/// of the session's GPU page devices ([`crate::device_pages::offer`]):
+/// the page as [`render_page_canvas_with_geom`] returns it, or, when no
+/// device renders it, how the device was used, nothing having been
+/// rendered.
+///
+/// # Errors
+///
+/// As [`render_page_canvas_with_geom`].
+#[cfg(device_pages)]
+pub(crate) fn render_job_on_device(
+    job: &PageJob<'_>,
+    page: PageFindings,
+    buffers: &mut CanvasBuffers,
+) -> Result<Result<(FinishedCanvas, pdf_interp::renderer::PageDiagnostics), DevicePage>, RasterError>
+{
+    match crate::device_pages::offer(job, buffers)? {
+        crate::device_pages::Offer::Done(renderer, device_page) => {
+            finish_job(job, page, renderer, device_page, buffers).map(Ok)
+        }
+        crate::device_pages::Offer::Declined(cpu, device_page) => {
+            *buffers = cpu.into_buffers();
+            Ok(Err(device_page))
+        }
+    }
+}
+
+/// The page `renderer` executed for `job`, with what [`with_page_job`]
+/// found about it and how the device was used, `device_page`, checked,
+/// finished and converted as [`render_page_canvas_with_geom`] returns it.
+fn finish_job(
+    job: &PageJob<'_>,
+    page: PageFindings,
+    renderer: pdf_interp::renderer::PageRenderer<'_>,
+    device_page: DevicePage,
+    buffers: &mut CanvasBuffers,
+) -> Result<(FinishedCanvas, pdf_interp::renderer::PageDiagnostics), RasterError> {
     let PageFindings {
         unsupported_features,
         content_failures,
     } = page;
     let (session, params) = (job.session, job.params);
     let (page_num, page_id) = (job.page_num, job.page_id);
-    #[cfg(device_pages)]
-    let (renderer, device_page) = crate::device_pages::render(job, buffers)?;
-    #[cfg(not(device_pages))]
-    let renderer = job.run(buffers)?;
-
     let renderer = checked(renderer, buffers, |renderer| {
         // A budget breach takes precedence over image failures: the page may
         // not have finished rendering at all.
@@ -644,10 +704,7 @@ fn render_job(
     diag.output_intent = output_intent;
     diag.form_type = session.form_type;
     diag.unsupported_features = unsupported_features;
-    #[cfg(device_pages)]
-    {
-        diag.device_page = device_page;
-    }
+    diag.device_page = device_page;
     Ok((bitmap, diag))
 }
 
@@ -678,7 +735,9 @@ pub(crate) fn check_aborted(
         Some(&pdf_interp::renderer::RenderAbort::AllocationFailed { width, height }) => {
             Err(RasterError::PageAllocationFailed { width, height })
         }
-        Some(reason) => Err(RasterError::PageBudgetExceeded(reason.to_string())),
+        Some(reason) => Err(RasterError::PageBudgetExceeded(BudgetExceeded::Render(
+            reason.clone(),
+        ))),
     }
 }
 
@@ -700,11 +759,10 @@ pub(crate) fn check_strict(
             failures.iter().map(ToString::to_string).collect(),
         ));
     }
-    if let Some(&(num, generation)) = renderer.forms_too_deep().first() {
-        return Err(RasterError::PageBudgetExceeded(format!(
-            "Form XObject ({num}, {generation}) lies more than {} forms deep; not drawn",
-            crate::MAX_FORM_DEPTH
-        )));
+    if let Some(&form) = renderer.forms_too_deep().first() {
+        return Err(RasterError::PageBudgetExceeded(
+            BudgetExceeded::FormNesting { form },
+        ));
     }
     let shadings = renderer.shading_failures();
     if !shadings.is_empty() {
@@ -786,13 +844,50 @@ pub(crate) fn page_content(
     Ok(content)
 }
 
+/// Whether a page rendered under `params` in `session` on the canvas
+/// `canvas` of `depth`, painted as a page group when `grouped`, starts on
+/// a gray canvas
+/// ([`PageRenderer::try_gray_in`](pdf_interp::renderer::PageRenderer::try_gray_in)):
+/// a page wanted as gray, of opaque 8-bit sRGB samples, without a page
+/// group, in a session without an output profile, soft proof or GPU pages,
+/// unless `PDF_RASTER_RGB_CANVAS` is set.  A page whose samples an output
+/// profile converts, or that a GPU device paints, starts on the RGB canvas.
+fn gray_canvas(
+    session: &RasterSession,
+    params: &RenderParams,
+    (canvas, depth, grouped): (&pdf_interp::CanvasRequest, SampleDepth, bool),
+) -> bool {
+    #[cfg(device_pages)]
+    let device_pages = session.device_pages.is_some();
+    #[cfg(not(device_pages))]
+    let device_pages = false;
+    params.gray
+        && depth == SampleDepth::Eight
+        && !params.transparent_background
+        && *canvas == pdf_interp::CanvasRequest::Rgb
+        && !grouped
+        && session.output_profile.is_none()
+        && session.proof.is_none()
+        && !device_pages
+        && !rgb_canvas_forced()
+}
+
+/// Whether `PDF_RASTER_RGB_CANVAS` is set: every page then starts on the
+/// canvas of its colour model, a page wanted as gray included, so that its
+/// output can be compared with that of the gray canvas.
+fn rgb_canvas_forced() -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| std::env::var_os("PDF_RASTER_RGB_CANVAS").is_some())
+}
+
 /// A page to render: its content, the view it is drawn in and how.
 pub(crate) struct PageJob<'a> {
     pub(crate) session: &'a RasterSession,
     pub(crate) page_num: u32,
     page_id: pdf::ObjectId,
     view: &'a pdf_interp::renderer::PageView,
-    pub(crate) ops: &'a [pdf_interp::content::Operator<'a>],
+    /// The page's decoded content.
+    content: &'a [u8],
     /// The page group the page is painted as.
     pub(crate) group: Option<pdf_interp::resources::TransparencyGroupParams>,
     /// The canvas the page is painted on.
@@ -803,13 +898,16 @@ pub(crate) struct PageJob<'a> {
     /// Whether the page's transparency group composites in gray, on an
     /// RGB canvas, its finished colour reduced to gray.
     pub(crate) gray: bool,
+    /// Whether the page starts on a gray canvas (see
+    /// [`RenderParams::gray`] and [`gray_canvas`]).
+    pub(crate) gray_canvas: bool,
     pub(crate) params: &'a RenderParams,
     /// The backend policy for GPU decoder selection.
     policy: crate::BackendPolicy,
 }
 
 impl<'a> PageJob<'a> {
-    /// The job of drawing `ops`, the content of page `page_id`, in `view`
+    /// The job of drawing `content`, the content of page `page_id`, in `view`
     /// as `params` asks.  The page is painted on an ink canvas, which
     /// simulates overprint, when the session simulates it and some
     /// graphics state the page draws with sets it (see [`canvas_request`]).
@@ -822,7 +920,7 @@ impl<'a> PageJob<'a> {
         page_num: u32,
         page_id: pdf::ObjectId,
         view: &'a pdf_interp::renderer::PageView,
-        ops: &'a [pdf_interp::content::Operator<'a>],
+        content: &'a [u8],
         params: &'a RenderParams,
         policy: crate::BackendPolicy,
     ) -> Result<Self, RasterError> {
@@ -833,19 +931,31 @@ impl<'a> PageJob<'a> {
         let gray = !canvas.is_ink()
             && pdf_interp::page_group_space(doc, page_id)
                 == Some(pdf_interp::resources::GroupSpace::Gray);
+        let group = page_group(doc, page_id, params.transparent_background);
+        let gray_canvas = gray_canvas(session, params, (&canvas, depth, group.is_some()));
         Ok(Self {
             session,
             page_num,
             page_id,
             view,
-            ops,
-            group: page_group(doc, page_id, params.transparent_background),
+            content,
+            group,
             canvas,
             depth,
             gray,
+            gray_canvas,
             params,
             policy,
         })
+    }
+
+    /// Call `f` with the page's operators, read as `f` asks for them.
+    #[cfg(device_pages)]
+    pub(crate) fn with_operators<R>(
+        &self,
+        f: impl FnOnce(pdf_interp::content::Operators<'_, '_>) -> R,
+    ) -> R {
+        pdf_interp::with_page_operators(&self.session.doc, self.page_id, self.content, f)
     }
 
     /// The working space the page is composited in.
@@ -859,15 +969,24 @@ impl<'a> PageJob<'a> {
         &self,
         buffers: CanvasBuffers,
     ) -> Result<pdf_interp::renderer::PageRenderer<'a>, RasterError> {
-        let renderer = pdf_interp::renderer::PageRenderer::try_with_page_group_in(
-            self.view,
-            &self.session.doc,
-            self.page_id,
-            self.group,
-            &self.canvas,
-            self.depth,
-            buffers,
-        )
+        let renderer = if self.gray_canvas {
+            pdf_interp::renderer::PageRenderer::try_gray_in(
+                self.view,
+                &self.session.doc,
+                self.page_id,
+                buffers,
+            )
+        } else {
+            pdf_interp::renderer::PageRenderer::try_with_page_group_in(
+                self.view,
+                &self.session.doc,
+                self.page_id,
+                self.group,
+                &self.canvas,
+                self.depth,
+                buffers,
+            )
+        }
         .map_err(allocation_failed)?;
         Ok(self.configure(renderer))
     }
@@ -904,6 +1023,8 @@ impl<'a> PageJob<'a> {
             renderer.set_cancel(cancel.flag());
         }
         renderer.set_antialias(session.text_antialias, session.vector_antialias);
+        renderer.set_text_layers_only(session.text_layers_only);
+        renderer.set_jpeg_draft(self.params.jpeg_draft);
         renderer.set_document_fonts(Arc::clone(&session.fonts));
         renderer.set_document_images(Arc::clone(&session.images));
         renderer.set_optional_content(Arc::clone(&session.optional_content));
@@ -927,23 +1048,19 @@ impl<'a> PageJob<'a> {
         &self,
         renderer: &mut pdf_interp::renderer::PageRenderer<'_>,
     ) -> Result<(), RasterError> {
-        // RAII guard armed BEFORE lend_decoders, not after.  lend_decoders moves
-        // handles out of TLS into the renderer one decoder at a time and is
-        // fallible per step: a `?` early-return from a later `ensure_*` would
-        // otherwise drop the renderer (and any handle already moved in) without
-        // reclaim — a partial-move leak.  Arming the guard first makes lend
-        // transactional: every exit from lend OR the render body — `?`-early-return,
-        // normal return, or panic-unwind — drops the guard and runs reclaim exactly
-        // once.  reclaim is safe after a partial lend: each decoder's
-        // ensure+take+set runs atomically per feature, so earlier features are
-        // fully lent (TLS cell `Ready(None)`, handle in renderer) and reclaim
-        // restores them, while a feature whose `ensure_*` failed left its TLS cell
-        // non-`Ready` and reclaim's `if let Ready` guard skips it (no clobber).
-        let guard = DecoderReclaim(renderer);
-        lend_decoders(self.session, guard.0, self.policy)?;
-        guard.0.execute(self.ops);
+        // The guard is armed before the decoders are lent: lending moves the
+        // thread's decoder handles into the renderer one at a time and may fail
+        // part-way, so every exit (an error from lending, the end of the body,
+        // an unwinding panic) returns the handles lent so far to the thread,
+        // exactly once, and the thread's later pages find them.  Returning after
+        // a partial lend is sound: each decoder is lent whole or not at all, and
+        // one whose preparation failed left its slot unprepared, which
+        // `reclaim_decoders` skips.
+        let mut renderer = DropGuard::new(renderer, |renderer| reclaim_decoders(renderer));
+        lend_decoders(self.session, &mut renderer, self.policy)?;
+        renderer.execute_page_content(self.content);
         if self.session.annotations {
-            guard.0.render_annotations(self.page_id);
+            renderer.render_annotations(self.page_id);
         }
         Ok(())
     }
@@ -1055,7 +1172,11 @@ pub(crate) fn page_layout(
 ) -> Result<crate::CanvasLayout, RasterError> {
     let canvas = canvas_request(session, page_id, params)?;
     let depth = crate::output::canvas_depth(&canvas, params);
-    Ok(crate::CanvasLayout::new(depth, params.transparent_background).with_ink(canvas.is_ink()))
+    Ok(crate::CanvasLayout::new(
+        canvas.samples(),
+        depth,
+        params.transparent_background,
+    ))
 }
 
 /// Warn about the first page found to carry JavaScript and the first

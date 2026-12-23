@@ -56,6 +56,7 @@ pub use disk_tier::{DiskTier, LookupCallbackError};
 pub use host_tier::HostBudget;
 pub(crate) use host_tier::HostTier;
 pub use page_buffer::DevicePageBuffer;
+pub(crate) use page_buffer::PageBufferPool;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

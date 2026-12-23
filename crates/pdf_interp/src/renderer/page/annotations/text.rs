@@ -101,7 +101,7 @@ pub(super) fn resources(doc: &Document, dr: Option<&Dictionary>, fonts: &[&[u8]]
     let mut font_dict = resources
         .get(b"Font")
         .and_then(|o| crate::resources::resolve_dict(doc, o))
-        .unwrap_or_default();
+        .map_or_default(pdf::DictRef::into_owned);
     let standard = std::iter::once((CHECK_FONT, &b"ZapfDingbats"[..]))
         .chain(rich::STANDARD_FONTS.iter().flatten().copied())
         .chain(

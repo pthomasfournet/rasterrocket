@@ -5,6 +5,8 @@
 //! - `.slang` → SPIR-V via `slangc` for the Vulkan backend (when `vulkan` is on).
 //! - `.slang` → HLSL via `slangc`, then DXIL via `dxc`, for the D3D12 backend
 //!   (when `d3d12` is on; `build_support/dxil_build.rs`).
+//! - `.slang` → CUDA C++ via `slangc`, then PTX via `nvcc`, for the CUDA
+//!   page device (when `cuda` is on; `build_support/cuda_page_build.rs`).
 //! - Emits `cargo:rustc-link-{search,lib}` directives per active GPU feature.
 //! - Emits the `device_pages` cfg ([`emit_device_pages_cfg`]).
 //!
@@ -22,10 +24,15 @@ use std::process::Command;
 
 include!("kernels/floor_div_params.rs");
 include!("kernels/kernel_list.rs");
+include!("shim/nvjpeg2k_layout.rs");
 
 #[cfg(feature = "d3d12")]
 #[path = "build_support/dxil_build.rs"]
 mod dxil_build;
+
+#[cfg(feature = "cuda")]
+#[path = "build_support/cuda_page_build.rs"]
+mod cuda_page_build;
 
 /// Emit a `cargo:rustc-link-search` directive for the first of `dirs` that
 /// exists on the filesystem, then emit `cargo:rustc-link-lib=dylib={lib}`,
@@ -259,6 +266,27 @@ fn nvjpeg2k_include_dir() -> Option<PathBuf> {
 /// when it fails; `missing` is the hint added when the tool cannot be
 /// started at all.
 fn run_tool(cmd: &mut Command, what: &str, missing: &str) {
+    let _ = tool_output(cmd, what, missing);
+}
+
+/// [`run_tool`] for an nvcc step compiling `src`: what nvcc reports on a
+/// successful run (its warnings, and the host compiler's) is passed on as
+/// cargo warnings, one per line, prefixed with `what`, except a line that
+/// only names the source file, which MSVC prints for every compile.
+/// Warnings do not fail the build.
+fn run_nvcc(cmd: &mut Command, what: &str, src: &Path) {
+    let output = tool_output(cmd, what, "");
+    let name = src.file_name().map(|n| n.to_string_lossy());
+    for line in tool_diagnostic(&output).lines() {
+        let line = line.trim();
+        if !line.is_empty() && name.as_deref() != Some(line) {
+            println!("cargo:warning={what}: {line}");
+        }
+    }
+}
+
+/// The output of `cmd` run as [`run_tool`] runs it, after it succeeded.
+fn tool_output(cmd: &mut Command, what: &str, missing: &str) -> std::process::Output {
     let output = cmd.output().unwrap_or_else(|e| {
         panic!(
             "failed to run {} for {what}: {e}{missing}",
@@ -272,19 +300,20 @@ fn run_tool(cmd: &mut Command, what: &str, missing: &str) {
         output.status,
         tool_diagnostic(&output),
     );
+    output
 }
 
 /// Emit the `device_pages` cfg: set when the crate is built with a backend
 /// that renders whole pages on the device, i.e. when
-/// `any(feature = "vulkan", all(windows, feature = "d3d12"))` holds.  The
-/// `d3d12` backend compiles to nothing off Windows, so the feature counts
-/// only on a Windows target.  The cfg applies to every target of the
-/// package and is declared to `check-cfg`.
+/// `any(feature = "vulkan", feature = "cuda", all(windows, feature =
+/// "d3d12"))` holds.  The `d3d12` backend compiles to nothing off Windows,
+/// so the feature counts only on a Windows target.  The cfg applies to
+/// every target of the package and is declared to `check-cfg`.
 fn emit_device_pages_cfg() {
     println!("cargo::rustc-check-cfg=cfg(device_pages)");
     let feature = |name: &str| env::var_os(format!("CARGO_FEATURE_{name}")).is_some();
     let windows = env::var_os("CARGO_CFG_WINDOWS").is_some();
-    if feature("VULKAN") || (windows && feature("D3D12")) {
+    if feature("VULKAN") || feature("CUDA") || (windows && feature("D3D12")) {
         println!("cargo::rustc-cfg=device_pages");
     }
 }
@@ -296,7 +325,7 @@ fn main() {
     emit_device_pages_cfg();
 
     println!("cargo:rerun-if-changed=kernels/");
-    println!("cargo:rerun-if-changed=shim/nvjpeg2k_shim.cpp");
+    println!("cargo:rerun-if-changed=shim/");
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=NVCC_CCBIN");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -320,22 +349,20 @@ fn main() {
         );
     }
 
+    // The CUDA driver library (libcuda) is not linked: every driver call
+    // goes through cudarc, which loads it at run time.
+
     // nvJPEG: libnvjpeg.so ships with the CUDA toolkit.
-    // On Linux this is provided by the NVIDIA driver, typically at
-    // /usr/lib/x86_64-linux-gnu/libcuda.so.1 (driver-managed symlink).
     if env::var("CARGO_FEATURE_NVJPEG").is_ok() {
         link_lib_in_dir(&cuda_lib_dirs, "nvjpeg", "nvjpeg");
-        println!("cargo:rustc-link-lib=dylib=cuda");
     }
 
     // nvJPEG2000: libnvjpeg2k.so lives in a non-standard path (not in the CUDA
-    // toolkit tree) and requires cudart for cudaMalloc / cudaMemcpy2D.
+    // toolkit tree).  cudart is the runtime the library uses, which the
+    // decoder initialises (`cudaFree(NULL)`).
     if env::var("CARGO_FEATURE_NVJPEG2K").is_ok() {
         link_lib_in_dir(&nvjpeg2k_lib_dirs(&cuda_lib_dirs), "nvjpeg2k", "nvjpeg2k");
-        // cudart provides cudaMalloc / cudaFree / cudaMemcpy2D (runtime API).
         link_lib_in_dir(&cuda_lib_dirs, "cudart", "nvjpeg2k");
-        // cuStreamSynchronize / cuCtxSetCurrent live in libcuda.so (driver).
-        println!("cargo:rustc-link-lib=dylib=cuda");
 
         // Compile the C++ exception-boundary shim.  nvjpeg2k throws C++
         // exceptions on malformed codestreams; those cannot propagate through
@@ -372,14 +399,12 @@ fn main() {
     }
 
     // GPU deskew: CUDA NPP geometry library (nppiRotate_8u_C1R_Ctx lives in
-    // libnppig; the stream context helpers nppSetStream/nppGetStreamContext live
-    // in libnppc).  cudart and the driver are also required for cudaMalloc /
-    // cudaMemcpy / cuStreamSynchronize.
+    // libnppig, which needs NPP's core library libnppc), and cudart, the
+    // runtime NPP uses, which the rotator initialises (`cudaFree(NULL)`).
     if env::var("CARGO_FEATURE_GPU_DESKEW").is_ok() {
         for lib in ["nppig", "nppc", "cudart"] {
             link_lib_in_dir(&cuda_lib_dirs, lib, "gpu-deskew");
         }
-        println!("cargo:rustc-link-lib=dylib=cuda");
     }
 
     // Allow `cfg(ptx_placeholder)` so `GpuCtx::init` can short-circuit
@@ -397,6 +422,14 @@ fn main() {
     // `CUDA_ERROR_INVALID_IMAGE` the first time `GpuCtx::init` runs.
     if nvcc_works(nvcc) {
         compile_cuda_kernels(&kernels_dir, &out_dir, nvcc, &host);
+        #[cfg(feature = "cuda")]
+        cuda_page_build::compile_cuda_page_kernels(
+            &kernels_dir,
+            &out_dir,
+            nvcc,
+            &host,
+            &cuda_arch(),
+        );
     } else {
         println!(
             "cargo:warning=NVCC unavailable ({}); writing placeholder PTX. \
@@ -405,6 +438,8 @@ fn main() {
         );
         println!("cargo:rustc-cfg=ptx_placeholder");
         write_placeholder_ptx(&out_dir);
+        #[cfg(feature = "cuda")]
+        cuda_page_build::write_placeholder_page_ptx(&out_dir);
     }
 
     // Slang→SPIR-V kernel compile, gated on the `vulkan` feature.  Independent
@@ -470,21 +505,27 @@ fn nvcc_works(nvcc: &OsStr) -> bool {
 /// CUDA 13 compiles for; the driver compiles its PTX for every newer device
 /// when the module loads.
 fn compile_cuda_kernels(kernels_dir: &Path, out_dir: &Path, nvcc: &OsStr, host: &HostCompiler) {
-    let arch = env::var("CUDA_ARCH").unwrap_or_else(|_| "sm_75".to_owned());
+    let arch = cuda_arch();
 
     for kernel in CUDA_KERNELS {
         let src = kernels_dir.join(format!("{kernel}.cu"));
         let ptx = out_dir.join(format!("{kernel}.ptx"));
-        run_tool(
+        run_nvcc(
             host.apply(&mut Command::new(nvcc))
-                .args(["--ptx", &format!("-arch={arch}"), "-O3", "--use_fast_math"])
+                .args(["--ptx", &format!("-arch={arch}"), "-O3"])
                 .arg("-o")
                 .arg(&ptx)
                 .arg(&src),
             &format!("{kernel}.cu (arch={arch})"),
-            "",
+            &src,
         );
     }
+}
+
+/// The CUDA architecture the PTX is compiled for: `CUDA_ARCH`, else
+/// `sm_75`.
+fn cuda_arch() -> String {
+    env::var("CUDA_ARCH").unwrap_or_else(|_| "sm_75".to_owned())
 }
 
 /// A failed tool's diagnostic: its stderr and its stdout, each trimmed, the
@@ -565,12 +606,47 @@ fn compile_slang_kernels(kernels_dir: &Path, out_dir: &Path) {
     }
 }
 
+/// The constants of `shim/nvjpeg2k_layout.rs` as the nvcc arguments
+/// `-DRR_<name>=<value>`, which the shim's static assertions compare with
+/// `nvjpeg2k.h`.
+fn nvjpeg2k_layout_defines() -> Vec<String> {
+    macro_rules! defines {
+        ($($name:ident),* $(,)?) => {
+            vec![$(format!("-DRR_{}={}", stringify!($name), $name)),*]
+        };
+    }
+    defines![
+        NVJPEG2K_IMAGE_INFO_SIZE,
+        NVJPEG2K_IMAGE_INFO_IMAGE_WIDTH,
+        NVJPEG2K_IMAGE_INFO_IMAGE_HEIGHT,
+        NVJPEG2K_IMAGE_INFO_NUM_COMPONENTS,
+        NVJPEG2K_COMPONENT_INFO_SIZE,
+        NVJPEG2K_COMPONENT_INFO_WIDTH,
+        NVJPEG2K_COMPONENT_INFO_HEIGHT,
+        NVJPEG2K_COMPONENT_INFO_PRECISION,
+        NVJPEG2K_COMPONENT_INFO_SGN,
+        NVJPEG2K_IMAGE_SIZE,
+        NVJPEG2K_IMAGE_PIXEL_DATA,
+        NVJPEG2K_IMAGE_PITCH_IN_BYTES,
+        NVJPEG2K_IMAGE_PIXEL_TYPE,
+        NVJPEG2K_IMAGE_NUM_COMPONENTS,
+        NVJPEG2K_IMAGE_TYPE_SIZE,
+        NVJPEG2K_STATUS_SIZE,
+        NVJPEG2K_UINT8,
+        NVJPEG2K_UINT16,
+        NVJPEG2K_STATUS_SUCCESS,
+        NVJPEG2K_STATUS_BAD_JPEG,
+        NVJPEG2K_STATUS_IMPLEMENTATION_NOT_SUPPORTED,
+    ]
+}
+
 /// Compile `shim/nvjpeg2k_shim.cpp` into a static library in `OUT_DIR`:
 /// `libnvjpeg2k_shim.a` (nvcc compiles, `ar` archives) or, for MSVC,
 /// `nvjpeg2k_shim.lib` (`nvcc --lib`).  nvcc is the C++ compiler so the CUDA
 /// headers `nvjpeg2k.h` includes are on the include path.  The MSVC build
 /// enables C++ exception handling (`/EHsc`) and links the shared C runtime
-/// (`/MD`), as Rust's MSVC targets do.
+/// (`/MD`), as Rust's MSVC targets do.  The shim is compiled with the
+/// [`nvjpeg2k_layout_defines`].
 fn compile_nvjpeg2k_shim(out_dir: &Path, nvcc: &OsStr, host: &HostCompiler) {
     let shim_src = Path::new("shim/nvjpeg2k_shim.cpp");
     let include_arg = nvjpeg2k_include_dir().map(|dir| {
@@ -578,34 +654,37 @@ fn compile_nvjpeg2k_shim(out_dir: &Path, nvcc: &OsStr, host: &HostCompiler) {
         arg.push(dir);
         arg
     });
+    let layout = nvjpeg2k_layout_defines();
     println!("cargo:rustc-link-search=native={}", out_dir.display());
 
     if target_is_windows() {
         let shim_lib = out_dir.join("nvjpeg2k_shim.lib");
-        run_tool(
+        run_nvcc(
             host.apply(&mut Command::new(nvcc))
                 .args(["-x", "c++", "-O2", "-Xcompiler", "/EHsc,/MD"])
                 .args(&include_arg)
+                .args(&layout)
                 .args(["--lib", "-o"])
                 .arg(&shim_lib)
                 .arg(shim_src),
             "nvjpeg2k_shim.lib",
-            "",
+            shim_src,
         );
         return;
     }
 
     let shim_obj = out_dir.join("nvjpeg2k_shim.o");
     let shim_lib = out_dir.join("libnvjpeg2k_shim.a");
-    run_tool(
+    run_nvcc(
         host.apply(&mut Command::new(nvcc))
             .args(["-x", "c++", "-O2"])
             .args(&include_arg)
+            .args(&layout)
             .args(["-c", "-o"])
             .arg(&shim_obj)
             .arg(shim_src),
         "nvjpeg2k_shim.o",
-        "",
+        shim_src,
     );
     run_tool(
         Command::new("ar").arg("rcs").arg(&shim_lib).arg(&shim_obj),

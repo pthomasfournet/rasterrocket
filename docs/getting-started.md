@@ -13,8 +13,9 @@ Given a PDF file, rasterrocket renders each page to an 8-bit grayscale buffer in
 **Supported:** x86-64 (AMD and Intel) and `aarch64` (ARM / Apple Silicon). The hardware each claim was tested on is listed in the README's [Tested hardware](../README.md#tested-hardware); anything else is untested.
 
 **x86-64:**
-- AVX2 SIMD paths are runtime-detected with a scalar fallback.
-- AVX-512 (`avx512f/bw/vl/dq/vnni/vpopcntdq` and extensions) is active when built with `-C target-cpu=native` on a compatible CPU. Developed and benchmarked on an AMD Ryzen 9900X3D.
+- AVX2 SIMD paths are runtime-detected with a scalar fallback. The image resampler, the separable image sampler and the 8-bit ICC matrix conversion also run compiled for x86-64-v3 (AVX2, FMA) on a CPU that has it, with identical output.
+- AVX-512 (`avx512f/bw/vl/dq/vnni/vpopcntdq` and extensions) paths are runtime-detected too: a default build uses them on a CPU that has them. Developed and benchmarked on an AMD Ryzen 9900X3D.
+- The default build targets the x86-64 baseline and runs on any x86-64 CPU. `RUSTFLAGS="-C target-cpu=native"` is the opt-in for a binary tied to the build host's CPU, which lets the compiler vectorise the remaining code at the host's vector width; it may not start on another CPU.
 - All Intel consumer CPUs (Alder/Raptor/Arrow Lake) have AVX2; AVX-512 is disabled on them — Xeon only. Of Intel CPUs only an i7-8700K (Coffee Lake, AVX2) is tested.
 
 **aarch64:**
@@ -53,6 +54,14 @@ With `cache`, the device image cache runs on the Vulkan device under `--backend 
 
 `BackendPolicy::ForceD3d12` (`PDF_RASTER_BACKEND=d3d12`) opens the adapter `SessionConfig::d3d12_device` (`PDF_RASTER_D3D12_DEVICE`: an index, a name substring or `warp`) names, and with `gpu-icc` runs the ICC CMYK lookup table on it after the same exactness probe as Vulkan, byte-identical to the CPU, and with `cache` keeps the device image cache on it and draws cached images with its blit kernel, byte-identical to the CPU.  With `SessionConfig::gpu_pages` it renders qualifying pages whole on the adapter, or on the adapters `SessionConfig::gpu_devices` lists (`all` takes every hardware adapter, never WARP), byte-identical to the CPU.  `rrocket --backend d3d12` (built with `--features d3d12`) selects it, with `--d3d12-device` for the adapter.
 
+**CUDA page device:**
+
+| Feature | Supported hardware | Libraries required |
+|---|---|---|
+| `cuda` | An NVIDIA GPU of `sm_75` or later (tested: RTX 5070, RTX 2080 SUPER, under Linux) | the NVIDIA driver; CUDA 13 (nvcc) and slangc 2026.20 at *build* time |
+
+`BackendPolicy::ForceCuda` with `SessionConfig::gpu_pages` (`--backend cuda --gpu-pages`) renders pages whole on the CUDA device `SessionConfig::cuda_device` (`PDF_RASTER_CUDA_DEVICE`) names, or on the devices of `gpu_devices`, from the Slang page kernels compiled through CUDA C++ to PTX, byte-identical to the CPU at 8 and 16 bits. CUDA under Windows and datacenter GPUs (A100, H100) are untested.
+
 **VA-API (Linux iGPU/dGPU — AMD VCN; Intel Quick Sync and Intel Arc untested):**
 
 | Feature | Supported hardware | Libraries required |
@@ -79,33 +88,38 @@ Radeon GPUs.
 
 ## Installation
 
-Add `rasterrocket` to your `Cargo.toml` as a git dependency:
+Add `rasterrocket` to your `Cargo.toml` as a git dependency on a release tag:
 
 ```toml
 [dependencies]
-rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket" }
+rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.5.0" }
 ```
+
+A minor release may change public API (there is no written stability promise
+yet); the release notes in [ROADMAP.md](../ROADMAP.md#release-history) list
+every change. Move the tag deliberately, after reading them; a dependency
+without a tag follows `master`.
 
 > **Not distributed via crates.io.** `rasterrocket` and `rasterrocket-cli` were
 > published there once at 1.0.1 and then abandoned; those versions are frozen,
 > unmaintained, and missing everything added since. Use the git dependency
-> above, not a version pin.
+> above, not a crates.io version.
 
 For GPU acceleration — NVIDIA (CUDA 13) + Vulkan (cross-vendor) + VA-API (Linux iGPU/dGPU):
 
 ```toml
 [dependencies]
 # CUDA GPU features (NVIDIA only; full feature set including the image cache):
-rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", features = ["nvjpeg", "nvjpeg2k", "gpu-icc", "gpu-deskew", "cache"] }
+rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.5.0", features = ["nvjpeg", "nvjpeg2k", "gpu-icc", "gpu-deskew", "cache"] }
 
 # Vulkan compute (cross-vendor — NVIDIA, AMD, Intel (untested), Apple via MoltenVK):
-rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", features = ["vulkan"] }
+rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.5.0", features = ["vulkan"] }
 
 # VA-API (AMD iGPU on Linux, Intel untested — libva required):
-rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", features = ["vaapi"] }
+rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.5.0", features = ["vaapi"] }
 ```
 
-For reproducible builds pin the dependency to a release tag (`tag = "v2.5.0"`) or a commit (`rev = "..."`). Do not use `cargo add rasterrocket` without `--git`: it would resolve to the abandoned crates.io release.
+A commit (`rev = "..."`) pins as firmly as a tag. Do not use `cargo add rasterrocket` without `--git`: it would resolve to the abandoned crates.io release.
 
 ## Quickstart
 
@@ -194,7 +208,7 @@ if let Some(native_dpi) = page.diagnostics.suggested_dpi(150.0, 600.0) {
 
 ## Concurrent rendering
 
-For multi-document pipelines, use `render_channel` to render pages in the background while OCR processes the previous one:
+For multi-document pipelines, use `render_channel` to render pages in the background while OCR processes the previous one. It renders several pages ahead at once on its own thread pool and delivers them in page order; `opts.lookahead` bounds how many (default: two per pool thread), and a channel holds up to `capacity + lookahead` rendered pages:
 
 ```rust
 use std::path::Path;
@@ -204,7 +218,9 @@ let mut opts = RasterOptions::new(300.0);
 opts.last_page = 100;
 opts.deskew = true;
 
-// capacity=4: up to 4 rendered pages buffered before the producer blocks
+// capacity=4: up to 4 rendered pages buffered before the producer blocks;
+// opts.lookahead = std::num::NonZeroUsize::new(8) would cap the pages
+// rendered ahead (and so the memory held) at 8.
 let rx = render_channel(Path::new("scan.pdf"), &opts, 4);
 
 for (page_num, result) in rx {
@@ -385,8 +401,11 @@ input.
 ## Building the CLI
 
 ```bash
-# CPU-only (no CUDA dependency)
+# CPU-only (no CUDA dependency); runs on any CPU of the architecture
 cargo build --release -p rasterrocket-cli
+
+# Tied to the build host's CPU (may not start on another CPU)
+RUSTFLAGS="-C target-cpu=native" cargo build --release -p rasterrocket-cli
 
 # With all GPU features
 # Default CUDA_ARCH is sm_75 (Turing): it runs on every GPU CUDA 13 supports.
@@ -404,11 +423,11 @@ The CLI crate forwards each of these feature names to the library.
 ### Dependencies
 
 **To build:** a Rust toolchain (1.100 or newer, edition 2024), the platform's C linker
-(`build-essential` on Debian/Ubuntu, the Xcode Command Line Tools on macOS) and, on x86,
-the `nasm` assembler (`nasm` on Debian/Ubuntu and in Homebrew), which assembles the AV1
-decoder's kernels for AVIF comic pages; arm64 builds assemble theirs with the C compiler.
-`--no-default-features --features bundled-fonts` builds without those kernels and without
-`nasm`, with a slower AVIF decode. The CPU build
+(`build-essential` on Debian/Ubuntu, the Xcode Command Line Tools on macOS).
+`--features av1-asm` adds the AV1 decoder's assembly kernels for AVIF comic pages (about six
+times faster; a damaged picture can decode differently per CPU), which on x86 need the `nasm`
+assembler (`nasm` on Debian/Ubuntu and in Homebrew); arm64 builds assemble them with the C
+compiler. The CPU build
 needs nothing else; the GPU features add the CUDA 13 toolkit or the Vulkan SDK (`slangc`),
 and the GPU crate's `d3d12` feature slangc 2026.20 and DXC 1.9.2609 (install commands in the
 [README](../README.md#build)).

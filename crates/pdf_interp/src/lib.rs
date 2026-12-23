@@ -43,7 +43,7 @@ pub use output_profile::{OutputProfile, OutputProfileError, OutputSpace, SoftPro
 pub use page_group::{page_group, page_group_space, page_uses_overprint, transparent_page_group};
 pub use prescan::prescan_page;
 pub use rotation::{InvalidRotation, Rotation};
-pub use separation::{CanvasRequest, PressSeparation, Separation};
+pub use separation::{CanvasRequest, CanvasSamples, PressSeparation, Separation};
 pub use unsupported::{
     MediaKind, ScriptLocation, UnsupportedFeature, document_unsupported_features,
     page_has_javascript, page_unsupported_features,
@@ -427,16 +427,11 @@ impl PageBox {
 /// finite lower-left corner and a positive finite extent.
 type BoxRect = (f64, f64, f64, f64);
 
-/// The number `o` holds, directly or through an indirect reference.
-fn number(doc: &Document, o: &pdf::Object) -> Option<f64> {
-    doc.resolve(o).ok().and_then(|o| resources::obj_to_f64(&o))
-}
-
 /// The rectangle `obj` describes, normalised so that `(llx, lly)` is the
 /// minimum corner; `None` unless `obj` is an array of four finite numbers
 /// (each direct or indirect) spanning a positive area.
 fn parse_box(doc: &Document, obj: &pdf::Object) -> Option<BoxRect> {
-    let number = |o| number(doc, o);
+    let number = |o| resources::number(doc, o);
     let pdf::Object::Array(arr) = obj else {
         return None;
     };
@@ -742,7 +737,7 @@ fn page_user_unit(
     let Some(obj) = dict.get(b"UserUnit") else {
         return Ok(1.0);
     };
-    let Some(v) = number(doc, obj) else {
+    let Some(v) = resources::number(doc, obj) else {
         return Err(InterpError::InvalidPageGeometry(format!(
             "UserUnit on page object {} is not a number (got {})",
             page_id.0,
@@ -763,16 +758,31 @@ fn page_user_unit(
 ///
 /// An inline image that names its colour space from the page's resources
 /// has its data length computed through them.  The operators borrow
-/// `bytes` wherever an operand needs no decoding.
+/// `bytes` wherever an operand needs no decoding.  The list takes many
+/// times the memory of `bytes`: [`with_page_operators`] reads the operators
+/// one at a time, and [`renderer::PageRenderer::execute_page_content`]
+/// executes them as they are read.
 #[must_use]
 pub fn parse_page_content<'a>(
     doc: &Document,
     page_id: pdf::ObjectId,
     bytes: &'a [u8],
 ) -> Vec<content::Operator<'a>> {
+    with_page_operators(doc, page_id, bytes, |ops| ops.collect())
+}
+
+/// Call `f` with the operators of `bytes`, the content of page `page_id`
+/// (from [`pdf::Document::page_content`]), read as `f` asks for them (see
+/// [`parse_page_content`]).
+pub fn with_page_operators<'a, R>(
+    doc: &Document,
+    page_id: pdf::ObjectId,
+    bytes: &'a [u8],
+    f: impl FnOnce(content::Operators<'a, '_>) -> R,
+) -> R {
     let resources = resources::PageResources::new(doc, page_id);
     let components = |name: &[u8]| resources.inline_image_components(name);
-    content::parse_with(bytes, Some(&components))
+    f(content::Operators::new(bytes).with_inline_components(Some(&components)))
 }
 
 // ── §7.7.3.4 inheritance + §14.11.2 clamp tests ──────────────────────────────

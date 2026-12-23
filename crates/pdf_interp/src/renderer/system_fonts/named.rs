@@ -126,7 +126,7 @@ mod tests {
     fn name(n: &str) -> FaceName {
         let mut dict = pdf::Dictionary::new();
         dict.set(b"BaseFont", pdf::Object::Name(n.as_bytes().to_vec()));
-        FaceName::of(&dict, None).expect("a family")
+        FaceName::of(&crate::test_helpers::empty_doc(), &dict, None).expect("a family")
     }
 
     fn faces() -> Vec<Face> {
@@ -179,7 +179,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         let ahem = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../font_test_data/test_data/ttf/ahem.ttf"
+            "/../../tests/fixtures/fonts/ahem.ttf"
         );
         let _bytes = std::fs::copy(ahem, dir.join("renamed.ttf")).expect("install");
         let library = FontLibrary::shared(std::slice::from_ref(&dir), false);

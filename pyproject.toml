@@ -15,7 +15,6 @@ extend-exclude = [
     "crates/ccitt",
     "crates/read_fonts",
     "crates/skrifa",
-    "crates/font_test_data",
 ]
 
 [tool.ruff.lint]
@@ -38,7 +37,7 @@ py-version = "3.11"
 # The scripts import the shared helpers in scripts/ by path; resolve them the same way.
 init-hook = "import sys; sys.path.insert(0, \"scripts\")"
 ignore-paths = [
-    "^crates/(jpeg2000|jbig2|ccitt|read_fonts|skrifa|font_test_data)/",
+    "^crates/(jpeg2000|jbig2|ccitt|read_fonts|skrifa)/",
 ]
 
 [tool.pylint."messages control"]

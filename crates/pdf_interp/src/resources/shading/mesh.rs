@@ -467,9 +467,10 @@ mod tests {
         let data = record.repeat(records);
         let count = std::cell::Cell::new(0);
         let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let doc = crate::test_helpers::empty_doc();
         let triangles = super::super::decode_mesh(
             shading_type,
-            &sh,
+            crate::resources::DictView::new(&doc, &sh),
             &data,
             &DirectColors::new(Counting(&count)),
             &super::super::stream::default_decode(1),

@@ -152,6 +152,7 @@ impl<T> ScratchPool<T> {
         any(
             feature = "gpu-validation",
             feature = "vulkan",
+            feature = "cuda",
             all(feature = "d3d12", windows)
         )
     ))]

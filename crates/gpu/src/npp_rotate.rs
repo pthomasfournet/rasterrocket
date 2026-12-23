@@ -35,44 +35,28 @@
 //! must only be used from the thread that constructed it.
 
 #![cfg(feature = "gpu-deskew")]
+#![warn(clippy::undocumented_unsafe_blocks)]
 
+use cudarc::driver::sys::{self, CUdevice_attribute};
 use std::cell::RefCell;
-use std::ffi::c_void;
 
 use crate::cuda::{
-    CUstream as CudaHandle, DeviceBuf, cuCtxSetCurrent, cuDevicePrimaryCtxRelease, cuStreamDestroy,
-    cuStreamSynchronize, init_primary_ctx_and_stream,
+    CUcontext, CUstream as CudaHandle, DeviceBuf, code, init_primary_ctx_and_stream,
+    release_primary, set_current, stream_destroy, stream_synchronize,
 };
-
-// ── CUDA runtime API (libcudart.so) ───────────────────────────────────────────
-
-const CUDA_MEMCPY_H2D: i32 = 1;
-const CUDA_MEMCPY_D2H: i32 = 2;
-
-unsafe extern "C" {
-    fn cudaMemcpyAsync(
-        dst: *mut c_void,
-        src: *const c_void,
-        count: usize,
-        kind: i32,
-        stream: CudaHandle,
-    ) -> i32;
-    fn cudaMemsetAsync(dev_ptr: *mut c_void, value: i32, count: usize, stream: CudaHandle) -> i32;
-}
 
 // ── NPP core (libnppc.so) ─────────────────────────────────────────────────────
 
-/// NPP status code: 0 = success, negative = error, positive = warning.
+/// NPP status code: 0 is success, a negative value an error, a positive one a warning.
 type NppStatus = i32;
-const NPP_SUCCESS: i32 = 0;
 /// NPP warning: rotated source quad does not intersect the destination ROI;
 /// **no pixels were written**.  Value confirmed in `nppdefs.h`.
 const NPP_WRONG_INTERSECTION_QUAD_WARNING: i32 = 30;
 
-/// NPP stream context; populated by [`nppGetStreamContext`] after
-/// [`nppSetStream`] points NPP at the correct stream.
+/// NPP stream context (`nppdefs.h`), filled in by the application from the
+/// stream and its device's attributes; the reserved field stays zero.
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct NppStreamContext {
     h_stream: CudaHandle,
     cuda_device_id: i32,
@@ -84,12 +68,6 @@ struct NppStreamContext {
     compute_capability_minor: i32,
     stream_flags: u32,
     reserved0: i32,
-}
-
-unsafe extern "C" {
-    // No warning codes are defined for these two calls; any non-zero is an error.
-    fn nppSetStream(stream: CudaHandle) -> NppStatus;
-    fn nppGetStreamContext(ctx: *mut NppStreamContext) -> NppStatus;
 }
 
 // ── NPP geometry (libnppig.so) ────────────────────────────────────────────────
@@ -278,9 +256,12 @@ type Result<T> = std::result::Result<T, NppRotateError>;
 /// different thread produces `CUDA_ERROR_INVALID_CONTEXT`.  The recommended
 /// entry point is [`rotate_gray8`], which enforces this via `thread_local!`.
 pub(crate) struct NppRotator {
-    cu_ctx: *mut c_void,
+    cu_ctx: CUcontext,
     device: i32,
     stream: CudaHandle,
+    /// The stream context of `stream`, passed to every `_Ctx` call; no
+    /// process-wide NPP state is read or set.
+    npp_ctx: NppStreamContext,
     d_src: GrowBuf,
     d_dst: GrowBuf,
 }
@@ -328,13 +309,16 @@ impl NppRotator {
     pub(crate) fn new() -> Result<Self> {
         let init = init_primary_ctx_and_stream(0)
             .map_err(|e| NppRotateError(format!("{}: code {}", e.step, e.code)))?;
-        Ok(Self {
+        let mut rotator = Self {
             cu_ctx: init.cu_ctx,
             device: init.device,
             stream: init.stream,
+            npp_ctx: NppStreamContext::default(),
             d_src: GrowBuf::default(),
             d_dst: GrowBuf::default(),
-        })
+        };
+        rotator.npp_ctx = rotator.build_npp_ctx()?;
+        Ok(rotator)
     }
 
     /// Rotate a single-channel gray image of samples `T` by `angle_deg`
@@ -376,7 +360,9 @@ impl NppRotator {
         let (n_angle, shift_x, shift_y) = centre_pivot_shift(w, h, angle_deg);
 
         // Restore CUDA context (rayon workers may interleave threads between calls).
-        let r = unsafe { cuCtxSetCurrent(self.cu_ctx) };
+        // SAFETY: `self.cu_ctx` is the primary context `new` retained, held
+        // until `drop`.
+        let r = unsafe { set_current(self.cu_ctx) };
         if r != 0 {
             return Err(NppRotateError(format!(
                 "cuCtxSetCurrent (rotate): code {r}"
@@ -384,15 +370,15 @@ impl NppRotator {
         }
 
         let stream = self.stream;
-        let npp_ctx = self.build_npp_ctx()?;
+        let npp_ctx = self.npp_ctx;
         let d_src = self
             .d_src
             .get(src_bytes)
-            .map_err(|code| NppRotateError(format!("cudaMalloc(src, {src_bytes}): code {code}")))?;
+            .map_err(|code| NppRotateError(format!("cuMemAlloc(src, {src_bytes}): code {code}")))?;
         let d_dst = self
             .d_dst
             .get(dst_bytes)
-            .map_err(|code| NppRotateError(format!("cudaMalloc(dst, {dst_bytes}): code {code}")))?;
+            .map_err(|code| NppRotateError(format!("cuMemAlloc(dst, {dst_bytes}): code {code}")))?;
 
         // nppiRotate writes only the pixels covered by the rotated source
         // quad; pre-fill the destination with white (every byte 0xFF, the
@@ -400,9 +386,9 @@ impl NppRotator {
         // match the CPU path's white background instead of exposing stale
         // device memory.
         // SAFETY: d_dst holds at least dst_bytes bytes.
-        let r = unsafe { cudaMemsetAsync(d_dst.ptr, 0xFF, dst_bytes, stream) };
+        let r = code(unsafe { sys::cuMemsetD8Async(d_dst.dptr, 0xFF, dst_bytes, stream) });
         if r != 0 {
-            return Err(NppRotateError(format!("cudaMemsetAsync(dst): code {r}")));
+            return Err(NppRotateError(format!("cuMemsetD8Async(dst): code {r}")));
         }
 
         // H → D upload.  From pageable memory the call returns once `src`
@@ -410,17 +396,11 @@ impl NppRotator {
         // SAFETY: src is valid for `src_bytes` bytes and d_src holds at
         // least that many; src.len() >= src_stride * h was validated above,
         // so NPP does not read past the copied bytes.
-        let r = unsafe {
-            cudaMemcpyAsync(
-                d_src.ptr,
-                src.as_ptr().cast(),
-                src_bytes,
-                CUDA_MEMCPY_H2D,
-                stream,
-            )
-        };
+        let r = code(unsafe {
+            sys::cuMemcpyHtoDAsync_v2(d_src.dptr, src.as_ptr().cast(), src_bytes, stream)
+        });
         if r != 0 {
-            return Err(NppRotateError(format!("cudaMemcpyAsync H2D: code {r}")));
+            return Err(NppRotateError(format!("cuMemcpyHtoDAsync: code {r}")));
         }
 
         Self::call_nppi_rotate::<T>(
@@ -435,20 +415,19 @@ impl NppRotator {
         let mut dst_pixels = vec![T::default(); dst_len];
         // SAFETY: d_dst holds at least dst_bytes bytes; dst_pixels has
         // dst_bytes bytes and outlives the synchronisation below.
-        let r = unsafe {
-            cudaMemcpyAsync(
+        let r = code(unsafe {
+            sys::cuMemcpyDtoHAsync_v2(
                 dst_pixels.as_mut_ptr().cast(),
-                d_dst.ptr,
+                d_dst.dptr,
                 dst_bytes,
-                CUDA_MEMCPY_D2H,
                 stream,
             )
-        };
+        });
         if r != 0 {
-            return Err(NppRotateError(format!("cudaMemcpyAsync D2H: code {r}")));
+            return Err(NppRotateError(format!("cuMemcpyDtoHAsync: code {r}")));
         }
         // SAFETY: stream is the live stream created in `new`.
-        let r = unsafe { cuStreamSynchronize(stream) };
+        let r = unsafe { stream_synchronize(stream) };
         if r != 0 {
             return Err(NppRotateError(format!("cuStreamSynchronize: code {r}")));
         }
@@ -456,21 +435,61 @@ impl NppRotator {
         Ok(dst_pixels)
     }
 
-    /// Build the NPP stream context for the current stream.
+    /// The NPP stream context of `self.stream`, from the attributes of
+    /// `self.device` and the stream's flags, as an application-managed
+    /// stream context is filled in.
     fn build_npp_ctx(&self) -> Result<NppStreamContext> {
-        // nppSetStream + nppGetStreamContext fills in device properties,
-        // avoiding manual cudaGetDeviceProperties calls.
-        // No warning codes are defined for either call; any non-zero is a hard error.
-        let r = unsafe { nppSetStream(self.stream) };
-        if r != NPP_SUCCESS {
-            return Err(NppRotateError(format!("nppSetStream: code {r}")));
+        let attribute = |attribute: CUdevice_attribute, name: &str| -> Result<i32> {
+            let mut value = 0;
+            // SAFETY: `value` is a valid out-pointer; `self.device` is the
+            // device `new` retained the primary context of.
+            let r =
+                code(unsafe { sys::cuDeviceGetAttribute(&raw mut value, attribute, self.device) });
+            if r == 0 {
+                Ok(value)
+            } else {
+                Err(NppRotateError(format!(
+                    "cuDeviceGetAttribute({name}): code {r}"
+                )))
+            }
+        };
+        let mut stream_flags = 0u32;
+        // SAFETY: `self.stream` is the live stream created in `new`.
+        let r = code(unsafe { sys::cuStreamGetFlags(self.stream, &raw mut stream_flags) });
+        if r != 0 {
+            return Err(NppRotateError(format!("cuStreamGetFlags: code {r}")));
         }
-        let mut npp_ctx = NppStreamContext::default();
-        let r = unsafe { nppGetStreamContext(&raw mut npp_ctx) };
-        if r != NPP_SUCCESS {
-            return Err(NppRotateError(format!("nppGetStreamContext: code {r}")));
-        }
-        Ok(npp_ctx)
+        let shared_mem_per_block = attribute(
+            CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+            "max shared memory per block",
+        )?;
+        Ok(NppStreamContext {
+            h_stream: self.stream,
+            cuda_device_id: self.device,
+            multi_processor_count: attribute(
+                CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+                "multiprocessor count",
+            )?,
+            max_threads_per_multi_processor: attribute(
+                CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR,
+                "max threads per multiprocessor",
+            )?,
+            max_threads_per_block: attribute(
+                CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                "max threads per block",
+            )?,
+            shared_mem_per_block: usize::try_from(shared_mem_per_block).unwrap_or(0),
+            compute_capability_major: attribute(
+                CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                "compute capability major",
+            )?,
+            compute_capability_minor: attribute(
+                CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                "compute capability minor",
+            )?,
+            stream_flags,
+            reserved0: 0,
+        })
     }
 
     /// Launch the NPP rotation of `T` over the whole `w × h` image, steps
@@ -498,12 +517,12 @@ impl NppRotator {
         };
         // SAFETY: d_src/d_dst are valid device allocations sized for the pixel data;
         //         size and steps are consistent with width/height; npp_ctx was filled
-        //         by nppGetStreamContext for the current device and stream.
+        //         by build_npp_ctx from the stream and its device.
         let status = unsafe {
             T::rotate(
-                d_src.ptr.cast::<T>(),
+                d_src.ptr().cast::<T>(),
                 (size, src_step),
-                (d_dst.ptr.cast::<T>(), dst_step),
+                (d_dst.ptr().cast::<T>(), dst_step),
                 n_angle,
                 (shift_x, shift_y),
                 npp_ctx,
@@ -531,7 +550,7 @@ impl Drop for NppRotator {
         // The device buffers belong to `cu_ctx`; free them while it is
         // current and retained.
         // SAFETY: cu_ctx was retained in new() and is released below.
-        let r = unsafe { cuCtxSetCurrent(self.cu_ctx) };
+        let r = unsafe { set_current(self.cu_ctx) };
         if r != 0 {
             log::warn!("npp_rotate: cuCtxSetCurrent (drop): code {r}");
         }
@@ -539,11 +558,11 @@ impl Drop for NppRotator {
         self.d_dst = GrowBuf::default();
         // SAFETY: stream and cu_ctx were initialised in new(); this is the unique owner.
         unsafe {
-            let r = cuStreamDestroy(self.stream);
+            let r = stream_destroy(self.stream);
             if r != 0 {
                 log::warn!("npp_rotate: cuStreamDestroy failed: code {r}");
             }
-            let r = cuDevicePrimaryCtxRelease(self.device);
+            let r = release_primary(self.device);
             if r != 0 {
                 log::warn!("npp_rotate: cuDevicePrimaryCtxRelease failed: code {r}");
             }

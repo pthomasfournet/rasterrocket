@@ -378,7 +378,7 @@ impl<'r, 'p> FontTypesetter<'r, 'p> {
     fn encoder(&mut self, font: &[u8], text: &str) -> &UnicodeEncoder {
         if !self.encoders.contains_key(font) {
             let renderer = &mut *self.renderer;
-            let active = renderer.font_cache.select(&renderer.resources, font);
+            let active = renderer.font_cache.select(&renderer.stream.resources, font);
             let _ = self
                 .encoders
                 .insert(font.to_vec(), UnicodeEncoder::of(&active.descriptor));
@@ -413,7 +413,7 @@ impl<'r, 'p> FontTypesetter<'r, 'p> {
             return;
         }
         let renderer = &mut *self.renderer;
-        let active = renderer.font_cache.select(&renderer.resources, font);
+        let active = renderer.font_cache.select(&renderer.stream.resources, font);
         let descriptor = Arc::clone(&active.descriptor);
         let enc = descriptor.cid_encoding.as_ref().filter(|enc| {
             enc.encoding_cmap.identity
@@ -518,10 +518,10 @@ impl Typesetter for FontTypesetter<'_, '_> {
     /// its codes advance half an em, for a layout that is set again.
     fn advance(&mut self, font: &[u8], codes: &[u8]) -> f64 {
         let renderer = &mut *self.renderer;
-        if renderer.resources.font_entry(font).is_none() {
+        if renderer.stream.resources.font_entry(font).is_none() {
             return f64::from(u32::try_from(codes.len()).unwrap_or(u32::MAX)) / 2.0;
         }
-        let active = renderer.font_cache.select(&renderer.resources, font);
+        let active = renderer.font_cache.select(&renderer.stream.resources, font);
         if let Some(enc) = &active.descriptor.cid_encoding {
             return enc
                 .codes(codes)

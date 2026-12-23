@@ -16,7 +16,7 @@
 //!
 //! # Entry point
 //!
-//! [`shaded_fill`] is a thin wrapper around [`fill::fill`] / [`fill::eo_fill`]
+//! [`shaded_fill`] is a thin wrapper around [`fill::fill`]
 //! that passes the pattern as a [`PipeSrc::Pattern`].  The gradient patterns
 //! implement [`Pattern`] and are supplied by the caller.
 
@@ -27,8 +27,7 @@ pub mod radial;
 
 use crate::bitmap::Bitmap;
 use crate::clip::Clip;
-use crate::fill;
-use crate::path::Path;
+use crate::fill::{self, FillShape};
 use crate::pipe::{Pattern, PipeSrc, PipeState};
 use color::{Pixel, Sample};
 
@@ -154,47 +153,15 @@ fn fill_ramp_span<const N: usize, S: Sample>(
 /// The path defines the shading's bounding
 /// shape; `pattern` supplies per-pixel colour via the [`Pattern`] trait, and
 /// pixels it leaves unpainted keep their backdrop.
-/// `eo` selects even-odd vs. non-zero winding rule.
 /// The caller sets `pipe.a_input` to control fill/stroke opacity.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors shadedFill signature: bitmap+clip+path+pipe+pattern+matrix+flatness+aa+eo"
-)]
 pub fn shaded_fill<P: Pixel>(
     bitmap: &mut Bitmap<P>,
     clip: &Clip,
-    path: &Path,
+    shape: &FillShape<'_>,
     pipe: &PipeState<'_, P::Sample>,
     pattern: &dyn Pattern<P::Sample>,
-    matrix: &[f64; 6],
-    flatness: f64,
-    vector_antialias: bool,
-    eo: bool,
 ) {
-    let src = PipeSrc::Pattern(pattern);
-    if eo {
-        fill::eo_fill::<P>(
-            bitmap,
-            clip,
-            path,
-            pipe,
-            &src,
-            matrix,
-            flatness,
-            vector_antialias,
-        );
-    } else {
-        fill::fill::<P>(
-            bitmap,
-            clip,
-            path,
-            pipe,
-            &src,
-            matrix,
-            flatness,
-            vector_antialias,
-        );
-    }
+    fill::fill::<P>(bitmap, clip, shape, pipe, &PipeSrc::Pattern(pattern));
 }
 
 #[cfg(test)]
@@ -202,6 +169,7 @@ mod tests {
     use super::*;
     use crate::bitmap::Bitmap;
     use crate::clip::Clip;
+    use crate::fill::FillRule;
     use crate::path::PathBuilder;
     use crate::shading::axial::AxialPattern;
     use crate::testutil::{identity_matrix, rect_path, simple_pipe};
@@ -228,13 +196,15 @@ mod tests {
         shaded_fill::<Rgb8>(
             &mut bmp,
             &clip,
-            &path,
+            &FillShape {
+                path: &path,
+                matrix: &identity_matrix(),
+                flatness: 1.0,
+                antialias: false,
+                rule: FillRule::NonZero,
+            },
             &pipe,
             &pattern,
-            &identity_matrix(),
-            1.0,
-            false,
-            false,
         );
 
         let r3 = bmp.row(3);
@@ -262,24 +232,28 @@ mod tests {
         shaded_fill::<Rgb8>(
             &mut bmp_nz,
             &clip,
-            &path,
+            &FillShape {
+                path: &path,
+                matrix: &identity_matrix(),
+                flatness: 1.0,
+                antialias: false,
+                rule: FillRule::NonZero,
+            },
             &pipe,
             &pattern,
-            &identity_matrix(),
-            1.0,
-            false,
-            false,
         );
         shaded_fill::<Rgb8>(
             &mut bmp_eo,
             &clip,
-            &path,
+            &FillShape {
+                path: &path,
+                matrix: &identity_matrix(),
+                flatness: 1.0,
+                antialias: false,
+                rule: FillRule::EvenOdd,
+            },
             &pipe,
             &pattern,
-            &identity_matrix(),
-            1.0,
-            false,
-            true,
         );
         assert_eq!(
             bmp_nz.row(3)[3].r,
@@ -308,13 +282,15 @@ mod tests {
         shaded_fill::<Rgb8>(
             &mut bmp,
             &clip,
-            &rect_path(0.0, 0.0, 16.0, 4.0),
+            &FillShape {
+                path: &rect_path(0.0, 0.0, 16.0, 4.0),
+                matrix: &identity_matrix(),
+                flatness: 1.0,
+                antialias: aa,
+                rule: FillRule::NonZero,
+            },
             &simple_pipe(),
             &pattern,
-            &identity_matrix(),
-            1.0,
-            aa,
-            false,
         );
         bmp.row(1).to_vec()
     }
@@ -359,13 +335,15 @@ mod tests {
         shaded_fill::<Rgb8>(
             &mut bmp,
             &clip,
-            &path,
+            &FillShape {
+                path: &path,
+                matrix: &identity_matrix(),
+                flatness: 1.0,
+                antialias: false,
+                rule: FillRule::NonZero,
+            },
             &pipe,
             &pattern,
-            &identity_matrix(),
-            1.0,
-            false,
-            false,
         );
         assert_eq!(bmp.row(4)[4].r, 0, "empty path must not paint");
     }

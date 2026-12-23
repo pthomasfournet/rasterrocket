@@ -10,9 +10,7 @@ use std::borrow::Cow;
 ///
 /// Downstream modules within this crate can import everything they need with
 /// a single `use crate::types::*`.
-pub use color::{
-    AnyColor, Cmyk8, DeviceN8, Gray8, NCOMPS, Pixel, PixelMode, Rgb8, TransferLut, convert::*,
-};
+pub use color::{Cmyk8, DeviceN8, Gray8, NCOMPS, Pixel, PixelMode, Rgb8, TransferLut, convert::*};
 
 // ── Rasterizer constants ──────────────────────────────────────────────────────
 
@@ -41,33 +39,6 @@ pub const BEZIER_CIRCLE: f64 = 0.552_284_75;
 pub const SPOT_NCOMPS: usize = 4;
 
 // ── Enums ─────────────────────────────────────────────────────────────────────
-
-/// Thin-line rendering treatment.
-///
-/// Controls how strokes whose device-space width is less than one pixel are
-/// drawn. The default preserves the hairline width via shape anti-aliasing
-/// when stroke adjustment (`SA`) is on.
-///
-/// # Extension policy
-///
-/// This enum is **not** `#[non_exhaustive]` because exhaustive matches on it
-/// are used throughout the rasterizer to guarantee every mode is handled; the
-/// compiler enforces this at every call site. Adding a new variant is an
-/// intentional breaking change that forces all match sites to be updated.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
-pub enum ThinLineMode {
-    /// Preserve the hairline width.
-    ///
-    /// When stroke adjustment is on and the device-space line width is less
-    /// than half a pixel, the line is drawn as a shaped (anti-aliased) stroke;
-    /// otherwise it is drawn solid.
-    #[default]
-    Default,
-    /// Render as a solid opaque 1-pixel line regardless of width.
-    Solid,
-    /// Always draw with shape anti-aliasing even for sub-pixel widths.
-    Shape,
-}
 
 /// Stroke line-cap style.
 ///

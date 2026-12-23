@@ -7,9 +7,9 @@ use std::sync::Arc;
 use color::{Sample as _, SampleDepth};
 
 use raster::{
-    eo_fill, fill, fill_area,
+    FillRule, FillShape, fill, fill_area,
     path::PathBuilder,
-    pipe::{ChannelMask, GrayBlend, Pattern, PipeSrc, PipeState, TransferSet},
+    pipe::{ChannelMask, GrayBlend, Pattern, PipeSrc, PipeState},
     stroke::{StrokeParams, stroke},
     transparency::Backdrop,
     types::{BlendMode, LineCap, LineJoin},
@@ -18,7 +18,7 @@ use raster::{
 
 use super::super::color::{Inks, RasterColor, Srgb};
 use super::super::gstate::{Ctm, ctm_transform, invert_affine};
-use super::canvas::{CanvasKind, CanvasPattern, CanvasPipe, CanvasSource, with_canvas};
+use super::canvas::{CanvasKind, CanvasPattern, CanvasSource, with_canvas};
 use super::depth::{CanvasBackdrop, CanvasSample};
 use super::group_space::GrayReduction;
 use super::patterns::{PatternPaint, Tile};
@@ -60,23 +60,12 @@ pub(super) struct PaintParams {
 }
 
 impl PaintParams {
-    /// The pipe of the paint for samples of type `S`, with the identity
-    /// transfer.
+    /// The pipe of the paint for samples of type `S`: the constant alpha
+    /// widened exactly, the backdrop of the samples' depth.
     pub(super) fn pipe<S: CanvasSample>(&self) -> PipeState<'_, S> {
-        self.pipe_with(None)
-    }
-
-    /// The pipe of the paint for samples of type `S`, applying the tables
-    /// of `transfer` at that depth, if any: the constant alpha widened
-    /// exactly, the backdrop of the samples' depth.
-    pub(super) fn pipe_with<'a, S: CanvasSample>(
-        &'a self,
-        transfer: Option<&'a Transfer>,
-    ) -> PipeState<'a, S> {
         PipeState {
             blend_mode: self.blend_mode,
             a_input: S::from_u8(self.alpha),
-            transfer: transfer.map_or_else(|| TransferSet::identity_rgb(), transfer_set),
             backdrop: self
                 .backdrop
                 .as_deref()
@@ -86,16 +75,6 @@ impl PaintParams {
             gray: self.gray.as_deref().map(|g| g as &dyn GrayBlend<S>),
         }
     }
-}
-
-/// The tables of `transfer` as the pipe applies them to a source that
-/// is not mapped beforehand: a pattern's colours, a shading and its
-/// background.  A solid fill or stroke colour is mapped before painting
-/// (see `InterpGState::painted_fill_color`) and paints through the
-/// identity.
-pub(super) fn transfer_set<S: CanvasSample>(transfer: &Transfer) -> TransferSet<'_, S> {
-    let id = S::identity_table();
-    TransferSet::new(S::rgb_tables(transfer), id, [id; 4], [id; 8])
 }
 
 /// The area scale `√|det|` of the linear part of `m`: the factor by which
@@ -140,30 +119,32 @@ impl PageRenderer<'_> {
     /// canvas it is its sRGB conversion, like every other colour.  An
     /// `Indexed` colour resolves as its palette entry in the base space.
     pub(super) fn color_for_components(&mut self, cs: &ColorSpace, comps: &[f64]) -> RasterColor {
-        let doc = self.resources.doc();
-        let depth = self.canvas.kind().depth();
+        let doc = self.stream.resources.doc();
+        let depth = self.target.canvas.kind().depth();
         let target = self.colour_target();
         let srgb = |space: &ColorSpace| space.convert_to_srgb(doc, target, comps, depth);
-        if let Some(ink) = self.ink.separator.own_ink(doc, cs, comps) {
+        if let Some(ink) = self.target.ink.separator.own_ink(doc, cs, comps) {
             return RasterColor::with_ink(srgb(cs), Inks::from_unit(ink), ChannelMask::ALL);
         }
         match cs {
             // In a group's ICC CMYK space a `DeviceCMYK` colour is the
             // process-ink model's colour, separated into the group's ink;
             // in an additive group, its RGB.
-            ColorSpace::DeviceCmyk if !self.ink.separator.paints_device_cmyk() => {
+            ColorSpace::DeviceCmyk if !self.target.ink.separator.paints_device_cmyk() => {
                 RasterColor::from_srgb(srgb(cs))
             }
             // In an additive group a process colour is its RGB.
-            ColorSpace::IccBased { n: 4, .. } if self.ink.separator.separates_process_colours() => {
+            ColorSpace::IccBased { n: 4, .. }
+                if self.target.ink.separator.separates_process_colours() =>
+            {
                 RasterColor::from_srgb(srgb(cs))
             }
             ColorSpace::DeviceGray | ColorSpace::DeviceRgb | ColorSpace::DeviceCmyk => {
-                components_to_color(comps, self.space)
+                components_to_color(comps, self.target.space)
             }
             // Pattern operands are handled by the pattern dispatch, not here;
             // fall back to the legacy heuristic for any stray component.
-            ColorSpace::Pattern { .. } => components_to_color(comps, self.space),
+            ColorSpace::Pattern { .. } => components_to_color(comps, self.target.space),
             // A four-component ICC space is a process CMYK space.  On the
             // preview's ink canvas its ink is the process ink printing the
             // profile's colour, with the components' zeros; on a canvas
@@ -174,18 +155,18 @@ impl PageRenderer<'_> {
                 &[c, m, y, k] => {
                     let rgb = srgb(cs);
                     let cmyk = [c, m, y, k];
-                    if !self.ink.separator.reproduces_process_colour() {
+                    if !self.target.ink.separator.reproduces_process_colour() {
                         let Some(link) = self.separator(false).cmyk_link(doc, cs) else {
                             return RasterColor::with_process_inks(rgb, cmyk);
                         };
                         let linked = link.ink(cmyk.map(u16::from_unit));
                         return RasterColor::with_process_ink_of(rgb, cmyk, Inks::process(linked));
                     }
-                    let mut map = self.ink_map.borrow_mut();
-                    let ink = match self.canvas.kind() {
+                    let mut map = self.target.ink_map.borrow_mut();
+                    let ink = match self.target.canvas.kind() {
                         CanvasKind::Ink => Inks::process(map.ink_reproducing(rgb.bytes, cmyk)),
                         CanvasKind::Ink16 => Inks::process(map.ink_reproducing(rgb.wide, cmyk)),
-                        CanvasKind::Rgb | CanvasKind::Rgb16 => {
+                        CanvasKind::Gray | CanvasKind::Rgb | CanvasKind::Rgb16 => {
                             return RasterColor::with_process_inks(rgb, cmyk);
                         }
                     };
@@ -194,10 +175,10 @@ impl PageRenderer<'_> {
                 _ => RasterColor::from_srgb(srgb(cs)),
             },
             ColorSpace::Separation { .. } | ColorSpace::DeviceN { .. }
-                if self.canvas.kind().is_ink() =>
+                if self.target.canvas.kind().is_ink() =>
             {
                 let separator = self.separator(false);
-                let mut map = self.ink_map.borrow_mut();
+                let mut map = self.target.ink_map.borrow_mut();
                 let paint = (target, &separator);
                 let (ink, paints) = match depth {
                     SampleDepth::Eight => {
@@ -311,7 +292,7 @@ impl PageRenderer<'_> {
         overprint: Option<ChannelMask>,
     ) -> Option<Arc<CanvasBackdrop>> {
         (blend_mode != BlendMode::Normal || overprint.is_some())
-            .then(|| self.group.backdrop.clone())
+            .then(|| self.target.group.backdrop.as_ref().map(|b| b.get()))
             .flatten()
     }
 
@@ -333,7 +314,7 @@ impl PageRenderer<'_> {
             overprint,
             backdrop: self.paint_backdrop(blend_mode, overprint),
             gray: (blend_mode != BlendMode::Normal)
-                .then(|| self.group.gray.clone())
+                .then(|| self.target.group.gray.clone())
                 .flatten(),
         }
     }
@@ -395,7 +376,7 @@ impl PageRenderer<'_> {
 
     /// Whether the canvas is of ink and simulates overprint.
     pub(super) const fn simulates_overprint(&self) -> bool {
-        self.canvas.kind().is_ink() && self.ink.overprint
+        self.target.canvas.kind().is_ink() && self.target.ink.overprint
     }
 
     /// The channels a fill or stroke of the solid colour `colour` writes
@@ -461,8 +442,8 @@ impl PageRenderer<'_> {
     /// [`Self::fill_path`] when `zero_area_lines`, else
     /// [`Self::fill_path_area`].
     fn fill_path_with(&mut self, path: &raster::path::Path, even_odd: bool, zero_area_lines: bool) {
-        let rule = FillRule {
-            even_odd,
+        let rule = PathFill {
+            rule: FillRule::even_odd(even_odd),
             zero_area_lines,
         };
         // Stroke adjustment is always on: a lone axis-aligned quadrilateral
@@ -483,7 +464,7 @@ impl PageRenderer<'_> {
     pub(super) fn fill_within(
         &mut self,
         path: &raster::path::Path,
-        rule: FillRule,
+        rule: PathFill,
         region: Option<PixelRect>,
     ) {
         #[cfg(device_pages)]
@@ -499,17 +480,22 @@ impl PageRenderer<'_> {
 
         // Resolve the fill source — pattern or solid colour.  The solid
         // colour is already mapped through the transfer function; a
-        // pattern's colours map in the pipe.
+        // pattern's colours map as the pattern yields them.
         let pat_name = gs.fill_pattern.clone();
         let solid_color = gs.painted_fill_color();
         let extent = self.page_extent(path.pts.iter().map(|p| (p.x, p.y)), 1.0);
+        // A pattern paints on an RGB canvas, which its cells are rendered
+        // for.
+        if pat_name.is_some() && !self.promote_to_rgb() {
+            return;
+        }
 
         // A pattern colour that does not resolve, or whose object lies
         // outside the clip, paints nothing: the fill colour is not a
         // fallback for it.
         let tiled = match pat_name
             .as_deref()
-            .map(|name| region.and_then(|region| self.resolve_pattern(name, region, extent)))
+            .map(|name| self.resolve_pattern_over(name, region, extent))
         {
             Some(Some(PatternPaint::Shading(pattern))) => {
                 self.paint_shading_pattern(&pattern, false, region, |r, pipe, shading| {
@@ -535,19 +521,21 @@ impl PageRenderer<'_> {
                 )
             },
         );
+        if tiled.is_none() && !self.admit_solid(&solid_color, &paint) {
+            return;
+        }
         let separator = self.fill_separator();
         let source = PaintSource::new(
-            self.canvas.kind(),
+            self.target.canvas.kind(),
             tiled.as_ref(),
             &solid_color,
             (transfer.as_deref(), &separator),
         );
-        let pipe = source.pipe(&paint);
         let source = source.source();
 
         let antialias = self.vector_antialias;
-        with_canvas!(&mut self.canvas, |b| {
-            let pipe = pipe.at();
+        with_canvas!(&mut self.target.canvas, |b| {
+            let pipe = paint.pipe();
             source.paint(b, |b, src| {
                 fill_device_path(b, &clip, path, &pipe, src, flatness, antialias, rule);
             });
@@ -612,19 +600,49 @@ impl PageRenderer<'_> {
     /// matrix and the stroker transforms the outline it builds; flatness
     /// stays a device-space tolerance.  A singular CTM collapses the path
     /// to a line or point, so it is stroked in device space unchanged.
+    ///
+    /// The matrix is that of the whole page, whatever window is drawn: the
+    /// path is moved from the window to the page before it is mapped back,
+    /// and the outline is moved to the window by the shape's integer
+    /// shift.  A window's stroke is therefore the whole page's, with the
+    /// same rounding at every step, moved by an exact translation (see
+    /// [`super::view::page_to_window`]).
     pub(super) fn stroke_shape(&self, path: &raster::path::Path, line_width: f64) -> StrokeShape {
         let gs = self.gstate.current();
-        let device = self.device_matrix();
+        let m = gs.ctm;
+        let device = [
+            m[0],
+            -m[1],
+            m[2],
+            -m[3],
+            m[4],
+            f64::from(self.page_height) - m[5],
+        ];
+        let origin = (
+            f64::from(self.window_origin.0),
+            f64::from(self.window_origin.1),
+        );
         let device_flatness = gs.device_flatness();
-        let (path, matrix, flatness) = match (invert_affine(&device), area_scale(&device)) {
+        let (path, matrix, shift, flatness) = match (invert_affine(&device), area_scale(&device)) {
             (Some(inv), Some(scale)) => {
-                (transform_path(path, &inv), device, device_flatness / scale)
+                let mut on_page = path.clone();
+                for p in &mut on_page.pts {
+                    p.x += origin.0;
+                    p.y += origin.1;
+                }
+                (
+                    transform_path(&on_page, &inv),
+                    device,
+                    (-origin.0, -origin.1),
+                    device_flatness / scale,
+                )
             }
-            _ => (path.clone(), DEVICE_MATRIX, device_flatness),
+            _ => (path.clone(), DEVICE_MATRIX, (0.0, 0.0), device_flatness),
         };
         StrokeShape {
             path,
             matrix,
+            shift,
             device_flatness,
             line_width,
             line_cap: gs.line_cap,
@@ -663,12 +681,15 @@ impl PageRenderer<'_> {
         let shape = self.stroke_shape(path, line_width);
         let (path, matrix, device_flatness) = (&shape.path, &shape.matrix, shape.device_flatness);
         let params = shape.params();
+        if pat_name.is_some() && !self.promote_to_rgb() {
+            return;
+        }
 
         // Resolve the stroke source — pattern or solid colour.  A pattern
         // colour that does not resolve paints nothing.
         let tiled = match pat_name
             .as_deref()
-            .map(|name| region.and_then(|region| self.resolve_pattern(name, region, extent)))
+            .map(|name| self.resolve_pattern_over(name, region, extent))
         {
             Some(Some(PatternPaint::Shading(pattern))) => {
                 self.paint_shading_pattern(&pattern, true, region, |r, pipe, shading| {
@@ -699,18 +720,20 @@ impl PageRenderer<'_> {
                 )
             },
         );
+        if tiled.is_none() && !self.admit_solid(&solid_color, &paint) {
+            return;
+        }
         let separator = self.stroke_separator();
         let source = PaintSource::new(
-            self.canvas.kind(),
+            self.target.canvas.kind(),
             tiled.as_ref(),
             &solid_color,
             (transfer.as_deref(), &separator),
         );
-        let pipe = source.pipe(&paint);
         let source = source.source();
 
-        with_canvas!(&mut self.canvas, |b| {
-            let pipe = pipe.at();
+        with_canvas!(&mut self.target.canvas, |b| {
+            let pipe = paint.pipe();
             source.paint(b, |b, src| {
                 stroke(b, &clip, path, &pipe, src, matrix, &params);
             });
@@ -720,9 +743,9 @@ impl PageRenderer<'_> {
 
 /// Which points of a path a fill paints.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct FillRule {
-    /// The even-odd rule, else non-zero winding.
-    pub(super) even_odd: bool,
+pub(super) struct PathFill {
+    /// Which points the path encloses.
+    pub(super) rule: FillRule,
     /// Whether a subpath enclosing no area is drawn as a line
     /// (`raster::fill`), else left empty (`raster::fill_area`).
     pub(super) zero_area_lines: bool,
@@ -741,23 +764,33 @@ pub(super) fn fill_device_path<P: color::Pixel>(
     src: &PipeSrc<'_, P::Sample>,
     flatness: f64,
     antialias: bool,
-    rule: FillRule,
+    fill_by: PathFill,
 ) {
-    let m = &DEVICE_MATRIX;
-    match (rule.zero_area_lines, rule.even_odd) {
-        (true, false) => fill(bitmap, clip, path, pipe, src, m, flatness, antialias),
-        (true, true) => eo_fill(bitmap, clip, path, pipe, src, m, flatness, antialias),
-        (false, eo) => fill_area(bitmap, clip, path, pipe, src, m, flatness, antialias, eo),
+    let shape = FillShape {
+        path,
+        matrix: &DEVICE_MATRIX,
+        flatness,
+        antialias,
+        rule: fill_by.rule,
+    };
+    if fill_by.zero_area_lines {
+        fill(bitmap, clip, &shape, pipe, src);
+    } else {
+        fill_area(bitmap, clip, &shape, pipe, src);
     }
 }
 
 /// The geometry of a stroke as the stroker takes it (see
 /// [`PageRenderer::stroke_shape`]).
 pub(super) struct StrokeShape {
-    /// The path, in the space `matrix` maps to device pixels.
+    /// The path, in the space `matrix` followed by `shift` maps to the
+    /// device pixels of the drawn window.
     pub(super) path: raster::path::Path,
-    /// The map from the path's space to device pixels.
+    /// The map from the path's space to the device pixels the shift is
+    /// applied to.
     pub(super) matrix: [f64; 6],
+    /// The integer translation that follows `matrix`.
+    pub(super) shift: (f64, f64),
     /// The flatness tolerance in device pixels.
     pub(super) device_flatness: f64,
     line_width: f64,
@@ -782,8 +815,8 @@ impl StrokeShape {
             flatness: self.flatness,
             line_dash: &self.line_dash,
             line_dash_phase: self.line_dash_phase,
-            stroke_adjust: false,
             vector_antialias: self.vector_antialias,
+            shift: self.shift,
         }
     }
 }
@@ -797,16 +830,14 @@ struct PaintSource<'a> {
     solid: &'a RasterColor,
     /// The separator of colours not given as ink.
     separator: &'a Separator,
-    /// The transfer function the pipe applies to the pattern's colours.
-    pipe_transfer: Option<&'a Transfer>,
 }
 
 impl<'a> PaintSource<'a> {
     /// The source of a paint of `tiled`, or else of `solid`, on a canvas of
     /// `kind`.  `solid` is already mapped through the transfer function on
     /// every canvas.  `transfer` applies to the pattern's colours only:
-    /// the pipe takes its tables on an RGB canvas, the pattern applies it
-    /// before conversion on an ink canvas; a tile of ink maps its ink.
+    /// in sRGB on an RGB canvas, before conversion on an ink canvas; a tile
+    /// of ink maps its ink.
     /// `separator` converts colours not given as ink on an ink canvas.
     fn new(
         kind: CanvasKind,
@@ -827,18 +858,6 @@ impl<'a> PaintSource<'a> {
             }),
             solid,
             separator,
-            pipe_transfer: tiled.and_then(|_| CanvasPattern::pipe_transfer(kind, transfer)),
-        }
-    }
-
-    /// The pipe of `paint` for the source.
-    const fn pipe<'p>(&self, paint: &'p PaintParams) -> CanvasPipe<'p>
-    where
-        'a: 'p,
-    {
-        CanvasPipe {
-            paint,
-            transfer: self.pipe_transfer,
         }
     }
 

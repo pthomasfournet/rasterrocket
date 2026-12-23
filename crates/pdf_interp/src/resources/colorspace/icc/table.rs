@@ -1,4 +1,4 @@
-//! The conversion of a three- or four-channel profile's device → PCS
+//! The conversion of a one-, three- or four-channel profile's device → PCS
 //! table to a working space, tabulated over the device cube.
 //!
 //! Each node of a grid over the device cube holds the working-space value
@@ -27,7 +27,10 @@
 //! table at a fixed set of device values converts ([`probe_error`]): a
 //! curve that flattens, as a gamma curve does near 0, leaves the cells of
 //! the shaped grid wide in the device values it spans.  A three-channel
-//! grid stays over the device cube.
+//! grid stays over the device cube.  A one-channel grid has [`GRAY_SPAN`]
+//! cells whatever its CLUT, so that every 8-bit value is a node, converted
+//! as the table converts it, and every 16-bit value lies within eight
+//! levels of one.
 
 use moxcms::{ColorProfile, DataColorSpace, RenderingIntent};
 
@@ -37,7 +40,11 @@ use crate::pcs::grid::{GridTable, NodeRange};
 use crate::pcs::lut::{Direction, ProfileLut, lab_encoding};
 use crate::resources::icc_shaper::{Mat3, mat_inverse, srgb_decode, srgb_encode_extended};
 
-/// The number of cells along each device axis a grid of `n` channels
+/// The number of cells of a one-channel grid: sixteen between successive
+/// 8-bit values, `257 · v` the node `16 · v`.
+const GRAY_SPAN: u32 = 255 * 16;
+
+/// The number of cells along each device axis a grid of `n ≥ 3` channels
 /// approaches: 32 for three, 16 for four, whose grid of 17⁴ nodes is 2.3
 /// times the 33³ of three.
 const fn target_span(n: usize) -> u32 {
@@ -94,16 +101,19 @@ impl PcsAdjustment {
 /// The conversion of `profile`'s device values to `space` through its
 /// device → PCS table under `intent` ([`crate::pcs::lut::table_of`]),
 /// adjusted by `adjustment`; `None` when the profile's device space is not
-/// of `N` channels, is a PCS, or the table is missing or malformed.
+/// of `N` channels, or the table is missing or malformed.
 pub(super) fn tabulate<const N: usize>(
     profile: &ColorProfile,
     intent: RenderingIntent,
     adjustment: PcsAdjustment,
     space: WorkingSpace,
 ) -> Option<GridTable<N>> {
-    use DataColorSpace::{Cmy, Cmyk, Color3, Color4, Hls, Hsv, Luv, Rgb, YCbr, Yxy};
+    use DataColorSpace::{
+        Cmy, Cmyk, Color3, Color4, Gray, Hls, Hsv, Lab, Luv, Rgb, Xyz, YCbr, Yxy,
+    };
     let channels = match profile.color_space {
-        Rgb | Cmy | Hsv | Hls | YCbr | Yxy | Luv | Color3 => 3,
+        Gray => 1,
+        Rgb | Cmy | Hsv | Hls | YCbr | Yxy | Luv | Lab | Xyz | Color3 => 3,
         Cmyk | Color4 => 4,
         _ => 0,
     };
@@ -120,7 +130,11 @@ pub(super) fn tabulate<const N: usize>(
     let grid = |shaper: Option<[&[f64]; N]>| {
         let shaped = shaper.is_some();
         GridTable::tabulate_shaped(
-            spans::<N>(lut.clut_grid()),
+            if N == 1 {
+                [GRAY_SPAN; N]
+            } else {
+                spans::<N>(lut.clut_grid())
+            },
             shaper,
             NodeRange::Extended,
             3,

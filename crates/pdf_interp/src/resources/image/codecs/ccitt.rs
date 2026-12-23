@@ -2,9 +2,9 @@
 
 use pdf::Object;
 
-use crate::resources::dict_ext::DictExt;
 use crate::resources::image::Bilevel;
 use crate::resources::image::colorspace::{Layout, Samples};
+use crate::resources::image::error::{Codec, DecodeError};
 
 // ── CCITTFaxDecode ─────────────────────────────────────────────────────────────
 
@@ -26,28 +26,31 @@ use crate::resources::image::colorspace::{Layout, Samples};
 ///
 /// The output is `width × height` bilevel samples, `0x00` black and `0xFF`
 /// white (swapped under `BlackIs1`).  A stream that ends early or fails
-/// part-way keeps its decoded rows and pads the rest white; one that yields
-/// no row at all returns `None`.
+/// part-way keeps its decoded rows and pads the rest white.
+///
+/// # Errors
+/// The decoder's error for a stream that yields no row at all, and
+/// [`DecodeError::Allocation`] when the image cannot be allocated.
 pub(in crate::resources::image) fn decode_ccitt(
     data: &[u8],
     width: u32,
     height: u32,
     is_mask: bool,
     parms: Option<&Object>,
-) -> Option<Samples> {
+) -> Result<Samples, DecodeError> {
     use hayro_ccitt::{DecodeSettings, DecoderContext, EncodingMode};
 
     let parms_dict = parms.and_then(|o| o.as_dict());
-    let flag =
-        |key: &[u8], default: bool| parms_dict.and_then(|d| d.get_bool(key)).unwrap_or(default);
+    let value = |key: &[u8]| parms_dict.and_then(|d| d.get(key));
+    let flag = |key: &[u8], default: bool| value(key).and_then(Object::as_bool).unwrap_or(default);
     let positive = |key: &[u8]| {
-        parms_dict
-            .and_then(|d| d.get_i64(key))
+        value(key)
+            .and_then(Object::as_i64)
             .and_then(|v| u32::try_from(v).ok())
             .filter(|&v| v > 0)
     };
 
-    let k = parms_dict.and_then(|d| d.get_i64(b"K")).unwrap_or(0);
+    let k = value(b"K").and_then(Object::as_i64).unwrap_or(0);
     let encoding = match k.cmp(&0) {
         std::cmp::Ordering::Less => EncodingMode::Group4,
         std::cmp::Ordering::Equal => EncodingMode::Group3_1D,
@@ -69,10 +72,11 @@ pub(in crate::resources::image) fn decode_ccitt(
         settings.end_of_line = flag(b"EndOfLine", false);
         settings.rows_are_byte_aligned = aligned;
         settings.encoding = encoding;
-        let mut collector = HayroCcittCollector::new(width, height, columns, white)?;
+        let mut collector = HayroCcittCollector::new(width, height, columns, white)
+            .ok_or(DecodeError::Allocation)?;
         let mut ctx = DecoderContext::new(settings);
         let result = hayro_ccitt::decode(data, &mut collector, &mut ctx);
-        Some((collector, result))
+        Ok((collector, result))
     };
 
     // Group 4 streams that declare `EncodedByteAlign` exist both aligned and
@@ -94,8 +98,10 @@ pub(in crate::resources::image) fn decode_ccitt(
 
     if let Err(e) = result {
         if collector.rows_decoded() == 0 {
-            log::warn!("image: CCITTFaxDecode ({encoding:?}) failed: {e}");
-            return None;
+            return Err(DecodeError::codec(
+                Codec::Ccitt,
+                format!("{encoding:?}: {e}"),
+            ));
         }
         log::warn!(
             "image: CCITTFaxDecode ({encoding:?}) error after {}/{height} rows: {e}",
@@ -119,7 +125,7 @@ pub(in crate::resources::image) fn decode_ccitt(
             "CCITTFaxDecode: {rows_decoded} of {height} rows decoded; the rest are white"
         ));
     }
-    Some(samples)
+    Ok(samples)
 }
 
 /// [`hayro_ccitt::Decoder`] that sets the bits of each row's black runs in
@@ -263,6 +269,7 @@ mod tests {
         // Read unaligned, the fill bits are decoded as codes.
         let unaligned = ccitt_parms(&[(b"K", 0)], &[]);
         let misread = decode_ccitt(&pack_bits(&stream), 8, 2, false, Some(&unaligned))
+            .ok()
             .and_then(|img| img.data.as_cpu().map(<[u8]>::to_vec));
         assert_ne!(misread.as_deref(), Some(&TWO_ROWS[..]));
     }

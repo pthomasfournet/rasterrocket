@@ -18,6 +18,10 @@ use gpu::nvjpeg::NvJpegDecoder;
 /// Outcome of [`resolve_image`](super::resolve_image): distinguishes a
 /// genuine decode failure from a legitimately-absent resource so callers can
 /// surface errors rather than silently rendering a blank region.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "returned once per image resolve and matched at once, never stored in bulk"
+)]
 pub enum ImageResolution {
     /// Image decoded successfully.
     Ok(DecodedImage),
@@ -41,6 +45,8 @@ pub struct DecodedImage {
     /// The stream's `/Width`: the source pixel count across, whatever
     /// resolution `image` was decoded at.
     pub source_width: u32,
+    /// The stream's `/Height`, whatever resolution `image` was decoded at.
+    pub source_height: u32,
     /// `/Interpolate`: the image asks to be interpolated when magnified
     /// (PDF 32000-1 §8.9.5.3).
     pub interpolate: bool,
@@ -145,6 +151,29 @@ impl ImageColorSpace {
             Self::Rgb => 3,
         }
     }
+}
+
+/// How far the decode of a `DCTDecode` (JPEG) image may depart from the
+/// exact one to save work.
+///
+/// Only [`Exact`](Self::Exact) decodes every JPEG to the samples its
+/// frame codes; [`Scaled`](Self::Scaled) changes pixels, and the device
+/// JPEG decoders ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum JpegDraft {
+    /// Every JPEG is decoded in full.
+    #[default]
+    Exact,
+    /// A JPEG drawn at most 1/2, 1/4 or 1/8 of its size along both axes
+    /// is decoded at that fraction of its size, when its frame has the
+    /// dictionary's dimensions, both multiples of the denominator, and a
+    /// sampling layout the decoder reduces (not 4:2:2 or 4:4:0 colour).
+    /// Each sample is the mean of the square of samples it stands for,
+    /// computed from the frame's coefficients; subsampled chroma is not
+    /// up-sampled first.  An image with a colour-key mask or a matte is
+    /// decoded in full.
+    Scaled,
 }
 
 /// The compression filter used to store an image in the PDF stream.
@@ -452,6 +481,8 @@ pub struct ImageDecodeCtx<'a> {
     /// ([`ImageData::Cpu16`]); every other stream decodes to 8-bit samples
     /// at either depth.
     pub depth: color::SampleDepth,
+    /// How far a JPEG's decode may depart from the exact one.
+    pub jpeg_draft: JpegDraft,
 }
 
 impl<'a> ImageDecodeCtx<'a> {
@@ -478,6 +509,7 @@ impl<'a> ImageDecodeCtx<'a> {
             keep_tints: KeptTints::None,
             target: crate::ColourTarget::SRGB,
             depth: color::SampleDepth::Eight,
+            jpeg_draft: JpegDraft::Exact,
         }
     }
 }

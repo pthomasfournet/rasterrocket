@@ -170,6 +170,17 @@ impl<'doc> PageResources<'doc> {
         }
     }
 
+    /// This set under an identity no earlier set holds: for a set built
+    /// over a dictionary, what [`Self::with_resources`] builds again over
+    /// the same dictionary.
+    #[must_use]
+    pub fn rebuilt(&self) -> Self {
+        Self {
+            identity: ResourceIdentity::synthetic(),
+            ..self.inherited()
+        }
+    }
+
     /// Construct a [`PageResources`] over the resource dictionary
     /// `resources` itself, such as an interactive form's default resources
     /// (`/AcroForm /DR`), rather than over an object's `/Resources` entry.
@@ -183,7 +194,7 @@ impl<'doc> PageResources<'doc> {
                     .get(category.key())
                     .and_then(|o| resolve_dict(self.doc, o))
                     .filter(|d| !d.is_empty())
-                    .map(Arc::new),
+                    .map(|d| Arc::new(d.into_owned())),
             )
         });
         let color_space_source = resources
@@ -245,6 +256,22 @@ impl<'doc> PageResources<'doc> {
                     .map(Arc::new)
             })
             .as_deref()
+    }
+
+    /// The resources in effect as one dictionary: each category
+    /// sub-dictionary that [`Self::resource_subdict`] finds, under its
+    /// key.  A reader that walks resources whole (rather than looking one
+    /// name up) reads this, so it inherits each category as the renderer
+    /// does.
+    #[must_use]
+    pub(crate) fn effective_dictionary(&self) -> Dictionary {
+        let mut resources = Dictionary::new();
+        for category in Category::ALL {
+            if let Some(sub) = self.resource_subdict(category) {
+                resources.set(category.key(), Object::Dictionary(sub.clone()));
+            }
+        }
+        resources
     }
 
     /// The identity of the font dictionary the named resource (e.g. `b"F1"`)

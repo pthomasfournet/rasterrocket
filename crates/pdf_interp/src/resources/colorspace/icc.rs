@@ -1,46 +1,55 @@
 //! Colour-value conversion through an ICC profile stream (PDF §8.6.5.5).
 //!
-//! A profile stream is parsed once per document into an [`IccProfile`],
-//! which compiles an [`IccConversion`] per device-to-PCS model its
+//! A profile stream's content is parsed once per document into an
+//! [`IccProfile`], shared by every stream of equal content and component
+//! count, which compiles an [`IccConversion`] per device-to-PCS model its
 //! rendering intents select (ISO 32000-1 §8.6.5.8): the `AToB0`, `AToB1`
 //! or `AToB2` table of the intent (ICC.1:2022 §8.10.2, `AToB0` standing in
 //! for a table the profile lacks), or, in a profile without such tables,
 //! its matrix/TRC model.  Each model compiles, per working space, at most
-//! once in each form (media-relative, ICC-absolute, black-point
-//! compensated); intents that select the same model share one conversion.
+//! once media-relative and once ICC-absolute, and once black-point
+//! compensated per source black its intents detect; intents that select
+//! the same model, and under compensation the same black, share one
+//! conversion.  Perceptual and saturation conversions are compensated
+//! whether or not compensation is on, the working space being a version 4
+//! profile ([`crate::pcs::black::compensates`]).
 //!
 //! A gray or RGB matrix/TRC model compiles into the shared shaper tables of
 //! `super::super::icc_shaper` for sRGB; for the wide space an RGB one
 //! compiles into a 16-bit [`LinearRgb`] through the composite of
 //! [`crate::working_space::wide_composite`], and a gray one, whose colours
 //! are neutral, into the sRGB shaper, a neutral having the same value in
-//! both spaces.  The device → PCS table of a three- or four-channel
-//! profile compiles into a grid over the device cube evaluated in floating
-//! point and interpolated in the simplices of its cells (see [`table`]),
-//! which serves both depths.  Any other 3- or 4-channel conversion (an
-//! RGB matrix/TRC model in a form the shaper does not take, a table the
-//! evaluator declines) compiles into a `moxcms` 8-bit
-//! transform to the working space, beside which a 16-bit transform is
-//! created on first use by a 16-bit render; ICC-absolute colorimetry there
-//! scales the PCS by the source's media white (see [`crate::pcs`]), folded
-//! into the working-space destination's colorants.  A profile that admits neither
-//! compiles to its `/Alternate` space when that space takes the same
-//! number of components (§8.6.5.5, Table 66).  Converting a colour value
-//! is then a table lookup, one transform call, or a conversion in the
-//! alternate space.
+//! both spaces.  Every form stays within the model: ICC-absolute
+//! colorimetry scales the PCS by the source's media white (see
+//! [`crate::pcs`]), which folds into an RGB profile's colorants (a gray
+//! one's into the colorants of an RGB shaper, its tint not neutral), and
+//! black-point compensation maps the PCS by the affine map taking the
+//! source black to the PCS origin, which, the colorant matrix being
+//! linear, is an affine map of each channel's linear value
+//! ([`compensation_maps`]).  The device → PCS table of a one-, three- or
+//! four-channel profile (the three of an RGB, Lab, XYZ or other
+//! three-component space) compiles into a grid over the device cube
+//! evaluated in floating point and interpolated in the simplices of its
+//! cells (see [`table`]), which serves both depths.  A profile whose model
+//! does not evaluate compiles to its `/Alternate` space when that space
+//! takes the same number of components (§8.6.5.5, Table 66), a conversion
+//! held per stream ([`IccStream`]), since streams of one content may name
+//! different alternates.  Converting a colour value is then a table
+//! lookup, a grid interpolation, or a conversion in the alternate space.
 
 use std::sync::{Arc, OnceLock};
 
 use color::Sample;
 #[cfg(feature = "gpu-icc")]
 use color::grid::CmykGrid;
-use moxcms::{
-    ColorProfile, Layout, Transform8BitExecutor, Transform16BitExecutor, TransformOptions,
-};
-use pdf::{Document, ObjectId};
+use moxcms::{ColorProfile, Transform8BitExecutor, Transform16BitExecutor};
+use pdf::{ContentKey, Derived, Document, ObjectId};
 
 use super::ColorSpace;
-use crate::resources::icc_shaper::{ProfileConversion, eval_trc, fetch_profile_bytes};
+use crate::pcs::model::colorant_matrix;
+use crate::resources::icc_shaper::{
+    ChannelMap, IDENTITY_MAPS, ProfileConversion, fetch_profile_bytes, mapped_trc, mat_inverse,
+};
 use crate::working_space::{LinearRgb, wide_composite};
 use crate::{ColourIntent, ColourTarget, RenderingIntent, WorkingSpace};
 
@@ -101,35 +110,36 @@ impl Model {
             Self::AToB2 => moxcms::RenderingIntent::Saturation,
         }
     }
-
-    /// The converter intent that evaluates the model.  The matrix/TRC
-    /// model is intent-independent and evaluates under the converter's
-    /// default intent.
-    const fn cms(self) -> moxcms::RenderingIntent {
-        match self {
-            Self::Matrix | Self::AToB0 => moxcms::RenderingIntent::Perceptual,
-            Self::AToB1 => moxcms::RenderingIntent::RelativeColorimetric,
-            Self::AToB2 => moxcms::RenderingIntent::Saturation,
-        }
-    }
 }
 
 /// The forms in which an [`IccProfile`] compiles each [`Model`]: plain,
 /// ICC-absolute, and with black-point compensation.  The conversion of
-/// model `m` in form `f` to working space `w` is held in slot
-/// `(w · FORMS + f) · MODELS + m`.
+/// model `m` in a plain or ICC-absolute form `f` to working space `w` is
+/// held in slot `(w · FORMS + f) · MODELS + m`; the compensated conversion
+/// of the model and source black of intent `i`, in slot
+/// `(w · FORMS + f) · MODELS + i.index()`, `i` the first intent of equal
+/// model and black.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Form {
     /// Media-relative, the model's PCS converted as it is.
     Plain = 0,
     /// ICC-absolute: the PCS scaled by the media white.
     Absolute = 1,
-    /// Media-relative with the model's black point mapped to sRGB black.
+    /// Media-relative with the source black of the intent mapped to the
+    /// working space's black, the PCS origin.
     Compensated = 2,
 }
 
-/// Number of models.
+/// Number of models, equal to the number of rendering intents, which
+/// index the compensated slots.
 const MODELS: usize = 4;
+
+const _: () = assert!(MODELS == RenderingIntent::ALL.len());
+
+/// Whether the working spaces are version 4 profiles, whose perceptual and
+/// saturation conversions into them compensate the source black
+/// ([`crate::pcs::black::compensates`]).
+const WORKING_SPACE_V4: bool = true;
 
 /// Number of forms.
 const FORMS: usize = 3;
@@ -160,12 +170,71 @@ pub(crate) struct IccProfile {
     absolute: Option<[f64; 3]>,
     /// The model each intent selects, by [`RenderingIntent::index`].
     models: [Model; 4],
-    /// The black-point luminance of each model as a conversion source (see
-    /// [`crate::pcs::black::source_black`]), detected on first use.
-    blacks: [OnceLock<f64>; MODELS],
-    /// The conversion of each slot, compiled on first use; `None` when
-    /// neither the profile nor the `/Alternate` space converts.
+    /// Whether the profile defines a source black under each intent (see
+    /// [`crate::pcs::black::defines_source_black`]), by
+    /// [`RenderingIntent::index`]; an intent without one is not
+    /// compensated.
+    blacks_defined: [bool; 4],
+    /// The black-point luminance of the profile as a conversion source
+    /// under each intent (see [`crate::pcs::black::source_black`]), by
+    /// [`RenderingIntent::index`], detected on first use.
+    blacks: [OnceLock<f64>; 4],
+    /// The conversion of each slot, compiled from the profile on first
+    /// use; `None` when the profile does not convert.
     conversions: [OnceLock<Option<Arc<IccConversion>>>; SLOTS],
+}
+
+impl Derived for IccProfile {
+    fn heap_bytes(&self) -> usize {
+        self.profile.as_deref().map_or(0, |p| {
+            size_of::<ColorProfile>() + crate::pcs::profile_heap_bytes(p)
+        }) + self
+            .conversions
+            .iter()
+            .filter_map(|c| c.get().cloned().flatten())
+            .map(|c| size_of::<IccConversion>() + c.heap_bytes())
+            .sum::<usize>()
+    }
+}
+
+/// One profile stream: the key of its content and of the component count
+/// it is read for, by which its [`IccProfile`] is shared, and the
+/// conversion through its `/Alternate` space to each working space, made
+/// on first use.
+struct IccStream {
+    key: ContentKey,
+    /// The component count the stream is read for: the first asked.
+    n: u8,
+    /// By [`WorkingSpace::index`]; `None` when the alternate is unusable.
+    alternates: [OnceLock<Option<Arc<IccConversion>>>; WorkingSpace::ALL.len()],
+}
+
+impl Derived for IccStream {
+    fn heap_bytes(&self) -> usize {
+        self.alternates
+            .iter()
+            .filter(|a| a.get().is_some_and(Option::is_some))
+            .count()
+            * size_of::<IccConversion>()
+    }
+}
+
+impl IccStream {
+    /// The conversion of stream `id` of `doc` through its `/Alternate`
+    /// space to `space`, made on first use.
+    fn alternate(
+        &self,
+        doc: &Document,
+        id: ObjectId,
+        space: WorkingSpace,
+    ) -> Option<Arc<IccConversion>> {
+        self.alternates[space.index()]
+            .get_or_init(|| {
+                IccConversion::alternate(doc, id, self.n)
+                    .map(|alt| Arc::new(IccConversion::Alternate(alt, space)))
+            })
+            .clone()
+    }
 }
 
 impl IccProfile {
@@ -173,8 +242,12 @@ impl IccProfile {
     /// does not parse compiles no conversion of its own.
     fn new(bytes: Option<&[u8]>, n: u8) -> Self {
         let profile = bytes.and_then(|bytes| {
-            ColorProfile::new_from_slice(bytes)
-                .map_err(|e| log::debug!("colorspace: ICC profile parse failed: {e}"))
+            crate::pcs::guard::parse(bytes)
+                .map_err(|e| {
+                    log::warn!(
+                        "colorspace: ICC profile unreadable ({e}); its alternate space is used"
+                    );
+                })
                 .ok()
         });
         let absolute = profile
@@ -185,12 +258,18 @@ impl IccProfile {
                 .as_ref()
                 .map_or(Model::Matrix, |p| Model::of(p, intent))
         });
+        let blacks_defined = RenderingIntent::ALL.map(|intent| {
+            profile
+                .as_ref()
+                .is_some_and(|p| crate::pcs::black::defines_source_black(p, intent.cms()))
+        });
         Self {
             n,
             profile: profile.map(Arc::new),
             fingerprint: bytes.map_or(0, crate::pcs::tag_fingerprint),
             absolute,
             models,
+            blacks_defined,
             blacks: Default::default(),
             conversions: Default::default(),
         }
@@ -198,30 +277,51 @@ impl IccProfile {
 
     /// The slot of the conversion to `target`: the model the rendering
     /// intent selects, ICC-absolute when the intent is and the media white
-    /// is not D50, compensated when compensation is on, the intent is not
-    /// absolute and the model's black is not the PCS origin, else plain,
-    /// into the target's working space.
+    /// is not D50; compensated when the conversion into the working space
+    /// compensates ([`crate::pcs::black::compensates_into`]: perceptual
+    /// and saturation always, relative colorimetry when compensation is
+    /// on), the profile defines a black under the intent and that black is
+    /// not the PCS origin, held under the first intent of the same model
+    /// and black; else plain, into the target's working space.
     fn slot(&self, target: ColourTarget) -> usize {
-        let intent = target.intent;
-        let model = self.models[intent.intent.index()];
-        let form = match intent.intent {
-            RenderingIntent::AbsoluteColorimetric if self.absolute.is_some() => Form::Absolute,
-            RenderingIntent::AbsoluteColorimetric => Form::Plain,
-            _ if intent.bpc && self.black(model) > BLACK_EPSILON => Form::Compensated,
-            _ => Form::Plain,
+        let intent = target.intent.intent;
+        let model = self.models[intent.index()];
+        let (form, index) = match intent {
+            RenderingIntent::AbsoluteColorimetric if self.absolute.is_some() => {
+                (Form::Absolute, model as usize)
+            }
+            RenderingIntent::AbsoluteColorimetric => (Form::Plain, model as usize),
+            _ if crate::pcs::black::compensates_into(
+                WORKING_SPACE_V4,
+                intent.cms(),
+                target.intent.bpc,
+            ) && self.blacks_defined[intent.index()]
+                && self.black(intent) > BLACK_EPSILON =>
+            {
+                let black = self.black(intent).to_bits();
+                let first = RenderingIntent::ALL
+                    .into_iter()
+                    .filter(|&i| {
+                        i != RenderingIntent::AbsoluteColorimetric && self.blacks_defined[i.index()]
+                    })
+                    .find(|&i| self.models[i.index()] == model && self.black(i).to_bits() == black)
+                    .unwrap_or(intent);
+                (Form::Compensated, first.index())
+            }
+            _ => (Form::Plain, model as usize),
         };
-        (target.space.index() * FORMS + form as usize) * MODELS + model as usize
+        (target.space.index() * FORMS + form as usize) * MODELS + index
     }
 
-    /// The black-point luminance of `model` as a conversion source,
-    /// detected on first use; 0 without a profile, or when detection fails,
-    /// which is logged.
-    fn black(&self, model: Model) -> f64 {
-        *self.blacks[model as usize].get_or_init(|| {
+    /// The black-point luminance of the profile as a conversion source
+    /// under `intent`, detected on first use; 0 without a profile, or when
+    /// detection fails, which is logged.
+    fn black(&self, intent: RenderingIntent) -> f64 {
+        *self.blacks[intent.index()].get_or_init(|| {
             let Some(profile) = &self.profile else {
                 return 0.0;
             };
-            crate::pcs::black::source_black(profile, model.intent())
+            crate::pcs::black::source_black(profile, intent.cms())
                 .map_err(|e| {
                     log::warn!(
                         "colorspace: ICC black point not found, converting without \
@@ -233,113 +333,88 @@ impl IccProfile {
     }
 
     /// The conversion of the profile's colour values to `target`,
-    /// compiled on first use; `alternate` supplies the `/Alternate` space
-    /// a profile without a conversion of its own converts through.
+    /// compiled on first use, after which `grew` runs; `alternate`
+    /// supplies the conversion of a profile without one of its own.
     fn conversion(
         &self,
         target: ColourTarget,
-        alternate: impl FnOnce() -> Option<ColorSpace>,
+        alternate: impl FnOnce() -> Option<Arc<IccConversion>>,
+        grew: impl FnOnce(),
     ) -> Option<Arc<IccConversion>> {
         let slot = self.slot(target);
-        self.conversions[slot]
+        let mut compiled = false;
+        let conversion = self.conversions[slot]
             .get_or_init(|| {
-                self.compile(slot)
-                    .or_else(|| {
-                        alternate().map(|space| IccConversion::Alternate(space, target.space))
-                    })
-                    .map(Arc::new)
+                compiled = true;
+                self.compile(slot).map(Arc::new)
             })
-            .clone()
+            .clone();
+        if compiled {
+            grew();
+        }
+        conversion.or_else(alternate)
     }
 
     /// Compile the conversion of `slot` from the profile.  `None` when
-    /// there is no profile, `n` has no layout, or the converter refuses the
-    /// transform.
+    /// there is no profile, or its model does not evaluate for `n`
+    /// components, which is logged.
     fn compile(&self, slot: usize) -> Option<IccConversion> {
         let profile = self.profile.as_ref()?;
-        let model = Model::ALL[slot % MODELS];
         let form = [Form::Plain, Form::Absolute, Form::Compensated][slot / MODELS % FORMS];
+        let (model, black) = if form == Form::Compensated {
+            let intent = RenderingIntent::ALL[slot % MODELS];
+            (self.models[intent.index()], self.black(intent))
+        } else {
+            (Model::ALL[slot % MODELS], 0.0)
+        };
         let space = WorkingSpace::ALL[slot / (MODELS * FORMS)];
-        // A three- or four-channel device → PCS table is tabulated here:
-        // the converter interpolates such a table multilinearly.
-        if model != Model::Matrix && matches!(self.n, 3 | 4) {
+        let conversion = if model == Model::Matrix {
+            match form {
+                Form::Plain => matrix_conversion(profile, self.n, space, IDENTITY_MAPS),
+                Form::Absolute => {
+                    let scale = self.absolute?;
+                    if self.n == 1 {
+                        absolute_gray(profile, scale, space)
+                    } else {
+                        let mut scaled = ColorProfile::clone(profile);
+                        crate::pcs::scale_colorants(&mut scaled, scale.map(f64::recip));
+                        matrix_conversion(&scaled, self.n, space, IDENTITY_MAPS)
+                    }
+                }
+                Form::Compensated => compensation_maps(profile, black)
+                    .and_then(|maps| matrix_conversion(profile, self.n, space, maps)),
+            }
+        } else {
             let adjustment = match form {
                 Form::Plain => PcsAdjustment::None,
                 Form::Absolute => PcsAdjustment::Absolute(self.absolute?),
-                Form::Compensated => PcsAdjustment::Compensated(self.black(model)),
+                Form::Compensated => PcsAdjustment::Compensated(black),
             };
-            let tabulated = if self.n == 3 {
-                tabulated::<3>(profile, model.intent(), adjustment, space)
-            } else {
-                tabulated::<4>(profile, model.intent(), adjustment, space)
-            };
-            if tabulated.is_some() {
-                return tabulated;
+            match self.n {
+                1 => tabulated::<1>(profile, model.intent(), adjustment, space),
+                3 => tabulated::<3>(profile, model.intent(), adjustment, space),
+                4 => tabulated::<4>(profile, model.intent(), adjustment, space),
+                _ => None,
             }
+        };
+        if conversion.is_none() {
+            log::debug!(
+                "colorspace: the ICC profile's {model:?} model does not convert {} components",
+                self.n
+            );
         }
-        let dest = match form {
-            Form::Plain => {
-                if model == Model::Matrix {
-                    let shaper = ProfileConversion::from_profile(profile);
-                    match (&shaper, self.n, space) {
-                        (ProfileConversion::Gray(_), 1, _)
-                        | (ProfileConversion::Rgb(_), 3, WorkingSpace::Srgb) => {
-                            return Some(IccConversion::Shaper(shaper));
-                        }
-                        (ProfileConversion::Rgb(_), 3, WorkingSpace::Wide) => {
-                            if let Some(wide) = wide_rgb(profile) {
-                                return Some(IccConversion::Wide(wide));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                space.profile()
-            }
-            Form::Absolute => {
-                let scale = self.absolute?;
-                if model == Model::Matrix
-                    && self.n == 1
-                    && let Some(gray) = absolute_gray(profile, scale, space)
-                {
-                    return Some(gray);
-                }
-                crate::pcs::scaled_working(space, scale)
-            }
-            Form::Compensated => crate::pcs::black::compensating(space, self.black(model)),
-        };
-        let layout = layout(self.n)?;
-        // Floating-point table evaluation: the fixed-point one misses by up
-        // to two levels at 8 bits in the shadows, which compensation
-        // stretches.
-        let options = TransformOptions {
-            rendering_intent: model.cms(),
-            prefer_fixed_point: false,
-            ..TransformOptions::default()
-        };
-        let xform = profile
-            .create_transform_8bit(layout, &dest, Layout::Rgb, options)
-            .map_err(|e| log::debug!("colorspace: ICC transform creation failed: {e}"))
-            .ok()?;
-        Some(IccConversion::Transform {
-            n: self.n,
-            xform,
-            recipe: Some(Box::new(Recipe {
-                profile: Arc::clone(profile),
-                dest,
-                options,
-            })),
-            xform16: OnceLock::new(),
-            #[cfg(feature = "gpu-icc")]
-            device: DeviceGrid::default(),
-        })
+        conversion
     }
 
     /// Whether the profile's colour values convert as those of the device
     /// space of the same component count under every intent: one
     /// conversion serves every intent, with compensation on or off, and it
     /// is device-equivalent (see [`IccConversion::is_device_equivalent`]).
-    fn is_device_equivalent(&self, alternate: impl FnOnce() -> Option<ColorSpace>) -> bool {
+    fn is_device_equivalent(
+        &self,
+        alternate: impl FnOnce() -> Option<Arc<IccConversion>>,
+        grew: impl FnOnce(),
+    ) -> bool {
         let first = ColourIntent::INITIAL;
         let first = ColourTarget::new(first, WorkingSpace::Srgb);
         let one = RenderingIntent::ALL.iter().all(|&intent| {
@@ -351,7 +426,7 @@ impl IccProfile {
             })
         });
         one && self
-            .conversion(first, alternate)
+            .conversion(first, alternate, grew)
             .is_some_and(|conv| conv.is_device_equivalent())
     }
 }
@@ -366,6 +441,7 @@ fn tabulated<const N: usize>(
     space: WorkingSpace,
 ) -> Option<IccConversion> {
     let grid = Arc::new(table::tabulate::<N>(profile, intent, adjustment, space)?);
+    let bytes = grid.heap_bytes();
     let xform16: Arc<Transform16BitExecutor> = grid.clone();
     #[cfg(feature = "gpu-icc")]
     let device = DeviceGrid {
@@ -377,17 +453,61 @@ fn tabulated<const N: usize>(
     Some(IccConversion::Transform {
         n: u8::try_from(N).ok()?,
         xform: grid,
-        recipe: None,
-        xform16: OnceLock::from(Some(xform16)),
+        bytes,
+        xform16,
         #[cfg(feature = "gpu-icc")]
         device,
     })
 }
 
+/// The conversion of the gray (`n = 1`) or RGB (`n = 3`) matrix/TRC
+/// `profile` to `space`, each channel's linear value mapped by its entry
+/// of `maps`: a shaper, or for an RGB profile to the wide space a
+/// [`LinearRgb`].  `None` for a profile of another component count, or
+/// one whose tags do not evaluate.
+fn matrix_conversion(
+    profile: &ColorProfile,
+    n: u8,
+    space: WorkingSpace,
+    maps: [ChannelMap; 3],
+) -> Option<IccConversion> {
+    let shaper = ProfileConversion::from_profile_mapped(profile, maps);
+    match (&shaper, n, space) {
+        (ProfileConversion::Gray(_), 1, _) | (ProfileConversion::Rgb(_), 3, WorkingSpace::Srgb) => {
+            Some(IccConversion::Shaper(shaper))
+        }
+        (ProfileConversion::Rgb(_), 3, WorkingSpace::Wide) => {
+            wide_rgb(profile, maps).map(IccConversion::Wide)
+        }
+        _ => None,
+    }
+}
+
+/// The channel maps of black-point compensation of the matrix/TRC
+/// `profile` whose black is the neutral `k · D50`, which realise the PCS
+/// map `X ↦ (X − k · D50) / (1 − k)` of [`table::PcsAdjustment`].  A gray
+/// profile's PCS is `TRC(v) · D50`, so its linear value maps by
+/// `l ↦ (l − k) / (1 − k)`; an RGB profile's is `M · l`, `M` its colorant
+/// matrix, so channel `c` maps by `l ↦ (l − k · o_c) / (1 − k)` with
+/// `o = M⁻¹ · D50`.  `None` for an RGB profile whose colorant matrix is
+/// singular.
+fn compensation_maps(profile: &ColorProfile, k: f64) -> Option<[ChannelMap; 3]> {
+    let scale = 1.0 / (1.0 - k);
+    if profile.color_space == moxcms::DataColorSpace::Gray {
+        return Some([[scale, -k * scale]; 3]);
+    }
+    let inverse = mat_inverse(&colorant_matrix(profile))?;
+    let d50 = crate::pcs::D50;
+    Some(inverse.map(|row| {
+        let o = row[2].mul_add(d50[2], row[0].mul_add(d50[0], row[1] * d50[1]));
+        [scale, -k * o * scale]
+    }))
+}
+
 /// The ICC-absolute conversion to `space` of the gray matrix/TRC
 /// `profile`, whose PCS scale is `scale` (`D50 / w`): the RGB matrix/TRC
 /// profile with the gray tone curve on every channel and the colorants of
-/// `space` scaled by `w / D50`, which maps the gray `v` on every channel to
+/// the sRGB working space scaled by `w / D50`, which maps the gray `v` on every channel to
 /// the absolute PCS `w · TRC(v)` of `v`.  `None` for a profile that is not
 /// a gray TRC one.
 fn absolute_gray(
@@ -399,8 +519,7 @@ fn absolute_gray(
         .gray_trc
         .as_ref()
         .filter(|_| profile.pcs == moxcms::DataColorSpace::Xyz)?;
-    let mut rgb = ColorProfile::new_srgb();
-    rgb.cicp = None;
+    let mut rgb = WorkingSpace::Srgb.profile();
     rgb.red_trc = Some(trc.clone());
     rgb.green_trc = Some(trc.clone());
     rgb.blue_trc = Some(trc.clone());
@@ -411,32 +530,29 @@ fn absolute_gray(
             matches!(conversion, ProfileConversion::Rgb(_))
                 .then_some(IccConversion::GrayAbsolute(conversion))
         }
-        WorkingSpace::Wide => wide_rgb(&rgb).map(IccConversion::WideGray),
+        WorkingSpace::Wide => wide_rgb(&rgb, IDENTITY_MAPS).map(IccConversion::WideGray),
     }
 }
 
 /// The 16-bit conversion to the wide space of the RGB matrix/TRC
-/// `profile`: each tone curve tabulated at every 16-bit level, then the
-/// composite of [`wide_composite`].  `None` when a tag is missing, the
-/// colorant matrix is singular or a curve does not evaluate.
-fn wide_rgb(profile: &ColorProfile) -> Option<Arc<LinearRgb>> {
+/// `profile`: each tone curve tabulated at every 16-bit level, its linear
+/// value mapped by its entry of `maps`, then the composite of
+/// [`wide_composite`].  `None` when a tag is missing, the colorant matrix
+/// is singular or a curve does not evaluate.
+fn wide_rgb(profile: &ColorProfile, maps: [ChannelMap; 3]) -> Option<Arc<LinearRgb>> {
     let trcs = [&profile.red_trc, &profile.green_trc, &profile.blue_trc];
-    let column = |c: &moxcms::Xyzd| [c.x, c.y, c.z];
-    let cols = [
-        column(&profile.red_colorant),
-        column(&profile.green_colorant),
-        column(&profile.blue_colorant),
-    ];
-    let colorants = [0, 1, 2].map(|r| [cols[0][r], cols[1][r], cols[2][r]]);
+    let colorants = colorant_matrix(profile);
     // A singular colorant matrix covers the all-zero default of absent tags.
-    crate::resources::icc_shaper::mat_inverse(&colorants).map(drop)?;
+    mat_inverse(&colorants).map(drop)?;
     let mut tables: Vec<Arc<[f32]>> = Vec::with_capacity(3);
     for (i, trc) in trcs.iter().enumerate() {
         let trc = trc.as_ref()?;
-        let shared = (0..i).find(|&j| trcs[j].as_ref() == Some(trc));
+        let shared = (0..i).find(|&j| {
+            trcs[j].as_ref() == Some(trc) && maps[j].map(f64::to_bits) == maps[i].map(f64::to_bits)
+        });
         let table = match shared {
             Some(j) => Arc::clone(&tables[j]),
-            None => LinearRgb::table(|x| eval_trc(trc, x))?,
+            None => LinearRgb::table(|x| mapped_trc(trc, maps[i], x))?,
         };
         tables.push(table);
     }
@@ -445,26 +561,6 @@ fn wide_rgb(profile: &ColorProfile) -> Option<Arc<LinearRgb>> {
         linear,
         &wide_composite(&colorants),
     )))
-}
-
-/// The source layout of `n`-channel colour values.
-const fn layout(n: u8) -> Option<Layout> {
-    match n {
-        1 => Some(Layout::Gray),
-        3 => Some(Layout::Rgb),
-        4 => Some(Layout::Rgba),
-        _ => None,
-    }
-}
-
-/// A converter transform of a source profile to a working space.
-pub(crate) struct Recipe {
-    /// The source profile.
-    profile: Arc<ColorProfile>,
-    /// The destination profile, the working space.
-    dest: ColorProfile,
-    /// The transform's options.
-    options: TransformOptions,
 }
 
 /// The grid of a tabulated four-channel conversion and its [`CmykGrid`],
@@ -496,18 +592,16 @@ pub(crate) enum IccConversion {
     /// whatever the media white, so the tint of that white is carried by
     /// the colorants of this shaper instead.
     GrayAbsolute(ProfileConversion),
-    /// Any other profile with `n` of 1, 3 or 4: an 8-bit transform whose
-    /// source pixel holds `n` channels, and its 16-bit counterpart.
+    /// A tabulated device → PCS table of `n` channels (1, 3 or 4): the
+    /// grid, as an 8-bit executor whose source pixel holds `n` channels
+    /// and as its 16-bit counterpart.
     Transform {
         n: u8,
         xform: Arc<Transform8BitExecutor>,
-        /// The converter transform both executors are, from which the
-        /// 16-bit one is created; `None` for a tabulated conversion, whose
-        /// 16-bit executor is given at compilation.
-        recipe: Option<Box<Recipe>>,
-        /// The 16-bit transform, given or created on first use from
-        /// `recipe`; `None` when moxcms refuses it.
-        xform16: OnceLock<Option<Arc<Transform16BitExecutor>>>,
+        /// Bytes the grid holds on the heap.
+        bytes: usize,
+        /// The grid as the 16-bit executor.
+        xform16: Arc<Transform16BitExecutor>,
         /// The grid of a tabulated four-channel conversion, for the
         /// device conversion (see [`Self::cmyk_grid`]).
         #[cfg(feature = "gpu-icc")]
@@ -530,14 +624,23 @@ impl IccConversion {
         n: u8,
         target: ColourTarget,
     ) -> Option<Arc<Self>> {
-        Self::profile(doc, id, n)?.conversion(target, || Self::alternate(doc, id, n))
+        let (stream, profile) = Self::profile(doc, id, n)?;
+        profile.conversion(
+            target,
+            || stream.alternate(doc, id, target.space),
+            || doc.reweigh_from_content(stream.key, &profile),
+        )
     }
 
     /// Whether profile stream `id` converts `n`-component values as the
     /// device space of `n` components does under every intent.
     pub(super) fn is_device_equivalent_stream(doc: &Document, id: ObjectId, n: u8) -> bool {
-        Self::profile(doc, id, n)
-            .is_some_and(|p| p.is_device_equivalent(|| Self::alternate(doc, id, n)))
+        Self::profile(doc, id, n).is_some_and(|(stream, profile)| {
+            profile.is_device_equivalent(
+                || stream.alternate(doc, id, WorkingSpace::Srgb),
+                || doc.reweigh_from_content(stream.key, &profile),
+            )
+        })
     }
 
     /// Whether profile stream `id` converts `n`-component values through
@@ -551,7 +654,7 @@ impl IccConversion {
         b: ColourIntent,
     ) -> bool {
         let srgb = |intent| ColourTarget::new(intent, WorkingSpace::Srgb);
-        Self::profile(doc, id, n).is_none_or(|p| p.slot(srgb(a)) == p.slot(srgb(b)))
+        Self::profile(doc, id, n).is_none_or(|(_, p)| p.slot(srgb(a)) == p.slot(srgb(b)))
     }
 
     /// The profile of stream `id` for `n`-component values, parsed, and its
@@ -562,15 +665,35 @@ impl IccConversion {
         id: ObjectId,
         n: u8,
     ) -> Option<(Arc<ColorProfile>, u64)> {
-        let profile = Self::profile(doc, id, n)?;
+        let (_, profile) = Self::profile(doc, id, n)?;
         Some((Arc::clone(profile.profile.as_ref()?), profile.fingerprint))
     }
 
-    /// The parsed profile stream `id`, shared for the lifetime of `doc`.
-    fn profile(doc: &Document, id: ObjectId, n: u8) -> Option<Arc<IccProfile>> {
-        doc.derived(id, || {
-            Some(IccProfile::new(fetch_profile_bytes(doc, id).as_deref(), n))
-        })
+    /// Profile stream `id` of `doc` and its parsed content, shared by every
+    /// stream of equal content read for the same component count: `n`,
+    /// or the count the stream was first read for.
+    fn profile(doc: &Document, id: ObjectId, n: u8) -> Option<(Arc<IccStream>, Arc<IccProfile>)> {
+        let mut fetched = None;
+        let stream = doc.derived(id, || {
+            let bytes = fetch_profile_bytes(doc, id);
+            let key = bytes.as_deref().map_or_else(
+                || ContentKey::of(&[&[n]]),
+                |bytes| ContentKey::of(&[&[n], bytes]),
+            );
+            fetched = Some(bytes);
+            Some(IccStream {
+                key,
+                n,
+                alternates: Default::default(),
+            })
+        })?;
+        let profile = doc.derived_from_content(stream.key, || {
+            let bytes = fetched
+                .take()
+                .unwrap_or_else(|| fetch_profile_bytes(doc, id));
+            Some(IccProfile::new(bytes.as_deref(), stream.n))
+        })?;
+        Some((stream, profile))
     }
 
     /// The `/Alternate` space of profile stream `id` when it is a device,
@@ -600,7 +723,7 @@ impl IccConversion {
     /// Compile profile `bytes` for `n`-component values to `target`
     /// without consulting a cache.
     pub(crate) fn compile(bytes: &[u8], n: u8, target: ColourTarget) -> Option<Arc<Self>> {
-        IccProfile::new(Some(bytes), n).conversion(target, || None)
+        IccProfile::new(Some(bytes), n).conversion(target, || None, || ())
     }
 
     /// The [`CmykGrid`] of a tabulated four-channel conversion, made on
@@ -624,10 +747,36 @@ impl IccConversion {
         grid.get_or_init(|| table.cmyk_grid().map(Arc::new)).clone()
     }
 
+    /// Bytes the conversion holds on the heap, beside the parsed profile
+    /// of a converter transform's recipe, which the profile counts.
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Shaper(c) | Self::GrayAbsolute(c) => c.heap_bytes(),
+            Self::Wide(l) | Self::WideGray(l) => size_of::<LinearRgb>() + l.heap_bytes(),
+            Self::Transform {
+                bytes,
+                #[cfg(feature = "gpu-icc")]
+                device,
+                ..
+            } => {
+                #[cfg(feature = "gpu-icc")]
+                let device = device
+                    .grid
+                    .get()
+                    .and_then(Option::as_deref)
+                    .map_or(0, CmykGrid::heap_bytes);
+                #[cfg(not(feature = "gpu-icc"))]
+                let device = 0;
+                bytes + device
+            }
+            Self::Alternate(..) => 0,
+        }
+    }
+
     /// Whether this conversion yields the device conversion of the same
     /// component count: a shaper profile equal to sRGB at 8 bits, or a
     /// device `/Alternate` space.
-    pub(super) const fn is_device_equivalent(&self) -> bool {
+    pub(crate) const fn is_device_equivalent(&self) -> bool {
         matches!(
             self,
             Self::Shaper(ProfileConversion::Gray(None) | ProfileConversion::Rgb(None))
@@ -691,63 +840,32 @@ impl IccConversion {
                 [v] => Some(wide.convert([u16::from_unit(v); 3]).map(S::from_sample)),
                 _ => None,
             },
-            Self::Transform { n, xform, .. } => {
+            Self::Transform {
+                n, xform, xform16, ..
+            } => {
                 if comps.len() != usize::from(*n) {
                     return None;
                 }
                 if S::DEPTH == color::SampleDepth::Eight {
                     return run(&**xform, comps).map(|rgb| rgb.map(S::from_u8));
                 }
-                self.xform16().map_or_else(
-                    || run(&**xform, comps).map(|rgb| rgb.map(S::from_u8)),
-                    |x| run(&**x, comps).map(|rgb| rgb.map(|v| S::from_unit(v.to_unit()))),
-                )
+                run(&**xform16, comps).map(|rgb| rgb.map(|v| S::from_unit(v.to_unit())))
             }
         }
     }
 
-    /// The 16-bit transform of a [`Self::Transform`], created on first
-    /// use; `None` for another conversion, or when moxcms refuses it, which
-    /// is logged once.
-    fn xform16(&self) -> Option<&Arc<Transform16BitExecutor>> {
-        let Self::Transform {
-            n, recipe, xform16, ..
-        } = self
-        else {
-            return None;
-        };
-        xform16
-            .get_or_init(|| {
-                let Recipe {
-                    profile,
-                    dest,
-                    options,
-                } = recipe.as_deref()?;
-                profile
-                    .create_transform_16bit(layout(*n)?, dest, Layout::Rgb, *options)
-                    .map_err(|e| {
-                        log::warn!(
-                            "colorspace: 16-bit ICC transform creation failed, \
-                             converting at 8 bits: {e}"
-                        );
-                    })
-                    .ok()
-            })
-            .as_ref()
-    }
-
-    /// [`Self::transform_pixels`] at 16 bits, through the 16-bit transform.
+    /// [`Self::transform_pixels`] at 16 bits, through the 16-bit executor.
     /// `None` for a conversion that is not a transform, a length mismatch,
-    /// or a transform that is refused or fails.
+    /// or a transform that fails.
     pub(crate) fn transform_pixels16(&self, src: &[u16], dst: &mut [u16]) -> Option<()> {
-        let Self::Transform { n, .. } = self else {
+        let Self::Transform { n, xform16, .. } = self else {
             return None;
         };
         let n = usize::from(*n);
         if !src.len().is_multiple_of(n) || dst.len() != src.len() / n * 3 {
             return None;
         }
-        self.xform16()?
+        xform16
             .transform(src, dst)
             .map_err(|e| log::debug!("colorspace: ICC transform execution failed: {e}"))
             .ok()

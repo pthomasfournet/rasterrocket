@@ -38,6 +38,7 @@ pub struct Band<'a> {
 /// [`output_profile`](crate::SessionConfig::output_profile), or the
 /// process ink of a page rendered as CMYK.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub enum BandBitmap<'a> {
     /// 8-bit RGB.
     Rgb8(&'a Bitmap<Rgb8>),
@@ -148,12 +149,16 @@ fn band_rows(session: &RasterSession, params: &RenderParams, width: u32, bytes_p
 /// the page (or region) drawn: it is the picture the bands make up.
 ///
 /// A page that fits one band is rendered as [`render_page_rgb_with`]
-/// renders it (on the GPU page device when the session has one); a page of
-/// several bands is rendered on the CPU; a session with GPU pages counts
-/// it as ineligible, `"larger than one band"`, in `DevicePageCounts` and
-/// in [`PageDiagnostics::device_page`].  Every band executes the page's
-/// whole content stream, so a page of `n` bands interprets its content `n`
-/// times.
+/// renders it (on the GPU page device when the session has one).  A page
+/// of several bands is offered whole to the session's GPU page devices,
+/// which render a page past their own limits in bands of their own: a
+/// page a device renders is handed to `sink` whole, as one band, and so
+/// held whole in memory.  A page no device renders (or every page, in a
+/// session without GPU pages) is drawn on the CPU in bands, with the
+/// device's outcome in [`PageDiagnostics::device_page`].  Every CPU band
+/// executes the page's whole content stream, so a page of `n` bands
+/// interprets its content `n` times, and once more when a device
+/// recorded it first.
 ///
 /// # Errors
 ///
@@ -188,15 +193,35 @@ pub fn render_page_bands<E>(
         return Ok(diag);
     }
     #[cfg(device_pages)]
-    let banded_off_device = session.device_pages.as_ref().map(|pages| {
-        pages.decline_banded(page_num, session.band_bytes);
-        pdf_interp::renderer::DevicePage::Ineligible(crate::device_pages::BANDED)
-    });
+    let declined = if session.device_pages.is_some() {
+        let offered = crate::render::with_page_job(
+            session,
+            (page_num, plan.page_id),
+            &plan.geom,
+            params,
+            |job, page| {
+                crate::render::render_job_on_device(job, page, &mut CanvasBuffers::default())
+            },
+        )?;
+        match offered {
+            Ok((bitmap, diag)) => {
+                sink(Band {
+                    y: 0,
+                    bitmap: BandBitmap::of(&bitmap),
+                })
+                .map_err(BandError::Sink)?;
+                return Ok(diag);
+            }
+            Err(device_page) => Some(device_page),
+        }
+    } else {
+        None
+    };
     let (diag, _) = draw_bands(session, page_num, &plan, params, false, sink)?;
     #[cfg(device_pages)]
     let diag = {
         let mut diag = diag;
-        if let Some(device_page) = banded_off_device {
+        if let Some(device_page) = declined {
             diag.device_page = device_page;
         }
         diag
@@ -280,7 +305,6 @@ fn draw_bands<E>(
     let unsupported_features = pdf_interp::page_unsupported_features(&session.doc, page_id);
     warn_unsupported(session, page_num, &unsupported_features);
     let content = page_content(session, page_id)?;
-    let ops = pdf_interp::parse_page_content(&session.doc, page_id, &content.bytes);
 
     let mut buffers = CanvasBuffers::default();
     let mut state: Option<PageState> = None;
@@ -289,15 +313,18 @@ fn draw_bands<E>(
     while y < view.height {
         let height = plan.rows.min(view.height - y);
         let band_view = view.window(view.x, view.y + y, view.width, height);
-        let job = PageJob::new(
+        let mut job = PageJob::new(
             session,
             page_num,
             page_id,
             &band_view,
-            &ops,
+            &content.bytes,
             params,
             plan.policy,
         )?;
+        // Each band continues the page state of the band above it, of the
+        // canvas the page is painted on.
+        job.gray_canvas = false;
         let mut renderer = job.renderer(std::mem::take(&mut buffers))?;
         match state.take() {
             Some(state) => renderer.adopt_page_state(state),

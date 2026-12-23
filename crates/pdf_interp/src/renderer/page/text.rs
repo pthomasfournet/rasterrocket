@@ -99,7 +99,7 @@ impl PageRenderer<'_> {
         if bytes.is_empty() {
             return;
         }
-        self.diag.has_vector_text = true;
+        self.page.diag.has_vector_text = true;
         // The end of the string shown before, replaced by this string's when
         // it is shaped and dropped otherwise.
         let tail = self.text_tail.take();
@@ -297,9 +297,8 @@ impl PageRenderer<'_> {
                 .get_or_load_showing(font, &ts.font_name, trm, bytes)
         };
         let decoded: Vec<DecodedCode> = CidEncoding::shown_codes(cid_enc, bytes).collect();
-        let drawn = drawn_by(face, cid_enc, &decoded);
         let spacing = (ts.char_spacing, ts.word_spacing);
-        let advances = code_advances(descriptor, face, &decoded, &drawn, &frame, spacing);
+        let advances = code_advances(descriptor, face, cid_enc, &decoded, &frame, spacing);
         let shaped = face.is_some_and(|f| shapes(descriptor, f));
         let fit = face.is_some_and(|f| f.substitute)
             && !descriptor.substitute.standard

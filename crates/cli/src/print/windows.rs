@@ -41,7 +41,7 @@ use windows_sys::Win32::Storage::Xps::{
 
 use super::gdi::{self, Claims, Copies, DibFormat, Orientation, Placement, Surface, Surfaces};
 use super::{Duplex, PageOut, Spool};
-use crate::args::Args;
+use crate::args::Config;
 use crate::render::RenderError;
 
 /// `dmOrientation` of an upright sheet (`DMORIENT_PORTRAIT`).
@@ -642,33 +642,30 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
-    /// The job `args` asks for, on paper `paper` when given.
-    fn of(args: &Args, paper: Option<i16>) -> Self {
+    /// The job `config` asks for, on paper `paper` when given.
+    fn of(config: &Config, paper: Option<i16>) -> Self {
         Self {
-            printer: args.printer.clone(),
-            copies: args.copies,
-            duplex: args.duplex,
-            gray: args.mono || args.luma_output(),
-            mono: args.mono,
-            title: super::job_title(args.input()),
-            print_file: args.print_file.clone(),
+            printer: config.flags.printer.clone(),
+            copies: config.flags.copies,
+            duplex: config.flags.duplex,
+            gray: config.mono() || config.luma_output(),
+            mono: config.mono(),
+            title: super::job_title(config.flags.input()),
+            print_file: config.flags.print_file.clone(),
             paper,
         }
     }
 }
 
-/// Open the printer `args` names and begin its job, on paper `paper` when
-/// given, else the queue's; record the printer's printable areas in
-/// `args`.
+/// Open the printer `config` names and begin its job, on paper `paper`
+/// when given, else the queue's.
 ///
 /// # Errors
 ///
 /// The printer could not be opened, cannot print the job as asked, or the
 /// job could not be started.
-pub(crate) fn begin(args: &mut Args, paper: Option<i16>) -> Result<Spool<Job>, String> {
-    let job = Job::open(&Settings::of(args, paper))?;
-    args.print_surfaces = Some(job.surfaces);
-    Ok(Spool::new(job))
+pub(crate) fn begin(config: &Config, paper: Option<i16>) -> Result<Spool<Job>, String> {
+    Job::open(&Settings::of(config, paper)).map(Spool::new)
 }
 
 /// A print job being drawn.  Its fields drop in their order: the device
@@ -762,6 +759,11 @@ fn remove_incomplete(file: &std::path::Path) {
 }
 
 impl Job {
+    /// The printable areas of the printer's sheet, upright and turned.
+    pub(crate) const fn surfaces(&self) -> Surfaces {
+        self.surfaces
+    }
+
     /// Open the printer and start the job `settings` describes.
     fn open(settings: &Settings) -> Result<Self, String> {
         let name = match &settings.printer {
@@ -1172,8 +1174,8 @@ mod tests {
     use clap::Parser as _;
 
     use super::{DMPAPER_A4, DMPAPER_LETTER, Job, Settings, begin, list_printers, printer_names};
-    use crate::args::Args;
-    use crate::print::{Duplex, PageSink, complete};
+    use crate::args::{Args, Config};
+    use crate::print::{Duplex, PageSink, Sheet, complete};
     use crate::render::{self, Document};
 
     const PRINT_TO_PDF: &str = "Microsoft Print to PDF";
@@ -1239,19 +1241,17 @@ mod tests {
         let mut command_line = vec!["rrocket", "--backend", "cpu", "--printer", PRINT_TO_PDF];
         command_line.extend_from_slice(extra);
         command_line.extend(["--print-file", file.to_str().unwrap(), "in.pdf"]);
-        let mut args = Args::parse_from(command_line);
-        args.validate_format_flags().unwrap();
-        args.apply_print_preset();
-        args
+        Args::parse_from(command_line)
     }
 
     /// Print `pdf` on paper `paper` as `args` asks, as `main` does.
-    fn print(pdf: Vec<u8>, mut args: Args, paper: i16) -> Result<(), String> {
-        let (_guard, spill) = crate::ram::redirect_to_ram(&mut args).unwrap();
-        let config = args.session_config().unwrap();
-        let session = pdf_raster::open_session_from_bytes(pdf, &config).unwrap();
+    fn print(pdf: Vec<u8>, args: Args, paper: i16) -> Result<(), String> {
+        let (config, session_config) = Config::resolve(args).unwrap();
+        let (_guard, spill) = crate::ram::redirect_to_ram(&config).unwrap();
+        let session = pdf_raster::open_session_from_bytes(pdf, &session_config).unwrap();
         let total = session.total_pages();
-        let mut spool = begin(&mut args, Some(paper))?;
+        let mut spool = begin(&config, Some(paper))?;
+        let sheet = Sheet::of(&spool);
         let sink = PageSink::new();
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
@@ -1260,15 +1260,15 @@ mod tests {
         let pages: Vec<i32> = (1..=i32::try_from(total).unwrap()).collect();
         let render = |&page: &i32| {
             let number = page.unsigned_abs();
-            let document = Document::Print(&sink);
-            render::render_page(&session, number, total, &args, &spill, document)
+            let document = Document::Print(&sink, sheet);
+            render::render_page(&session, number, total, &config, &spill, document)
                 .err()
                 .map(|e| (page, e))
         };
         let (errors, write_error) = spool.render_job(&sink, &pages, &pool, render);
         assert!(errors.is_empty(), "pages failed: {errors:?}");
         assert!(write_error.is_none(), "{write_error:?}");
-        complete(spool, &args)
+        complete(spool, &config)
     }
 
     /// The pages of the PDF `file`.

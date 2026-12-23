@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 #[cfg(device_pages)]
-use crate::device_init::{SessionDevice, init_backend};
+use crate::device_init::session_backend;
 use crate::{BackendPolicy, FormType, RasterError, SessionConfig, UnsupportedFeature};
 
 /// An opened PDF document ready for per-page rendering.
@@ -48,6 +48,9 @@ pub struct RasterSession {
     pub(crate) text_antialias: bool,
     /// Antialias paths ([`crate::SessionConfig::vector_antialias`]).
     pub(crate) vector_antialias: bool,
+    /// Draw layered scans as their text layers alone
+    /// ([`crate::SessionConfig::text_layers_only`]).
+    pub(crate) text_layers_only: bool,
     /// Simulate overprint ([`crate::SessionConfig::overprint`]).
     pub(crate) overprint: bool,
     /// The page boundary box every page is measured and rendered on
@@ -185,10 +188,30 @@ impl RasterSession {
             &geom,
             (scale, scale),
             None,
-            crate::CanvasLayout::new(color::SampleDepth::Eight, false).bytes_per_px(),
+            crate::CanvasLayout::new(crate::CanvasSamples::Rgb, color::SampleDepth::Eight, false)
+                .bytes_per_px(),
             self.max_page_bytes,
         )?;
         Ok((view.width, view.height))
+    }
+
+    /// The layout of the canvas page `page_num` (1-based) is painted on
+    /// under `params`, whose pixels the byte budget counts: ink for a CMYK
+    /// page, a page simulating overprint or one whose page group composites
+    /// in CMYK; 16-bit samples in the wide working space at either output
+    /// depth.  The page's resources are read, its content only to find
+    /// overprint when the session simulates it.
+    ///
+    /// # Errors
+    /// The errors of [`Self::page_geometry`] in resolving the page, and an
+    /// output profile that cannot separate a CMYK page.
+    pub fn canvas_layout(
+        &self,
+        page_num: u32,
+        params: &crate::RenderParams,
+    ) -> Result<crate::CanvasLayout, RasterError> {
+        let page_id = self.resolve_page(page_num)?;
+        crate::render::page_layout(self, page_id, params)
     }
 
     /// Borrow the underlying [`pdf::Document`] for read-only operations.
@@ -440,14 +463,16 @@ pub fn open_session_from_reader(
     open_session_from_bytes(bytes, config)
 }
 
-/// Why `policy` cannot run in this build: a `Force*` policy whose backend
-/// was not compiled in (`ForceVulkan` without the `vulkan` feature,
-/// `ForceD3d12` without the `d3d12` feature or off Windows, `ForceCuda`
-/// without `gpu-icc`, `cache`, `gpu-deskew` or `nvjpeg2k`; `nvjpeg` alone
-/// leaves nothing on the device, its decoder being disabled).  Without this gate the backend's
-/// cfg-gated initialisation disappears and the forced render silently runs
-/// on the CPU, the fallback the `Force*` variants exist to prevent.
-const fn uncompiled_backend(policy: BackendPolicy) -> Option<&'static str> {
+/// Why `policy` cannot run in this build, for a session that renders GPU
+/// pages when `gpu_pages`: a `Force*` policy whose backend was not
+/// compiled in (`ForceVulkan` without the `vulkan` feature, `ForceD3d12`
+/// without the `d3d12` feature or off Windows, `ForceCuda` without
+/// `gpu-icc`, `cache`, `gpu-deskew` or `nvjpeg2k`, or without `cuda` and
+/// `gpu_pages`; `nvjpeg` alone leaves nothing on the device, its decoder
+/// being disabled).  Without this gate the backend's cfg-gated
+/// initialisation disappears and the forced render silently runs on the
+/// CPU, the fallback the `Force*` variants exist to prevent.
+const fn uncompiled_backend(policy: BackendPolicy, gpu_pages: bool) -> Option<&'static str> {
     let vulkan = cfg!(feature = "vulkan");
     let d3d12 = cfg!(all(windows, feature = "d3d12"));
     let cuda = cfg!(any(
@@ -455,7 +480,7 @@ const fn uncompiled_backend(policy: BackendPolicy) -> Option<&'static str> {
         feature = "cache",
         feature = "gpu-deskew",
         feature = "nvjpeg2k"
-    ));
+    )) || (cfg!(feature = "cuda") && gpu_pages);
     match policy {
         BackendPolicy::ForceVulkan if !vulkan => Some(
             "ForceVulkan requires the `vulkan` Cargo feature; \
@@ -468,9 +493,15 @@ const fn uncompiled_backend(policy: BackendPolicy) -> Option<&'static str> {
             "ForceD3d12 (--backend d3d12) is available on Windows only; \
              pick another --backend."
         }),
+        BackendPolicy::ForceCuda if !cuda && cfg!(feature = "cuda") => Some(
+            "ForceCuda in a build whose only CUDA feature is `cuda` renders GPU pages alone; \
+             add --gpu-pages, rebuild with the `gpu-icc`, `cache`, `gpu-deskew` or `nvjpeg2k` \
+             Cargo feature, or pick another --backend.",
+        ),
         BackendPolicy::ForceCuda if !cuda => Some(
-            "ForceCuda requires the `gpu-icc`, `cache`, `gpu-deskew` or `nvjpeg2k` Cargo feature; \
-             rebuild with the desired feature set or pick another --backend.",
+            "ForceCuda requires the `cuda` (with --gpu-pages), `gpu-icc`, `cache`, `gpu-deskew` \
+             or `nvjpeg2k` Cargo feature; rebuild with the desired feature set or pick another \
+             --backend.",
         ),
         _ => None,
     }
@@ -481,8 +512,11 @@ const fn uncompiled_backend(policy: BackendPolicy) -> Option<&'static str> {
 /// # Errors
 ///
 /// [`RasterError::BackendUnavailable`] for a forced backend not compiled in.
-pub(crate) fn check_backend_compiled(policy: BackendPolicy) -> Result<(), RasterError> {
-    uncompiled_backend(policy).map_or(Ok(()), |reason| {
+pub(crate) fn check_backend_compiled(
+    policy: BackendPolicy,
+    gpu_pages: bool,
+) -> Result<(), RasterError> {
+    uncompiled_backend(policy, gpu_pages).map_or(Ok(()), |reason| {
         Err(RasterError::BackendUnavailable(reason.to_owned()))
     })
 }
@@ -497,21 +531,19 @@ fn open_session_with_doc(
     let doc = Arc::new(doc);
     let total_pages = doc.page_count_fast();
 
-    check_backend_compiled(config.policy)?;
+    check_backend_compiled(config.policy, config.gpu_pages)?;
     config.check()?;
     crate::decoders::warn_inert_jpx_threshold(config.policy);
     // The Vulkan backend initialises up front so that failures surface
     // here rather than mid-render.
     #[cfg(feature = "vulkan")]
-    let vk_backend = init_backend::<gpu::backend::vulkan::VulkanBackend>(
-        config.policy,
-        gpu::backend::vulkan::VulkanBackend::session_selector(config),
-    )?;
+    let vk_backend = session_backend::<gpu::backend::vulkan::VulkanBackend>(config)?;
     #[cfg(all(windows, feature = "d3d12"))]
-    let d3d12_backend = init_backend::<gpu::backend::d3d12::D3d12Backend>(
-        config.policy,
-        gpu::backend::d3d12::D3d12Backend::session_selector(config),
-    )?;
+    let d3d12_backend = session_backend::<gpu::backend::d3d12::D3d12Backend>(config)?;
+    // The CUDA page device opens with the session under `ForceCuda` when
+    // the session renders GPU pages, and is held by them alone.
+    #[cfg(feature = "cuda")]
+    let cuda_pages = session_backend::<gpu::backend::cuda::CudaBackend>(config)?;
     #[cfg(device_pages)]
     let device_pages = crate::device_pages::SessionDevicePages::for_session(
         config,
@@ -519,10 +551,12 @@ fn open_session_with_doc(
         vk_backend.as_ref(),
         #[cfg(all(windows, feature = "d3d12"))]
         d3d12_backend.as_ref(),
+        #[cfg(feature = "cuda")]
+        cuda_pages.as_ref(),
     )?;
 
     #[cfg(any(feature = "gpu-icc", feature = "cache"))]
-    let gpu_ctx = init_gpu_ctx(config.policy)?;
+    let gpu_ctx = init_gpu_ctx(config)?;
 
     #[cfg(feature = "vaapi")]
     let vaapi_queue = crate::decode_queue::build_vaapi_queue(&config.vaapi_device, config.policy)
@@ -577,6 +611,7 @@ fn open_session_with_doc(
         annotations: config.annotations,
         text_antialias: config.text_antialias,
         vector_antialias: config.vector_antialias,
+        text_layers_only: config.text_layers_only,
         overprint: config.overprint,
         page_box: config.page_box,
         rotation: config.rotation,
@@ -675,7 +710,10 @@ fn with_disk_tier<B: gpu::cache::CacheBackend>(
     }
 }
 
-/// A device image cache on `ctx`, under the default VRAM budget.
+/// A device image cache on `ctx`, under three quarters of the free VRAM at
+/// most [`gpu::cache::VramBudget::HARD_CAP_BYTES`]
+/// ([`gpu::cache::VramBudget::auto_detect`]), or the default cap when the
+/// query fails.
 ///
 /// The cache owns a stream of its own, so uploads issued by any page
 /// worker queue independently of that worker's stream; each blit waits
@@ -688,17 +726,20 @@ fn new_cuda_image_cache(ctx: &gpu::GpuCtx) -> gpu::cache::DeviceImageCache {
         );
         ctx.stream()
     });
-    gpu::cache::DeviceImageCache::new(
-        stream,
-        gpu::cache::VramBudget::DEFAULT,
-        gpu::cache::HostBudget::DEFAULT,
-    )
+    let vram = gpu::cache::VramBudget::auto_detect(&stream).unwrap_or_else(|e| {
+        log::warn!("rasterrocket: CUDA VRAM budget query failed ({e}); using the default cap");
+        gpu::cache::VramBudget::DEFAULT
+    });
+    gpu::cache::DeviceImageCache::new(stream, vram, gpu::cache::HostBudget::DEFAULT)
 }
 
 /// A device image cache on `backend` (Vulkan, Direct3D 12), under the
 /// VRAM budget the device reports ([`gpu::cache::VramBudget::from_backend`]),
 /// or the default one when the query fails.
-#[cfg(all(feature = "cache", device_pages))]
+#[cfg(all(
+    feature = "cache",
+    any(feature = "vulkan", all(windows, feature = "d3d12"))
+))]
 fn new_device_image_cache<B: gpu::cache::CacheBackend<Device = Arc<B>>>(
     backend: &Arc<B>,
 ) -> gpu::cache::DeviceImageCache<B> {
@@ -712,25 +753,33 @@ fn new_device_image_cache<B: gpu::cache::CacheBackend<Device = Arc<B>>>(
     gpu::cache::DeviceImageCache::new(Arc::clone(backend), vram, gpu::cache::HostBudget::DEFAULT)
 }
 
-/// The CUDA GPU context for ICC colour transforms and image blits.
+/// The CUDA GPU context for ICC colour transforms and image blits, on the
+/// device [`SessionConfig::cuda_device`](crate::SessionConfig::cuda_device)
+/// names (device 0 without one).
 ///
 /// Returns `None` on `Auto`, `CpuOnly`, `ForceVulkan` and `ForceD3d12`.
 /// Errors loudly on `ForceCuda` if init fails; logs a warning and returns
-/// `None` on `ForceVaapi` if init fails.
+/// `None` on `ForceVaapi` if init fails.  A selector that names no single
+/// CUDA device is [`RasterError::InvalidOptions`] under both.
 ///
 /// The context, with its kernel modules and scratch buffers, is shared by
-/// every session alive at once and freed with the last of them
-/// ([`crate::registry`]); a later session builds it again, unless a
+/// every session alive at once on the same device and freed with the last
+/// of them ([`crate::registry`]); a later session builds it again, unless a
 /// [`crate::DeviceHold`] holds it.
 ///
-/// A failure is retained and not re-attempted: `ForceCuda` returns its
-/// message verbatim, `ForceVaapi` falls back to the CPU.
+/// A failure is returned to the sessions opened in the next
+/// [`crate::registry::RETRY_AFTER`] without a new attempt, then attempted
+/// again: `ForceCuda` returns its message verbatim, `ForceVaapi` falls back
+/// to the CPU.
 #[cfg(any(feature = "gpu-icc", feature = "cache"))]
-static GPU_CTX: crate::registry::Registry<(), gpu::GpuCtx, String> =
+static GPU_CTX: crate::registry::Registry<usize, gpu::GpuCtx, String> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(any(feature = "gpu-icc", feature = "cache"))]
-pub(crate) fn init_gpu_ctx(policy: BackendPolicy) -> Result<Option<Arc<gpu::GpuCtx>>, RasterError> {
+pub(crate) fn init_gpu_ctx(
+    config: &crate::SessionConfig,
+) -> Result<Option<Arc<gpu::GpuCtx>>, RasterError> {
+    let policy = config.policy;
     if matches!(
         policy,
         BackendPolicy::Auto
@@ -741,8 +790,19 @@ pub(crate) fn init_gpu_ctx(policy: BackendPolicy) -> Result<Option<Arc<gpu::GpuC
         return Ok(None);
     }
 
-    let cached = crate::registry::shared(&GPU_CTX, (), || {
-        gpu::GpuCtx::init().map(Arc::new).map_err(|e| e.to_string())
+    let cached = cuda_ordinal(config.cuda_device.as_deref())?.and_then(|ordinal| {
+        crate::registry::shared(&GPU_CTX, ordinal, || {
+            gpu::GpuCtx::init_on(ordinal)
+                .map(Arc::new)
+                .map_err(|e| e.to_string())
+        })
+        .and_then(|ctx| {
+            if ctx.is_lost() {
+                Err(format!("the CUDA context of device {ordinal} is lost"))
+            } else {
+                Ok(ctx)
+            }
+        })
     });
 
     match cached {
@@ -760,17 +820,98 @@ pub(crate) fn init_gpu_ctx(policy: BackendPolicy) -> Result<Option<Arc<gpu::GpuC
     }
 }
 
+/// The ordinal of the CUDA device `selector` names, device 0 without one.
+///
+/// The outer error is a selector that names no single device
+/// ([`RasterError::InvalidOptions`], listing the devices); the inner one a
+/// host without CUDA devices or whose devices cannot be enumerated, which
+/// the caller treats as a failed initialisation.
+#[cfg(any(feature = "gpu-icc", feature = "cache"))]
+fn cuda_ordinal(selector: Option<&str>) -> Result<Result<usize, String>, RasterError> {
+    let Some(selector) = selector else {
+        return Ok(Ok(0));
+    };
+    let selection = |e: gpu::backend::BackendError| RasterError::InvalidOptions(e.to_string());
+    let selector: gpu::backend::select::DeviceSelector = selector.parse().map_err(selection)?;
+    match gpu::backend::cuda::resolve_cuda_device(&selector) {
+        Ok(ordinal) => Ok(Ok(ordinal)),
+        Err(
+            e @ gpu::backend::BackendError::DeviceSelection {
+                failure:
+                    gpu::backend::SelectionFailure::NoMatch
+                    | gpu::backend::SelectionFailure::Ambiguous
+                    | gpu::backend::SelectionFailure::Invalid,
+                ..
+            },
+        ) => Err(selection(e)),
+        // No device at all, or none enumerable: CUDA is unavailable.
+        Err(e) => Ok(Err(e.to_string())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::check_backend_compiled;
     use crate::BackendPolicy;
+
+    /// A CUDA selector picks the context's device by ordinal or name; one
+    /// that names no device is an invalid option listing the devices.
+    #[cfg(all(
+        feature = "gpu-validation",
+        any(feature = "gpu-icc", feature = "cache")
+    ))]
+    #[test]
+    fn a_cuda_selector_names_the_context_device() {
+        let mut config = crate::SessionConfig::with_policy(BackendPolicy::ForceCuda);
+        let name = gpu::backend::cuda::cuda_device_names().expect("CUDA devices")[0].clone();
+        for selector in ["0", name.as_str()] {
+            config.cuda_device = Some(selector.to_owned());
+            let ctx = super::init_gpu_ctx(&config)
+                .expect("the selector resolves")
+                .expect("a context under ForceCuda");
+            assert_eq!(ctx.ordinal(), 0, "{selector}");
+        }
+        config.cuda_device = Some("no-such-gpu-7f3c".to_owned());
+        match super::init_gpu_ctx(&config) {
+            Err(crate::RasterError::InvalidOptions(msg)) => {
+                assert!(msg.contains("available CUDA devices"), "{msg}");
+                assert!(msg.contains(&name), "{msg}");
+            }
+            other => panic!(
+                "expected InvalidOptions, got {:?}",
+                other.map(|c| c.is_some())
+            ),
+        }
+    }
+
+    /// A build whose only CUDA feature is `cuda` accepts `ForceCuda` with
+    /// GPU pages and refuses it without them, naming `--gpu-pages`.
+    #[cfg(all(
+        feature = "cuda",
+        not(any(
+            feature = "gpu-icc",
+            feature = "cache",
+            feature = "gpu-deskew",
+            feature = "nvjpeg2k"
+        ))
+    ))]
+    #[test]
+    fn force_cuda_with_the_cuda_feature_alone_needs_gpu_pages() {
+        assert!(check_backend_compiled(BackendPolicy::ForceCuda, true).is_ok());
+        match check_backend_compiled(BackendPolicy::ForceCuda, false) {
+            Err(crate::RasterError::BackendUnavailable(msg)) => {
+                assert!(msg.contains("--gpu-pages"), "{msg}");
+            }
+            other => panic!("expected BackendUnavailable, got {other:?}"),
+        }
+    }
 
     /// A build without the D3D12 backend refuses `ForceD3d12`, naming the
     /// feature on Windows and the platform elsewhere.
     #[cfg(not(all(windows, feature = "d3d12")))]
     #[test]
     fn force_d3d12_without_the_feature_is_unavailable() {
-        match check_backend_compiled(BackendPolicy::ForceD3d12) {
+        match check_backend_compiled(BackendPolicy::ForceD3d12, false) {
             Err(crate::RasterError::BackendUnavailable(msg)) => {
                 if cfg!(windows) {
                     assert!(msg.contains("`d3d12`"), "{msg}");
@@ -787,6 +928,6 @@ mod tests {
     #[cfg(all(windows, feature = "d3d12"))]
     #[test]
     fn force_d3d12_with_the_feature_is_compiled() {
-        assert!(check_backend_compiled(BackendPolicy::ForceD3d12).is_ok());
+        assert!(check_backend_compiled(BackendPolicy::ForceD3d12, false).is_ok());
     }
 }

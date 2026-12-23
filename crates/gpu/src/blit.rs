@@ -91,8 +91,24 @@ impl GpuCtx {
     /// - [`BlitError::DimensionsTooLarge`] if the source exceeds `i32::MAX`
     ///   bytes or the page `i32::MAX` pixels.
     /// - [`BlitError::Cuda`] for any underlying CUDA failure (PTX
-    ///   launch, table upload, etc.).
+    ///   launch, table upload, etc.), and with the context's error when it
+    ///   is lost ([`GpuCtx::is_lost`]).
     pub fn blit_image_to_buffer(
+        &self,
+        src: &CachedDeviceImage,
+        dst: &mut DevicePageBuffer,
+        bbox: BlitBbox,
+        cols: &[u32],
+        rows: &[u32],
+        filter: u32,
+    ) -> Result<(), BlitError> {
+        self.lost.watch(&self.cuda, BlitError::Cuda, || {
+            self.blit_image_unchecked(src, dst, bbox, cols, rows, filter)
+        })
+    }
+
+    /// [`Self::blit_image_to_buffer`] without the lost-context check.
+    fn blit_image_unchecked(
         &self,
         src: &CachedDeviceImage,
         dst: &mut DevicePageBuffer,

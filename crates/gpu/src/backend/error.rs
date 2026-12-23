@@ -209,7 +209,7 @@ impl Error for BackendError {
 /// Windows resets a GPU whose submission runs past its timeout detection
 /// delay (TDR, 2 s by default), and every call on the device then fails
 /// as lost.
-#[cfg(any(feature = "vulkan", feature = "d3d12"))]
+#[cfg(any(feature = "vulkan", feature = "d3d12", feature = "cuda"))]
 pub const DEVICE_LOST_CAUSE: &str = if cfg!(windows) {
     "the device was lost; on Windows the likely cause is a GPU timeout \
      (TDR: a submission that runs past about 2 s resets the device)"

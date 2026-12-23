@@ -11,7 +11,10 @@
 //! [`ProfileConversion`] holds the evaluated form of one profile: a 256-entry
 //! linearisation table per channel, the composite 3×3 matrix, and a shared
 //! encoding table, so an 8-bit pixel costs three lookups, one matrix product
-//! and three lookups.  A profile whose composite matrix is the identity
+//! and three lookups.  Each channel's linear value may be mapped by an
+//! affine [`ChannelMap`] between its curve and the matrix, by which a
+//! conversion adjusts the PCS (black-point compensation) within the
+//! matrix/TRC form.  A profile whose composite matrix is the identity
 //! reduces further to one 256-entry table per channel, and one whose tables
 //! are then the identity at 8-bit precision is reported as such so callers
 //! skip the pass.
@@ -47,6 +50,19 @@ pub(crate) const IDENTITY_MATRIX_TOLERANCE: f64 = 2e-3;
 /// the encoding has slope 12.92, so one table step is at most
 /// `12.92 · 255 / (ENCODE_TABLE_LEN − 1) ≈ 0.2` output levels.
 const ENCODE_TABLE_LEN: usize = 16_384;
+
+/// The affine map `a · l + b`, as `[a, b]`, of a channel's linear value
+/// `l` between its tone curve and the colorant matrix.
+pub(crate) type ChannelMap = [f64; 2];
+
+/// The identity [`ChannelMap`] of every channel.
+pub(crate) const IDENTITY_MAPS: [ChannelMap; 3] = [[1.0, 0.0]; 3];
+
+/// The linear value `map(curve(x))` of the tone curve `curve` at `x`,
+/// mapped by `map`.  `None` when the curve does not evaluate.
+pub(crate) fn mapped_trc(curve: &ToneReprCurve, map: ChannelMap, x: f64) -> Option<f64> {
+    eval_trc(curve, x).map(|l| map[0].mul_add(l, map[1]))
+}
 
 // ── Curve and encoding maths ──────────────────────────────────────────────────
 
@@ -190,6 +206,8 @@ fn encode_table() -> &'static [u8; ENCODE_TABLE_LEN] {
     clippy::cast_precision_loss,
     reason = "v is clamped to [0, 1], so the product lies in [0, ENCODE_TABLE_LEN − 1]"
 )]
+#[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+#[inline(always)]
 const fn encode_index(v: f32) -> usize {
     v.clamp(0.0, 1.0)
         .mul_add((ENCODE_TABLE_LEN - 1) as f32, 0.5) as usize
@@ -241,12 +259,13 @@ fn is_identity(m: &Mat3) -> bool {
 
 // ── Evaluated conversions ─────────────────────────────────────────────────────
 
-/// 8-bit gray → 8-bit sRGB gray: `table[v] = encode(grayTRC(v / 255))`,
-/// with the curve itself for a conversion at another precision.
+/// 8-bit gray → 8-bit sRGB gray: `table[v] = encode(map(grayTRC(v / 255)))`,
+/// with the curve and its map for a conversion at another precision.
 #[derive(Debug, PartialEq)]
 pub(crate) struct GrayShaper {
     table: [u8; 256],
     trc: ToneReprCurve,
+    map: ChannelMap,
 }
 
 impl GrayShaper {
@@ -254,9 +273,10 @@ impl GrayShaper {
         self.table[v as usize]
     }
 
-    /// `encode(grayTRC(v))` of the normalised gray `v`, computed directly.
+    /// `encode(map(grayTRC(v)))` of the normalised gray `v`, computed
+    /// directly.
     fn convert_unit(&self, v: f64) -> f64 {
-        eval_trc(&self.trc, v).map_or(0.0, srgb_encode)
+        mapped_trc(&self.trc, self.map, v).map_or(0.0, srgb_encode)
     }
 }
 
@@ -290,7 +310,8 @@ impl RgbShaper {
         }
     }
 
-    #[inline]
+    #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+    #[inline(always)]
     fn convert_matrix(
         linear: &[[f32; 256]; 3],
         m: &[[f32; 3]; 3],
@@ -300,7 +321,19 @@ impl RgbShaper {
         let r = linear[0][usize::from(px[0])];
         let g = linear[1][usize::from(px[1])];
         let b = linear[2][usize::from(px[2])];
-        m.map(|row| enc[encode_index(row[2].mul_add(b, row[0].mul_add(r, row[1] * g)))])
+        [
+            Self::matrix_channel(enc, &m[0], r, g, b),
+            Self::matrix_channel(enc, &m[1], r, g, b),
+            Self::matrix_channel(enc, &m[2], r, g, b),
+        ]
+    }
+
+    /// One output channel of [`Self::convert_matrix`]: the encoded value of
+    /// the matrix `row` applied to the linear `r`, `g`, `b`.
+    #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+    #[inline(always)]
+    fn matrix_channel(enc: &[u8; ENCODE_TABLE_LEN], row: &[f32; 3], r: f32, g: f32, b: f32) -> u8 {
+        enc[encode_index(row[2].mul_add(b, row[0].mul_add(r, row[1] * g)))]
     }
 
     /// Rewrite packed three-byte-per-pixel samples in place.  A trailing
@@ -317,12 +350,33 @@ impl RgbShaper {
                     ];
                 }
             }
-            Self::Matrix { linear, matrix } => {
-                let enc = encode_table();
-                for px in pixels {
-                    *px = Self::convert_matrix(linear, matrix, enc, *px);
-                }
-            }
+            Self::Matrix { linear, matrix } => raster::vectorised(MatrixRows {
+                linear,
+                matrix,
+                enc: encode_table(),
+                pixels,
+            }),
+        }
+    }
+}
+
+/// [`RgbShaper::convert_in_place`] of a matrix shaper over `pixels`, as a
+/// kernel of the host's vector tier (its fused multiply-adds then compile
+/// to instructions).
+struct MatrixRows<'a> {
+    linear: &'a [[f32; 256]; 3],
+    matrix: &'a [[f32; 3]; 3],
+    enc: &'a [u8; ENCODE_TABLE_LEN],
+    pixels: &'a mut [[u8; 3]],
+}
+
+impl raster::Kernel for MatrixRows<'_> {
+    type Output = ();
+    #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+    #[inline(always)]
+    fn run(self) {
+        for px in self.pixels {
+            *px = RgbShaper::convert_matrix(self.linear, self.matrix, self.enc, *px);
         }
     }
 }
@@ -335,13 +389,16 @@ pub(crate) struct RgbProfile {
     pub(crate) shaper: Arc<RgbShaper>,
     /// The red, green and blue tone curves.
     trcs: [ToneReprCurve; 3],
+    /// The map of each channel's linear value.
+    maps: [ChannelMap; 3],
     /// PCS → linear sRGB composed with the profile's colorant matrix.
     matrix: [[f32; 3]; 3],
 }
 
 impl RgbProfile {
     /// `encode(matrix · (TRC_r(r), TRC_g(g), TRC_b(b)))` of the normalised
-    /// components `px`, computed directly: each curve evaluated at the
+    /// components `px`, each channel's linear value mapped by its
+    /// [`ChannelMap`], computed directly: each curve evaluated at the
     /// component, the matrix product in `f32` and the encoding of its
     /// result, without the tables of the 8-bit evaluation.
     #[expect(
@@ -349,8 +406,9 @@ impl RgbProfile {
         reason = "a linear-light value needs no more than f32 precision"
     )]
     fn convert_unit(&self, px: [f64; 3]) -> [f64; 3] {
-        let [r, g, b] =
-            std::array::from_fn(|c| eval_trc(&self.trcs[c], px[c]).unwrap_or(0.0) as f32);
+        let [r, g, b] = std::array::from_fn(|c| {
+            mapped_trc(&self.trcs[c], self.maps[c], px[c]).unwrap_or(0.0) as f32
+        });
         self.matrix
             .map(|row| srgb_encode(f64::from(row[2].mul_add(b, row[0].mul_add(r, row[1] * g)))))
     }
@@ -368,6 +426,26 @@ pub(crate) enum ProfileConversion {
 }
 
 impl ProfileConversion {
+    /// Bytes the conversion holds on the heap: its 8-bit tables and its
+    /// tone curves.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let curve = crate::pcs::curve_heap_bytes;
+        match self {
+            Self::Unsupported | Self::Gray(None) | Self::Rgb(None) => 0,
+            Self::Gray(Some(g)) => size_of::<GrayShaper>() + curve(&g.trc),
+            Self::Rgb(Some(p)) => {
+                let tables = match &*p.shaper {
+                    RgbShaper::PerChannel(t) => size_of_val(&**t),
+                    RgbShaper::Matrix { linear, .. } => size_of_val(&**linear),
+                };
+                size_of::<RgbProfile>()
+                    + size_of::<RgbShaper>()
+                    + tables
+                    + p.trcs.iter().map(curve).sum::<usize>()
+            }
+        }
+    }
+
     /// Evaluate `bytes` without consulting the cache.
     #[cfg(test)]
     pub(super) fn from_profile_bytes(bytes: &[u8]) -> Self {
@@ -385,6 +463,12 @@ impl ProfileConversion {
     /// whatever other tags the profile holds; a caller that honours a
     /// device-to-PCS table in its place checks for one first.
     pub(super) fn from_profile(profile: &ColorProfile) -> Self {
+        Self::from_profile_mapped(profile, IDENTITY_MAPS)
+    }
+
+    /// [`Self::from_profile`] with each channel's linear value mapped by
+    /// its entry of `maps` (a gray profile's by the first).
+    pub(crate) fn from_profile_mapped(profile: &ColorProfile, maps: [ChannelMap; 3]) -> Self {
         if profile.pcs != DataColorSpace::Xyz {
             return Self::Unsupported;
         }
@@ -392,8 +476,10 @@ impl ProfileConversion {
             DataColorSpace::Gray => profile
                 .gray_trc
                 .as_ref()
-                .map_or(Self::Unsupported, gray_conversion),
-            DataColorSpace::Rgb => rgb_conversion(profile),
+                .map_or(Self::Unsupported, |trc| gray_conversion(trc, maps[0])),
+            DataColorSpace::Rgb => {
+                rgb_shaper(profile, maps).map_or(Self::Unsupported, ProfileConversion::Rgb)
+            }
             _ => Self::Unsupported,
         }
     }
@@ -448,12 +534,13 @@ impl ProfileConversion {
     }
 }
 
-/// The conversion of a gray profile with tone curve `trc`; the identity
-/// when every level maps to itself within one level.
-fn gray_conversion(trc: &ToneReprCurve) -> ProfileConversion {
+/// The conversion of a gray profile with tone curve `trc`, its linear
+/// value mapped by `map`; the identity when every level maps to itself
+/// within one level.
+fn gray_conversion(trc: &ToneReprCurve, map: ChannelMap) -> ProfileConversion {
     let mut table = [0u8; 256];
     for (v, out) in (0u8..=255).zip(table.iter_mut()) {
-        let Some(y) = eval_trc(trc, level(v)) else {
+        let Some(y) = mapped_trc(trc, map, level(v)) else {
             return ProfileConversion::Unsupported;
         };
         *out = unit_to_u8(srgb_encode(y));
@@ -464,6 +551,7 @@ fn gray_conversion(trc: &ToneReprCurve) -> ProfileConversion {
         Some(Arc::new(GrayShaper {
             table,
             trc: trc.clone(),
+            map,
         }))
     })
 }
@@ -476,14 +564,11 @@ const fn xyz_column(c: &Xyzd) -> [f64; 3] {
     [c.x, c.y, c.z]
 }
 
-/// The conversion of an RGB profile; unsupported when it lacks a TRC or a
-/// non-singular colorant matrix, the identity when it equals sRGB at 8 bits.
-fn rgb_conversion(p: &ColorProfile) -> ProfileConversion {
-    rgb_shaper(p).map_or(ProfileConversion::Unsupported, ProfileConversion::Rgb)
-}
-
-/// `Err` for an unsupported profile, `Ok(None)` for the identity.
-fn rgb_shaper(p: &ColorProfile) -> Result<Option<Arc<RgbProfile>>, ()> {
+/// The conversion of an RGB profile, each channel's linear value mapped by
+/// its entry of `maps`: `Err` for a profile that lacks a TRC or a
+/// non-singular colorant matrix, `Ok(None)` for one equal to sRGB at 8
+/// bits.
+fn rgb_shaper(p: &ColorProfile, maps: [ChannelMap; 3]) -> Result<Option<Arc<RgbProfile>>, ()> {
     let (Some(rt), Some(gt), Some(bt)) = (&p.red_trc, &p.green_trc, &p.blue_trc) else {
         return Err(());
     };
@@ -500,14 +585,14 @@ fn rgb_shaper(p: &ColorProfile) -> Result<Option<Arc<RgbProfile>>, ()> {
     }
     let composite = mat_mul(&pcs_to_linear_srgb(), &colorants);
     let mut linear = Box::new([[0f32; 256]; 3]);
-    for (trc, lin) in trcs.iter().zip(linear.iter_mut()) {
+    for ((trc, map), lin) in trcs.iter().zip(maps).zip(linear.iter_mut()) {
         for (v, out) in (0u8..=255).zip(lin.iter_mut()) {
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "a linear-light value needs no more than f32 precision"
             )]
             {
-                *out = eval_trc(trc, level(v)).ok_or(())? as f32;
+                *out = mapped_trc(trc, map, level(v)).ok_or(())? as f32;
             }
         }
     }
@@ -521,6 +606,7 @@ fn rgb_shaper(p: &ColorProfile) -> Result<Option<Arc<RgbProfile>>, ()> {
             Arc::new(RgbProfile {
                 shaper,
                 trcs: trcs.map(Clone::clone),
+                maps,
                 matrix,
             })
         }),

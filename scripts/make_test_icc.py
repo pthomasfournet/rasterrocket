@@ -19,6 +19,9 @@ table is the inverse of its PCS -> device one.
     printer-rgb-v4.icc  output class, v4.3, Lab PCS, lutAtoBType / lutBtoAType
     printer-rgb-v2.icc  the same as v2.4, lut16Type
     printer-gray-v4.icc output class, v4.3, gray TRC with the same black lift
+    light-gray-v2.icc   output class, v2.4, a light ink: the gray TRC lifted to
+                        L* = 70, a darkest colorant lighter than L* = 50, which
+                        black point detection rejects (black 0)
     printer-cmyk-v4.icc output class, v4.3, Lab PCS, a CMYK printer of the
                         same model: the inks filter the device RGB,
                         rgb = (1 - cmy) * (1 - k), and the PCS -> device
@@ -325,11 +328,13 @@ def cmyk_printer(path, version=4.3, gcr=1.0, description="rasterrocket test CMYK
     LCMS.cmsCloseProfile(profile)
 
 
-def gray_printer(path):
+def gray_printer(path, black=None, version=4.3, description="rasterrocket test gray printer"):
+    """A gray printer whose device 0 has the luminance `black` (default K)."""
+    black = K if black is None else black
     profile = LCMS.cmsCreateProfilePlaceholder(None)
-    common(profile, 4.3, "GRAY", "XYZ ", "rasterrocket test gray printer")
+    common(profile, version, "GRAY", "XYZ ", description)
     n = 1024
-    table = (ctypes.c_float * n)(*[K + (1 - K) * (i / (n - 1)) ** 1.8 for i in range(n)])
+    table = (ctypes.c_float * n)(*[black + (1 - black) * (i / (n - 1)) ** 1.8 for i in range(n)])
     curve = LCMS.cmsBuildTabulatedToneCurveFloat(None, n, table)
     LCMS.cmsWriteTag(profile, sig("kTRC"), curve)
     if not LCMS.cmsSaveProfileToFile(profile, path.encode()):
@@ -342,6 +347,9 @@ def main():
     rgb_printer(os.path.join(OUT, "printer-rgb-v4.icc"), 4.3)
     rgb_printer(os.path.join(OUT, "printer-rgb-v2.icc"), 2.4)
     gray_printer(os.path.join(OUT, "printer-gray-v4.icc"))
+    gray_printer(
+        os.path.join(OUT, "light-gray-v2.icc"), lab_to_y(70.0), 2.4, "rasterrocket test light gray ink"
+    )
     cmyk_printer(os.path.join(OUT, "printer-cmyk-v4.icc"))
     cmyk_printer(
         os.path.join(OUT, "printer-cmyk-v2.icc"),

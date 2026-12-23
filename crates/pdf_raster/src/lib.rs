@@ -52,9 +52,10 @@
 //!
 //! # Streaming: render and process pages in parallel
 //!
-//! For large documents, [`render_channel`] renders on a background thread of
-//! its own and sends pages as they complete, so downstream work (e.g. OCR) can
-//! start immediately rather than waiting for the full render:
+//! For large documents, [`render_channel`] renders several pages ahead on a
+//! pool of its own and sends them in page order, so downstream work (e.g.
+//! OCR) can start immediately rather than waiting for the full render, and
+//! a slow consumer finds the next page ready:
 //!
 //! ```rust,no_run
 //! use std::path::Path;
@@ -121,6 +122,7 @@ pub(crate) mod gpu_init;
 mod gray;
 mod hold;
 mod open;
+pub mod ordered;
 mod output;
 pub(crate) mod page;
 mod page_buffer;
@@ -178,6 +180,17 @@ pub mod dev {
         })
     }
 
+    /// Run `f` with this thread's device pages drawn in bounded bands.
+    ///
+    /// The device pages rendered on this thread are drawn in horizontal
+    /// bands of at most `tile_rows` rows of 16-pixel tiles; the result of
+    /// `f` is returned with the bands drawn.  A `tile_rows` of 0 sets no
+    /// bound, a page then being banded only past the device's limits.
+    #[cfg(device_pages)]
+    pub fn with_device_page_bands<R>(tile_rows: u32, f: impl FnOnce() -> R) -> (R, u64) {
+        gpu::backend::page_device::with_page_bands(tile_rows, f)
+    }
+
     /// The path and file version of the `d3d10warp.dll` loaded in the
     /// process, or `None` when none is loaded.
     #[cfg(all(windows, feature = "d3d12"))]
@@ -194,7 +207,7 @@ pub use config::{
 };
 #[cfg(device_pages)]
 pub use device_pages::DevicePageCounts;
-pub use error::RasterError;
+pub use error::{BudgetExceeded, RasterError};
 pub use gcv::{GcvBudget, GcvError, GcvImage, encode_for_gcv};
 pub use gray::{rgb_into_gray, rgb_to_gray, rgb16_into_gray16, rgb16_to_gray16};
 pub use hold::DeviceHold;
@@ -208,16 +221,16 @@ pub use page::{
     validate_page_bytes,
 };
 pub use page_buffer::{PageBuffer, PageInfo};
-pub use pdf::Password;
+pub use pdf::{EncryptionError, Password};
 pub use pdf_interp::renderer::FinishedCanvas;
 pub use pdf_interp::renderer::{
     ContentFailure, DOCUMENT_IMAGE_BUDGET_BYTES, DevicePage, GlyphCounts, GroupSpaceApproximations,
-    ImageFailure, MAX_FORM_DEPTH, PageDiagnostics, ShadingFailure,
+    ImageFailure, MAX_FORM_DEPTH, PageDiagnostics, RenderAbort, ShadingFailure,
 };
-pub use pdf_interp::resources::ImageFilter;
+pub use pdf_interp::resources::{ImageFilter, JpegDraft};
 pub use pdf_interp::{
-    FormType, InvalidRotation, MediaKind, PageBox, PageGeometry, RenderPurpose, Rotation,
-    ScriptLocation, UnsupportedFeature,
+    CanvasSamples, FormType, InvalidRotation, MediaKind, PageBox, PageGeometry, RenderPurpose,
+    Rotation, ScriptLocation, UnsupportedFeature,
 };
 pub use pdf_interp::{
     IntentSet, OutputIntentError, OutputProfile, OutputProfileError, OutputSpace, PreserveBlack,
@@ -229,6 +242,15 @@ pub use render::{
     render_page_rgb_with_diagnostics, render_page_rgba,
 };
 pub use request::{CancelToken, ColorModel, RenderParams, RenderRegion};
+
+/// The stack, in bytes, of a thread that renders pages.
+///
+/// The workers of [`render_channel`] have it, and a caller of [`raster_pdf`]
+/// or a `render_page_*` function, which render on the calling thread,
+/// provides it.  Path flattening, Bézier subdivision and nested forms,
+/// patterns, Type 3 glyphs and soft masks recurse, and their depth on
+/// hostile input exceeds the 2 MiB default of a spawned thread.
+pub const RENDER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Release the GPU state the calling thread holds: its nvJPEG and
 /// nvJPEG2000 decoders, and its CUDA streams, page-locked staging buffers
@@ -307,16 +329,6 @@ pub fn is_encrypted(path: &Path) -> bool {
 #[must_use]
 pub fn is_encrypted_bytes(bytes: &[u8]) -> bool {
     pdf::is_encrypted_bytes(bytes).unwrap_or(false)
-}
-
-/// Message shown when an encrypted document's decryption is not authorised.
-///
-/// Used when the CLI liability gate is declined, or on a non-interactive
-/// run with no operator bypass.  Never the misleading "document has no
-/// pages".
-#[must_use]
-pub fn decrypt_gate_declined_message() -> String {
-    pdf::msg_gate_declined()
 }
 
 // ── PageSet ───────────────────────────────────────────────────────────────────
@@ -484,6 +496,11 @@ pub struct RasterOptions {
     /// Default `true`.
     pub vector_antialias: bool,
 
+    /// Whether a layered scan is drawn as its text layers alone, for OCR;
+    /// see [`SessionConfig::text_layers_only`].  Default `false`.  Lossy:
+    /// the scan's colours and background are not drawn.
+    pub text_layers_only: bool,
+
     /// Whether overprint is simulated; see [`SessionConfig::overprint`].
     /// Default `false`.
     pub overprint: bool,
@@ -598,8 +615,28 @@ pub struct RasterOptions {
     ///
     /// Once it is raised, the page in progress stops before its next
     /// content-stream operator and is yielded as [`RasterError::Cancelled`],
-    /// and the iteration (or channel) then ends: no later page is rendered.
+    /// and the iteration (or channel) then ends: no later page is yielded,
+    /// and the iterator renders none.  [`render_channel`] yields the next
+    /// page it sends as cancelled, a page it had rendered ahead included.
     pub cancel: Option<CancelToken>,
+
+    /// How many pages [`render_channel`] may begin past the first page it
+    /// has not yet sent; [`raster_pdf`] and [`raster_pdf_from_bytes`]
+    /// render one page at a time and ignore it.
+    ///
+    /// The pages begun render at once on the channel's render pool and are
+    /// sent in page order, so a channel holds up to `capacity` plus this
+    /// many rendered pages until they are received.  `None` (the default)
+    /// is [`ordered::default_window`] of the render pool, two pages a
+    /// thread; `Some(1)` renders one page at a time.
+    pub lookahead: Option<std::num::NonZeroUsize>,
+
+    /// Decode JPEG images approximately where it saves work; see
+    /// [`RenderParams::jpeg_draft`].  Default `false`: every JPEG is
+    /// decoded exactly.  `true` decodes a JPEG drawn at 1/2, 1/4 or 1/8
+    /// of its size or less at that size ([`JpegDraft::Scaled`]).  Pixels
+    /// change; meant for OCR and previews.
+    pub draft_jpeg: bool,
 }
 
 impl RasterOptions {
@@ -630,6 +667,7 @@ impl Default for RasterOptions {
             annotations: true,
             text_antialias: true,
             vector_antialias: true,
+            text_layers_only: false,
             overprint: false,
             decrypt_authorized: false,
             password: None,
@@ -650,6 +688,8 @@ impl Default for RasterOptions {
             proof: None,
             color: ColorModel::Rgb,
             cancel: None,
+            lookahead: None,
+            draft_jpeg: false,
         }
     }
 }
@@ -718,6 +758,7 @@ impl PixelFormat {
 
 /// The samples of a [`RenderedPage`], of its format's depth.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Pixels {
     /// 8-bit samples.
     U8(Vec<u8>),
@@ -860,7 +901,7 @@ pub struct RenderedPage {
 pub fn raster_pdf(
     path: &Path,
     opts: &RasterOptions,
-) -> impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)> {
+) -> impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)> + use<> {
     batch::render_pages(path, opts)
 }
 
@@ -879,22 +920,43 @@ pub fn raster_pdf(
 pub fn raster_pdf_from_bytes(
     bytes: Vec<u8>,
     opts: &RasterOptions,
-) -> impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)> {
+) -> impl Iterator<Item = (u32, Result<RenderedPage, RasterError>)> + use<> {
     batch::render_pages_from_bytes(bytes, opts)
 }
 
 /// Render a range of pages concurrently using a bounded sync channel.
 ///
 /// Spawns a background thread (named `rasterrocket-channel`) that renders
-/// pages in ascending order and sends each `(page_num, Result<RenderedPage,
-/// RasterError>)` to the returned [`Receiver`](std::sync::mpsc::Receiver) as
-/// it completes.
+/// pages ahead of the consumer and sends each `(page_num,
+/// Result<RenderedPage, RasterError>)` to the returned
+/// [`Receiver`](std::sync::mpsc::Receiver) in ascending page order.
 ///
-/// `capacity` is the maximum number of rendered pages buffered before the
-/// producer blocks.  Use `2`–`8` for typical OCR pipelines (one page rendering
-/// while the previous is being OCR-processed).  `capacity = 0` is silently
-/// raised to `1`.  Dropping the receiver stops the producer after the page
-/// it is rendering.
+/// `capacity` is the maximum number of rendered pages buffered in the
+/// channel before the producer blocks.  Use `2`–`8` for typical OCR
+/// pipelines.  `capacity = 0` is silently raised to `1`.  Dropping the
+/// receiver stops the producer: pages not yet begun are not rendered, and
+/// the pages rendering finish and are discarded.
+///
+/// # Lookahead
+///
+/// Up to [`RasterOptions::lookahead`] pages past the first page not yet
+/// sent render at once (by default [`ordered::default_window`] of the
+/// render pool: two pages a thread); a page rendered before its
+/// predecessors waits for them, so delivery stays in page order.  A
+/// consumer slower than one page render therefore still finds the next
+/// page ready while the pool has threads to spare.  `Some(1)` renders one
+/// page at a time.
+///
+/// # Memory
+///
+/// Each open channel holds one OS thread, its open document, and up to
+/// `capacity + lookahead` rendered pages until they are received, each
+/// the size of its canvas (`width × height × bytes per pixel`, e.g.
+/// 8.4 MB for a US-letter page at 300 dpi gray, 33.7 MB at 300 dpi RGBA),
+/// plus the transient memory of the pages rendering.  Memory therefore
+/// grows with the lookahead and with the number of channels open at once:
+/// lower `lookahead` on a host with many threads and large pages, and
+/// drain or drop the channels you are not reading.
 ///
 /// # Threads
 ///
@@ -906,14 +968,8 @@ pub fn raster_pdf_from_bytes(
 /// then on), which every open channel shares and which runs nothing else,
 /// the parallel work inside a page (the [`deskew`](RasterOptions::deskew)
 /// sweep) included.  The receiver may therefore be drained anywhere, from
-/// inside any rayon pool too, with any number of channels open; each channel
-/// renders one page at a time, and all of them together use at most the
-/// private pool's threads.
-///
-/// Each open channel holds one OS thread, its open document and up to
-/// `capacity + 1` rendered pages until they are received, so memory grows
-/// with the number of channels open at once: drain or drop the channels
-/// you are not reading.
+/// inside any rayon pool too, with any number of channels open; all of
+/// them together use at most the private pool's threads.
 ///
 /// # Errors delivered through the channel
 ///
@@ -926,6 +982,11 @@ pub fn raster_pdf_from_bytes(
 ///   `(1, Err(RasterError::BackendUnavailable(...)))`, channel closes.
 /// - Per-page render errors → `(page_num, Err(...))`, rendering of
 ///   subsequent pages continues.
+/// - Cancellation through [`RasterOptions::cancel`] → the pages already in
+///   the channel and the one being sent arrive as they are; the next page
+///   sent after the token is raised is `(page_num,
+///   Err(RasterError::Cancelled))`, whether it had finished rendering or
+///   not, and the channel closes.
 /// - Per-page panics → delivered as `(page_num, Err(RasterError::RenderPanic
 ///   { .. }))` and rendering continues, **but only under `panic = "unwind"`
 ///   builds** (test profiles, and embedders that override the panic strategy).

@@ -142,18 +142,18 @@ fn a_refused_page_group_canvas_is_an_error() {
         space: None,
     };
     renderer.try_set_page_group(Some(group)).unwrap();
-    assert!(renderer.canvas.has_alpha());
+    assert!(renderer.target.canvas.has_alpha());
     renderer.try_set_page_group(None).unwrap();
-    assert!(!renderer.canvas.has_alpha());
+    assert!(!renderer.target.canvas.has_alpha());
 
     let (width, height) = (renderer.width, renderer.height);
     (renderer.width, renderer.height) = (u32::MAX, 1 << 20);
     let refused = renderer.try_set_page_group(Some(group)).unwrap_err();
     assert_eq!((refused.width, refused.height), (u32::MAX, 1 << 20));
     assert!(renderer.page_group.is_none());
-    assert!(!renderer.group.knockout);
-    assert_eq!(renderer.canvas.dims(), (width, height));
-    assert!(!renderer.canvas.has_alpha());
+    assert!(!renderer.target.group.knockout);
+    assert_eq!(renderer.target.canvas.dims(), (width, height));
+    assert!(!renderer.target.canvas.has_alpha());
 }
 
 /// The coverage of the stroke of `path` over `rect`, drawn white on a black
@@ -176,9 +176,9 @@ fn page_sized_coverage(
         gs.transfer = None;
     }
     let black = PageCanvas::Rgb(Bitmap::<Rgb8>::new(r.width, r.height, 1, false));
-    let page = std::mem::replace(&mut r.canvas, black);
+    let page = std::mem::replace(&mut r.target.canvas, black);
     r.stroke_within(path, line_width, Some(rect));
-    let PageCanvas::Rgb(canvas) = std::mem::replace(&mut r.canvas, page) else {
+    let PageCanvas::Rgb(canvas) = std::mem::replace(&mut r.target.canvas, page) else {
         panic!("an 8-bit RGB canvas");
     };
     r.gstate.restore();

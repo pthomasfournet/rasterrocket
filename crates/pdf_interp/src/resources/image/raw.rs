@@ -7,14 +7,15 @@
 
 use std::borrow::Cow;
 
-use pdf::{Dictionary, Object};
+use pdf::Object;
 
 use super::bitpack::{
     downsample_16bpp, expand_16bpp, expand_nbpp, expand_nbpp_indexed, unpack_packed_bits,
 };
 use super::colorspace::{ImageColour, Layout, Samples};
+use super::error::{DecodeError, SampleKind};
 use super::smask::{SoftMask, colour_key_mask_with};
-use crate::resources::dict_ext::DictExt as _;
+use crate::resources::DictView;
 
 // ── Public entry point ────────────────────────────────────────────────────────
 
@@ -36,19 +37,25 @@ use crate::resources::dict_ext::DictExt as _;
 /// samples' mask, compared on the stored samples: see
 /// [`raw_colour_key_mask`].  Data shorter than the dictionary declares is
 /// padded and reported through [`Samples::partial`].
+///
+/// # Errors
+/// [`DecodeError::UnsupportedDepth`] for a `BitsPerComponent` the samples
+/// do not admit, [`DecodeError::TooManyComponents`] for a colour space of
+/// more components than a layout holds, and [`DecodeError::Allocation`]
+/// when the samples' size overflows or their buffer cannot be allocated.
 pub(super) fn decode_raw(
     data: &[u8],
     width: u32,
     height: u32,
     is_mask: bool,
-    dict: &Dictionary,
+    dict: DictView<'_>,
     colour: &ImageColour,
     wide: bool,
-) -> Option<Samples> {
+) -> Result<Samples, DecodeError> {
     // `BitsPerComponent` is optional for an image mask, which is 1 bit per
     // sample (§8.9.6.2); other images default to 8.
     let bpc = dict
-        .get_i64(b"BitsPerComponent")
+        .i64(b"BitsPerComponent")
         .unwrap_or(if is_mask { 1 } else { 8 });
 
     if is_mask {
@@ -61,17 +68,20 @@ pub(super) fn decode_raw(
         // sample maps to the same byte value as a decoded bilevel sample.
         let mut out = decode_mask_raw(data, width, height, bpc, is_mask_inverted(dict))?;
         out.partial = short_stream(data, width, height, bpc, 1);
-        return Some(out);
+        return Ok(out);
     }
 
     let components = colour.components();
-    let layout = Layout::Color(u8::try_from(components).ok()?);
+    let layout = Layout::Color(
+        u8::try_from(components).map_err(|_| DecodeError::TooManyComponents(components))?,
+    );
     if wide && bpc == 16 && !colour.indexed() {
-        let samples = expand_16bpp(data, width, height, components)?;
+        let samples =
+            expand_16bpp(data, width, height, components).ok_or(DecodeError::Allocation)?;
         let mut out = Samples::cpu16(width, height, layout, samples);
         out.partial = short_stream(data, width, height, bpc, components);
         out.smask = colour_key(data, width, height, bpc, components, dict);
-        return Some(out);
+        return Ok(out);
     }
     let mut samples = if colour.indexed() {
         expand_indices(data, width, height, bpc)?
@@ -81,13 +91,14 @@ pub(super) fn decode_raw(
     // Exactly `width × height` pixels: 8-bit data may carry trailing bytes.
     samples.truncate(
         (width as usize)
-            .checked_mul(height as usize)?
-            .checked_mul(components)?,
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(components))
+            .ok_or(DecodeError::Allocation)?,
     );
     let mut out = Samples::cpu(width, height, layout, samples);
     out.partial = short_stream(data, width, height, bpc, components);
     out.smask = colour_key(data, width, height, bpc, components, dict);
-    Some(out)
+    Ok(out)
 }
 
 /// The colour-key mask of a raw image whose dictionary `dict` has a
@@ -99,12 +110,10 @@ fn colour_key(
     height: u32,
     bpc: i64,
     components: usize,
-    dict: &Dictionary,
+    dict: DictView<'_>,
 ) -> Option<SoftMask> {
-    let Some(Object::Array(ranges)) = dict.get(b"Mask") else {
-        return None;
-    };
-    let mask = raw_colour_key_mask(data, width, height, bpc, components, ranges);
+    let ranges = dict.array(b"Mask")?.resolved();
+    let mask = raw_colour_key_mask(data, width, height, bpc, components, &ranges);
     if mask.is_none() {
         log::warn!("image: colour-key /Mask malformed or mismatched — blitting image without mask");
     }
@@ -218,50 +227,57 @@ fn zero_extended_8bpc(
 /// per sample (PDF §8.9.3).  8-bit data of the full length is borrowed
 /// unchanged.  Samples past the end of short data are 0: the expanders
 /// read missing bytes as 0, so no padded copy of the input is made.
-/// `None` for an unsupported depth.
 fn expand_to_8bpc(
     data: &[u8],
     width: u32,
     height: u32,
     bpc: i64,
     components: usize,
-) -> Option<Cow<'_, [u8]>> {
-    Some(match bpc {
-        8 => return zero_extended_8bpc(data, width, height, components),
+) -> Result<Cow<'_, [u8]>, DecodeError> {
+    let expanded = match bpc {
+        8 => zero_extended_8bpc(data, width, height, components),
         // bpc=1 packs one bit per sample, one sample per component.
         // A row holds `width × components` samples (RGB: 3 bits/px,
         // CMYK: 4 bits/px).
-        1 => {
-            let samples_per_row = usize::try_from(width).ok()?.checked_mul(components)?;
-            Cow::Owned(unpack_packed_bits(data, 1, samples_per_row, height, |v| {
-                if v == 0 { 0x00 } else { 0xFF }
-            })?)
+        1 => usize::try_from(width)
+            .ok()
+            .and_then(|w| w.checked_mul(components))
+            .and_then(|samples_per_row| {
+                unpack_packed_bits(data, 1, samples_per_row, height, |v| {
+                    if v == 0 { 0x00 } else { 0xFF }
+                })
+            })
+            .map(Cow::Owned),
+        2 => expand_nbpp::<2>(data, width, height, components).map(Cow::Owned),
+        4 => expand_nbpp::<4>(data, width, height, components).map(Cow::Owned),
+        16 => downsample_16bpp(data, width, height, components).map(Cow::Owned),
+        _ => {
+            return Err(DecodeError::UnsupportedDepth {
+                bpc,
+                kind: SampleKind::Colour,
+            });
         }
-        2 => Cow::Owned(expand_nbpp::<2>(data, width, height, components)?),
-        4 => Cow::Owned(expand_nbpp::<4>(data, width, height, components)?),
-        16 => Cow::Owned(downsample_16bpp(data, width, height, components)?),
-        other => {
-            log::debug!("image: {other} bits-per-component not yet implemented");
-            return None;
-        }
-    })
+    };
+    expanded.ok_or(DecodeError::Allocation)
 }
 
 /// The palette indices of an `Indexed` image, one byte each, unscaled:
 /// at 1, 2 or 4 bits they are unpacked MSB-first (PDF §8.6.6.3 allows
-/// `bpc ∈ {1, 2, 4, 8}`); at 8 bits they are the data.  `None` for any
-/// other depth.
-fn expand_indices(data: &[u8], width: u32, height: u32, bpc: i64) -> Option<Vec<u8>> {
-    match bpc {
+/// `bpc ∈ {1, 2, 4, 8}`); at 8 bits they are the data.
+fn expand_indices(data: &[u8], width: u32, height: u32, bpc: i64) -> Result<Vec<u8>, DecodeError> {
+    let expanded = match bpc {
         1 => expand_nbpp_indexed(data, width, height, 1),
         2 => expand_nbpp_indexed(data, width, height, 2),
         4 => expand_nbpp_indexed(data, width, height, 4),
-        8 => Some(zero_extended_8bpc(data, width, height, 1)?.into_owned()),
-        other => {
-            log::debug!("image: Indexed with {other} bpc not supported");
-            None
+        8 => zero_extended_8bpc(data, width, height, 1).map(Cow::into_owned),
+        _ => {
+            return Err(DecodeError::UnsupportedDepth {
+                bpc,
+                kind: SampleKind::Index,
+            });
         }
-    }
+    };
+    expanded.ok_or(DecodeError::Allocation)
 }
 
 /// Apply an image dictionary's `/Decode` to the stencil output of a
@@ -269,7 +285,7 @@ fn expand_indices(data: &[u8], width: u32, height: u32, bpc: i64) -> Option<Vec<
 /// samples unmapped: a stencil ([`Layout::Mask`]) flips polarity under
 /// `[1 0]`, as a raw stencil does (see [`is_mask_inverted`]).  Gray
 /// samples are left for the colour conversion, which folds `/Decode` in.
-pub(super) fn apply_stencil_decode(samples: &mut Samples, dict: &Dictionary) {
+pub(super) fn apply_stencil_decode(samples: &mut Samples, dict: DictView<'_>) {
     if samples.layout != Layout::Mask || !is_mask_inverted(dict) {
         return;
     }
@@ -296,11 +312,11 @@ pub(super) fn apply_stencil_decode(samples: &mut Samples, dict: &Dictionary) {
 /// aren't a clean `[0 1]`/`[1 0]`) is treated as the non-inverted default but
 /// logged: silently guessing polarity on a garbled stencil array is precisely
 /// the inverted-output class this codebase guards against.
-fn is_mask_inverted(dict: &Dictionary) -> bool {
-    let Some(Object::Array(arr)) = dict.get(b"Decode") else {
+fn is_mask_inverted(dict: DictView<'_>) -> bool {
+    let Some(arr) = dict.array(b"Decode") else {
         return false;
     };
-    let vals: Vec<f64> = arr.iter().filter_map(pdf::Object::as_f64).collect();
+    let vals: Vec<f64> = arr.numbers().collect();
     match vals.as_slice() {
         // §8.9.6.2: only [0 1] (default) and [1 0] (inverted) are meaningful
         // for a 1-bpc stencil.  Use 0.5 thresholds so [0.0,1.0] reals as well
@@ -309,7 +325,8 @@ fn is_mask_inverted(dict: &Dictionary) -> bool {
         [v0, v1] if *v0 > 0.5 && *v1 < 0.5 => true,  // [1 0] — inverted
         _ => {
             log::debug!(
-                "image: stencil /Decode {arr:?} is not [0 1] or [1 0] — assuming default polarity"
+                "image: stencil /Decode {:?} is not [0 1] or [1 0] — assuming default polarity",
+                arr.items()
             );
             false
         }
@@ -330,17 +347,18 @@ fn decode_mask_raw(
     height: u32,
     bpc: i64,
     invert: bool,
-) -> Option<Samples> {
+) -> Result<Samples, DecodeError> {
     match bpc {
         1 => {
-            let width_usize = usize::try_from(width).ok()?;
+            let width_usize = usize::try_from(width).map_err(|_| DecodeError::Allocation)?;
             // A truncated stream is padded with the transparent sample
             // value, so missing rows leave the page unchanged.
-            let needed = width_usize
-                .div_ceil(8)
-                .checked_mul(usize::try_from(height).ok()?)?;
+            let needed = usize::try_from(height)
+                .ok()
+                .and_then(|h| width_usize.div_ceil(8).checked_mul(h))
+                .ok_or(DecodeError::Allocation)?;
             let data: std::borrow::Cow<'_, [u8]> = if data.len() < needed {
-                let mut padded = super::try_with_capacity(needed)?;
+                let mut padded = super::try_with_capacity(needed).ok_or(DecodeError::Allocation)?;
                 padded.extend_from_slice(data);
                 padded.resize(needed, if invert { 0x00 } else { 0xFF });
                 std::borrow::Cow::Owned(padded)
@@ -352,8 +370,9 @@ fn decode_mask_raw(
             let pixels = unpack_packed_bits(&data, 1, width_usize, height, |v| {
                 let paint = if invert { v != 0 } else { v == 0 };
                 if paint { 0x00 } else { 0xFF }
-            })?;
-            Some(Samples::mask(width, height, pixels))
+            })
+            .ok_or(DecodeError::Allocation)?;
+            Ok(Samples::mask(width, height, pixels))
         }
         8 => {
             // §8.9.6.2 mandates bpc=1 for an ImageMask; an 8-bpc stencil is a
@@ -363,22 +382,24 @@ fn decode_mask_raw(
                 "image: ImageMask with non-conformant BitsPerComponent=8 \
                  (§8.9.6.2 requires 1) — decoding as 8-bpc stencil"
             );
-            let expected = (width as usize).checked_mul(height as usize)?;
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .ok_or(DecodeError::Allocation)?;
             // As at 1 bpc, a truncated stream is padded with the
             // transparent sample value.
-            let mut pixels = super::try_with_capacity(expected)?;
+            let mut pixels = super::try_with_capacity(expected).ok_or(DecodeError::Allocation)?;
             if invert {
                 pixels.extend(data.iter().take(expected).map(|&b| 255 - b));
             } else {
                 pixels.extend_from_slice(&data[..data.len().min(expected)]);
             }
             pixels.resize(expected, 0xFF);
-            Some(Samples::mask(width, height, pixels))
+            Ok(Samples::mask(width, height, pixels))
         }
-        other => {
-            log::debug!("image: mask {other} bpc not yet implemented");
-            None
-        }
+        _ => Err(DecodeError::UnsupportedDepth {
+            bpc,
+            kind: SampleKind::Stencil,
+        }),
     }
 }
 
@@ -389,6 +410,7 @@ mod tests {
     use super::*;
     use crate::resources::colorspace::ColorSpace;
     use crate::test_helpers::empty_doc;
+    use pdf::Dictionary;
 
     fn decode_dict(values: &[i64]) -> Dictionary {
         let mut dict = Dictionary::new();
@@ -408,21 +430,36 @@ mod tests {
             pdf::parse_object(cs.as_bytes(), &mut 0).unwrap(),
         );
         dict.set("BitsPerComponent", Object::Integer(bpc));
-        let colour = ImageColour::resolve(&doc, &dict, None);
-        decode_raw(data, w, h, false, &dict, &colour, false).expect("decodes")
+        let colour = ImageColour::resolve(DictView::new(&doc, &dict), None);
+        decode_raw(
+            data,
+            w,
+            h,
+            false,
+            DictView::new(&doc, &dict),
+            &colour,
+            false,
+        )
+        .expect("decodes")
     }
 
     #[test]
     fn stencil_decode_inverts_only_a_stencil() {
         let mut mask = Samples::mask(3, 1, vec![0x00, 0xFF, 0x00]);
-        apply_stencil_decode(&mut mask, &decode_dict(&[1, 0]));
+        apply_stencil_decode(
+            &mut mask,
+            DictView::new(&empty_doc(), &decode_dict(&[1, 0])),
+        );
         assert_eq!(mask.data.as_cpu(), Some(&[0xFF, 0x00, 0xFF][..]));
         let mut gray = Samples::gray(3, 1, vec![0x00, 0xFF, 0x00]);
-        apply_stencil_decode(&mut gray, &decode_dict(&[1, 0]));
+        apply_stencil_decode(
+            &mut gray,
+            DictView::new(&empty_doc(), &decode_dict(&[1, 0])),
+        );
         assert_eq!(gray.data.as_cpu(), Some(&[0x00, 0xFF, 0x00][..]));
         for dict in [Dictionary::new(), decode_dict(&[0, 1])] {
             let mut mask = Samples::mask(2, 1, vec![0x00, 0xFF]);
-            apply_stencil_decode(&mut mask, &dict);
+            apply_stencil_decode(&mut mask, DictView::new(&empty_doc(), &dict));
             assert_eq!(mask.data.as_cpu(), Some(&[0x00, 0xFF][..]));
         }
     }
@@ -500,7 +537,7 @@ mod tests {
             "ColorSpace",
             pdf::parse_object(b"[/Indexed /DeviceRGB 1 <ff000000ff00>]", &mut 0).unwrap(),
         );
-        let colour = ImageColour::resolve(&doc, &dict, None);
+        let colour = ImageColour::resolve(DictView::new(&doc, &dict), None);
         assert!(colour.indexed());
         assert_eq!(colour.components(), 1);
         assert_eq!(colour.space().map(ColorSpace::ncomponents), Some(1));
@@ -516,8 +553,17 @@ mod tests {
             "Mask",
             Object::Array(vec![Object::Integer(15), Object::Integer(15)]),
         );
-        let colour = ImageColour::resolve(&doc, &dict, None);
-        let s = decode_raw(&[0xF0], 2, 1, false, &dict, &colour, false).unwrap();
+        let colour = ImageColour::resolve(DictView::new(&doc, &dict), None);
+        let s = decode_raw(
+            &[0xF0],
+            2,
+            1,
+            false,
+            DictView::new(&doc, &dict),
+            &colour,
+            false,
+        )
+        .unwrap();
         assert_eq!(s.data.as_cpu().unwrap(), &[0xFF, 0x00]);
         assert_eq!(s.smask.unwrap().alpha(), &[0x00, 0xFF]);
     }
@@ -539,8 +585,9 @@ mod tests {
                 "Mask",
                 Object::Array(vec![Object::Integer(0), Object::Integer(0)]),
             );
-            let colour = ImageColour::resolve(&doc, &dict, None);
-            let s = decode_raw(&[], 3, 2, false, &dict, &colour, false).expect("decodes");
+            let colour = ImageColour::resolve(DictView::new(&doc, &dict), None);
+            let s = decode_raw(&[], 3, 2, false, DictView::new(&doc, &dict), &colour, false)
+                .expect("decodes");
             assert_eq!(s.smask.expect("mask").alpha(), &[0; 6], "{bpc} bpc");
         }
     }
@@ -562,8 +609,17 @@ mod tests {
         let doc = empty_doc();
         let mut dict = decode_dict(&[1, 0]);
         dict.set("BitsPerComponent", Object::Integer(8));
-        let colour = ImageColour::resolve(&doc, &dict, None);
-        let s = decode_raw(&[0u8, 255], 2, 1, true, &dict, &colour, false).unwrap();
+        let colour = ImageColour::resolve(DictView::new(&doc, &dict), None);
+        let s = decode_raw(
+            &[0u8, 255],
+            2,
+            1,
+            true,
+            DictView::new(&doc, &dict),
+            &colour,
+            false,
+        )
+        .unwrap();
         assert_eq!(s.layout, Layout::Mask);
         assert_eq!(s.data.as_cpu().unwrap(), &[0xFF, 0x00]);
     }
@@ -580,8 +636,8 @@ mod tests {
 
     fn decode_stencil(dict: &Dictionary, data: &[u8], w: u32, h: u32) -> Vec<u8> {
         let doc = empty_doc();
-        let colour = ImageColour::resolve(&doc, dict, None);
-        decode_raw(data, w, h, true, dict, &colour, false)
+        let colour = ImageColour::resolve(DictView::new(&doc, dict), None);
+        decode_raw(data, w, h, true, DictView::new(&doc, dict), &colour, false)
             .expect("stencil decode should succeed")
             .data
             .as_cpu()
@@ -665,6 +721,39 @@ mod tests {
         );
         let px = decode_stencil(&dict, &[0b0110_0000u8], 4, 1);
         assert_eq!(px, vec![0xFF, 0x00, 0x00, 0xFF]);
+    }
+
+    /// A 1-bit gray image and a 1-bit stencil large enough to unpack a
+    /// byte at a time, of a width that ends mid-byte, keep each sample's
+    /// level, and the stencil its `/Decode` polarity.
+    #[test]
+    fn large_one_bit_images_unpack_every_sample() {
+        let (w, h) = (203u32, 41u32);
+        let row_bytes = w.div_ceil(8) as usize;
+        let data: Vec<u8> = (0..row_bytes * h as usize)
+            .map(|i| u8::try_from(i * 37 % 251).unwrap())
+            .collect();
+        let bit = |x: u32, y: u32| {
+            data[y as usize * row_bytes + (x / 8) as usize] >> (7 - x % 8) & 1 == 1
+        };
+        let gray = raw("/DeviceGray", 1, &data, w, h);
+        let gray = gray.data.as_cpu().unwrap();
+        let stencil = decode_stencil(&stencil_dict(None), &data, w, h);
+        let inverted = decode_stencil(
+            &stencil_dict(Some(vec![Object::Integer(1), Object::Integer(0)])),
+            &data,
+            w,
+            h,
+        );
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                let level = if bit(x, y) { 0xFF } else { 0x00 };
+                assert_eq!(gray[i], level, "gray ({x}, {y})");
+                assert_eq!(stencil[i], level, "stencil ({x}, {y})");
+                assert_eq!(inverted[i], !level, "inverted stencil ({x}, {y})");
+            }
+        }
     }
 
     #[test]

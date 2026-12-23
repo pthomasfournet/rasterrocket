@@ -318,6 +318,34 @@ impl Coefficient {
         magnitude as f32
     }
 
+    /// [`Self::reconstructed`] without a region of interest (a shift of
+    /// zero), multiplied by `step`, computed without branches so that a row
+    /// of coefficients vectorises.
+    ///
+    /// The value is that of [`Self::reconstructed`] times `step` in every
+    /// bit: negation commutes with the rounded sum and product, so the
+    /// magnitude plus the midpoint offset is scaled first and the sign
+    /// applied last, and only to a non-zero magnitude, whose value is `+0.0`
+    /// whatever its sign bit. The offset `2^(bit_position - 1)` is built from
+    /// its exponent bits; `bit_position` is at most 31.
+    #[inline(always)]
+    pub(crate) fn reconstructed_scaled(
+        self,
+        state: CoefficientState,
+        irreversible: bool,
+        step: f32,
+    ) -> f32 {
+        let magnitude = self.0 & 0x7FFF_FFFF;
+        let bit_position = u32::from(state.decoded_bit_position());
+        let non_zero = magnitude != 0;
+        let midpoint = non_zero & (irreversible | (bit_position != 0));
+        let half_step = f32::from_bits((bit_position + 126) << 23);
+        let offset = if midpoint { half_step } else { 0.0 };
+        let value = (magnitude as i32 as f32 + offset) * step;
+        let negative = (self.0 >> 31) & u32::from(non_zero);
+        f32::from_bits(value.to_bits() ^ (negative << 31))
+    }
+
     fn set_sign(&mut self, sign: u8) {
         self.0 |= (sign as u32) << 31;
     }
@@ -332,6 +360,12 @@ impl Coefficient {
 }
 
 const COEFFICIENTS_PADDING: u32 = 1;
+
+/// The length of the context array: the 19 context labels of Table D.7,
+/// padded to a power of two, so that a label masked to the array's range
+/// indexes it without a bounds check. Labels are below 19, so the mask
+/// leaves them unchanged.
+const CONTEXT_COUNT: usize = 32;
 
 /// Store the significances of each neighbor for a specific coefficient.
 /// The order from MSB to LSB is as follows:
@@ -432,8 +466,9 @@ pub(crate) struct BitPlaneDecodeContext {
     max_coding_passes: u8,
     /// The type of sub-band the current code block belongs to.
     sub_band_type: SubBandType,
-    /// The arithmetic decoder contexts for each context label.
-    contexts: [ArithmeticDecoderContext; 19],
+    /// The arithmetic decoder contexts for each context label (see
+    /// [`CONTEXT_COUNT`]).
+    contexts: [ArithmeticDecoderContext; CONTEXT_COUNT],
     /// The bit position for the current bitplane.
     current_bit_position: u8,
 }
@@ -453,7 +488,7 @@ impl Default for BitPlaneDecodeContext {
             max_coding_passes: 0,
             strict: false,
             sub_band_type: SubBandType::LowLow,
-            contexts: [ArithmeticDecoderContext::default(); 19],
+            contexts: [ArithmeticDecoderContext::default(); CONTEXT_COUNT],
             current_bit_position: 0,
         }
     }
@@ -555,8 +590,9 @@ impl BitPlaneDecodeContext {
         self.coefficients[pos.index(self.padded_width)].set_sign(sign);
     }
 
+    #[inline(always)]
     fn arithmetic_decoder_context(&mut self, ctx_label: u8) -> &mut ArithmeticDecoderContext {
-        &mut self.contexts[ctx_label as usize]
+        &mut self.contexts[usize::from(ctx_label) & (CONTEXT_COUNT - 1)]
     }
 
     /// Reset each context to the initial state defined in table D.7.
@@ -1277,7 +1313,7 @@ mod fast_path {
             if !already_known_significant {
                 let ctx_label =
                     zero_contexts[((*flags >> shift) & FLAG_SIGNIFICANT_NEIGHBORS) as usize];
-                if decoder.read_bit(&mut ctx.contexts[ctx_label as usize]) == 0 {
+                if decoder.read_bit(ctx.arithmetic_decoder_context(ctx_label)) == 0 {
                     return;
                 }
             }
@@ -1345,7 +1381,7 @@ mod fast_path {
 
         if should_propagate {
             let ctx_label = zero_contexts[(shifted_flags & FLAG_SIGNIFICANT_NEIGHBORS) as usize];
-            let bit = decoder.read_bit(&mut ctx.contexts[ctx_label as usize]);
+            let bit = decoder.read_bit(ctx.arithmetic_decoder_context(ctx_label));
             *flags |= FLAG_ZERO_CODED_THIS << shift;
 
             if bit == 1 {
@@ -1409,7 +1445,7 @@ mod fast_path {
 
         if should_decode_refinement {
             let ctx_label = magnitude_refinement_context(shifted_flags);
-            let bit = decoder.read_bit(&mut ctx.contexts[ctx_label as usize]);
+            let bit = decoder.read_bit(ctx.arithmetic_decoder_context(ctx_label));
             let coefficient_idx =
                 column.coefficient_idx + coefficient_in_stripe as usize * column.stride;
             if bit == 1 {
@@ -1455,7 +1491,7 @@ mod fast_path {
             | (((shifted_flags & FLAG_SIGNIFICANT_BOTTOM) != 0) as u32) << 7;
 
         let (ctx_label, xor_bit) = SIGN_CONTEXT_STRIPE_LOOKUP[lookup as usize];
-        decoder.read_bit(&mut ctx.contexts[ctx_label as usize]) ^ xor_bit as u32
+        decoder.read_bit(ctx.arithmetic_decoder_context(ctx_label)) ^ xor_bit as u32
     }
 
     #[inline(always)]
@@ -1694,5 +1730,55 @@ mod fast_path {
             | ((((flags & FLAG_SIGNIFICANT_RIGHT as usize) != 0) as usize) << 2)
             | ((((flags & FLAG_SIGNIFICANT_BOTTOM_RIGHT as usize) != 0) as usize) << 1)
             | (((flags & FLAG_SIGNIFICANT_BOTTOM as usize) != 0) as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Coefficient, CoefficientState};
+
+    /// The branch-free reconstruction equals the branching one times the
+    /// step in every bit, over every bit position, both signs, both
+    /// wavelets, and magnitudes and steps across the range.
+    #[test]
+    fn scaled_reconstruction_matches_reconstruction() {
+        let magnitudes = [
+            0,
+            1,
+            2,
+            3,
+            5,
+            0x80,
+            0xFFFF,
+            0x0012_3457,
+            0x00FF_FFFF,
+            0x0100_0001,
+            0x4000_0000,
+            0x7FFF_FFFF,
+        ];
+        // Dequantisation steps are finite and positive.
+        let steps = [1.0, 0.375, 3.0e-5, 1.7, 1.0e30];
+        for bit_position in 0..=31 {
+            let state = CoefficientState::with_decoded_bit_position(bit_position);
+            for &magnitude in &magnitudes {
+                for sign in 0..2 {
+                    let coefficient = Coefficient::from_sign_magnitude(sign, magnitude);
+                    for irreversible in [false, true] {
+                        for &step in &steps {
+                            let expected =
+                                coefficient.reconstructed(&state, irreversible, 0) * step;
+                            let actual =
+                                coefficient.reconstructed_scaled(state, irreversible, step);
+                            assert_eq!(
+                                actual.to_bits(),
+                                expected.to_bits(),
+                                "{magnitude:#x} sign {sign} bit {bit_position} \
+                                 irreversible {irreversible} step {step}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

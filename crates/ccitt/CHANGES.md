@@ -24,6 +24,14 @@ unless the entry says otherwise.
   compare the output with bit strings written from the T.4 and T.6 code
   tables, independent of `tables.rs`.
 
+- `encode.rs`: `changes_of_row` and `Encoder::encode_packed_row` find the
+  changes of a packed row 64 pixels at a time: each big-endian word is
+  XORed with itself shifted one pixel right (the previous word's last
+  pixel shifted in), and the set bits of the result, reversed, are taken
+  by trailing-zero counts; the bits past the width are masked off.  The
+  coded output is unchanged; a test checks the changes against a
+  pixel-by-pixel scan over widths around the byte and word boundaries.
+
 ## Upstream changes brought over
 
 - `4f7d16fab` (#1733): the decoder's per-row colour-change list grows
@@ -77,12 +85,12 @@ decoded without a panic. Left out, none of them changing a decoded row:
   newer crates.io releases and RustSec advisories after that base. Bring
   wanted upstream changes over by hand and update `UPSTREAM.toml`.
 
-- `Cargo.toml`: `rust-version` is inherited from the workspace (1.100), so
-  every crate of the repository builds with the same minimum toolchain;
-  the other workspace-inherited fields are resolved to values; `publish =
-  false`; upstream's workspace lint set is not inherited (an empty `[lints]`
-  table states it), so the crate is
-  linted with clippy's defaults.
+- `Cargo.toml`: `rust-version` is upstream's, 1.92, so clippy's MSRV-gated
+  lints judge upstream's code by the toolchain it was written for (the
+  repository's own crates declare 1.100); the other workspace-inherited
+  fields are resolved to values; `publish = false`; upstream's workspace
+  lint set is not inherited (an empty `[lints]` table states it), so the
+  crate is linted with clippy's defaults.
 
 - `LICENSE-APACHE`, `LICENSE-MIT`: upstream's symlinks to its repository
   root replaced by the files themselves.

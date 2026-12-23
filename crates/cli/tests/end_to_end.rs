@@ -123,6 +123,31 @@ fn d3d12_backend_without_the_backend_names_what_is_missing() {
     assert_eq!(outputs(dir.path()), Vec::<String>::new());
 }
 
+/// `PDF_RASTER_BACKEND=vaapi` in a build without VA-API exits non-zero and
+/// names the missing feature, as the other forced backends do; `--backend`
+/// overrides the variable.
+#[test]
+#[cfg(not(feature = "vaapi"))]
+fn vaapi_from_the_environment_without_the_feature_is_refused() {
+    let (dir, input) = workdir(&two_page_pdf());
+    let run = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rrocket"))
+            .env("PDF_RASTER_BACKEND", " VAAPI ")
+            .args(["--no-ram", "-r", "36", "-l", "1"])
+            .args(flags)
+            .arg(&input)
+            .arg(dir.path().join("out"))
+            .output()
+            .expect("run rrocket")
+    };
+    let out = run(&[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("built without VA-API"), "{stderr}");
+    assert_eq!(outputs(dir.path()), Vec::<String>::new());
+    assert_success(&run(&["--backend", "cpu"]));
+}
+
 /// The names of the files in `dir`, sorted, without `in.pdf`.
 fn outputs(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
@@ -990,6 +1015,7 @@ fn hide_annotations_draws_the_page_content_alone() {
 }
 
 /// A `.cbt` (tar) archive holding the single file `name` of contents `data`.
+#[cfg(feature = "comic")]
 fn tar_of(name: &str, data: &[u8]) -> Vec<u8> {
     let mut header = [0u8; 512];
     let mut put = |at: usize, field: &[u8]| header[at..at + field.len()].copy_from_slice(field);
@@ -1012,6 +1038,7 @@ fn tar_of(name: &str, data: &[u8]) -> Vec<u8> {
 
 /// A PDF inside a comic archive is rendered with the session flags of the
 /// PDF path: `--hide-annotations` leaves the annotated page blank.
+#[cfg(feature = "comic")]
 #[test]
 fn comic_embedded_pdf_honours_session_flags() {
     let dir = tempfile::tempdir().expect("create temp dir");
@@ -1037,6 +1064,7 @@ fn comic_embedded_pdf_honours_session_flags() {
 /// A comic run reports each page under `--progress`, writes its pages in
 /// order, and a page selection that selects nothing reads as on the PDF
 /// path, not as a malformed archive.
+#[cfg(feature = "comic")]
 #[test]
 fn comic_pages_report_progress_and_selection_errors_name_no_archive() {
     let dir = tempfile::tempdir().expect("create temp dir");
@@ -1376,11 +1404,14 @@ fn depth_16_refuses_8_bit_and_bilevel_outputs() {
         );
         assert_eq!(outputs(dir.path()), Vec::<String>::new(), "{flags:?}");
     }
-    let dir = tempfile::tempdir().expect("create temp dir");
-    let input = dir.path().join("in.cbt");
-    std::fs::write(&input, tar_of("book.pdf", &annotated_pdf())).expect("write archive");
-    assert_success(&rrocket(dir.path(), &input, &["--depth", "16", "--gray"]));
-    assert_eq!(pnm_header(&dir.path().join("out-1.pgm"))[3], "65535");
+    #[cfg(feature = "comic")]
+    {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let input = dir.path().join("in.cbt");
+        std::fs::write(&input, tar_of("book.pdf", &annotated_pdf())).expect("write archive");
+        assert_success(&rrocket(dir.path(), &input, &["--depth", "16", "--gray"]));
+        assert_eq!(pnm_header(&dir.path().join("out-1.pgm"))[3], "65535");
+    }
 }
 
 /// The levels of the gradient page's axial ramp at each depth, read back
@@ -1967,6 +1998,7 @@ fn camera_stages_clean_16_bit_pages() {
 }
 
 /// A comic archive renders at 16 bits: a 16-bit image keeps its samples.
+#[cfg(feature = "comic")]
 #[test]
 fn comic_pages_render_at_16_bits() {
     use tiff::encoder::{TiffEncoder, colortype};
@@ -2064,8 +2096,8 @@ fn tilted_bars_pdf() -> Vec<u8> {
 }
 
 /// `--deskew` straightens a tilted gray page, leaves a page without a
-/// confident angle as it is, and is refused with colour output as the
-/// library refuses it.
+/// confident angle as it is, takes a gray output profile as gray output,
+/// and is refused with colour output as the library refuses it.
 #[test]
 fn deskew_straightens_gray_pages_and_refuses_colour() {
     let (dir, input) = workdir(&tilted_bars_pdf());
@@ -2116,14 +2148,33 @@ fn deskew_straightens_gray_pages_and_refuses_colour() {
         assert_eq!(outputs(dir.path()), Vec::<String>::new(), "{flags:?}");
     }
     let (dir, input) = workdir(&two_page_pdf());
+    let gray_profile = icc_fixture("printer-gray-v4.icc");
+    let gray_profile = gray_profile.to_str().unwrap();
     for flags in [
         &["--deskew", "--mono", "--png"][..],
         &["--deskew", "--gray", "--depth", "16", "--png"],
+        &["--deskew", "--output-profile", gray_profile],
     ] {
         let mut args = vec!["-r", "72", "-l", "1"];
         args.extend_from_slice(flags);
         assert_success(&rrocket(dir.path(), &input, &args));
     }
+    let rgb_profile = icc_fixture("printer-rgb-v4.icc");
+    let out = rrocket(
+        dir.path(),
+        &input,
+        &[
+            "--deskew",
+            "--output-profile",
+            rgb_profile.to_str().unwrap(),
+        ],
+    );
+    assert!(!out.status.success(), "an RGB output profile is refused");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--deskew applies to gray pages only"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// A born-digital letter page: lines of Helvetica text on white paper.

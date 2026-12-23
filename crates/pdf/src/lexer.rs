@@ -89,6 +89,20 @@ pub fn decode_name(raw: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 /// Returns decoded bytes (escape sequences resolved, nesting handled).
 pub(crate) fn read_literal_string(src: &[u8], pos: &mut usize) -> Vec<u8> {
     *pos += 1; // skip '('
+    decode_literal_string(src, pos)
+}
+
+/// Decode a literal string from `pos`, just past its opening parenthesis.
+///
+/// Decoding runs through the closing parenthesis or the end of `src`;
+/// `*pos` ends after the closing parenthesis.  Balanced parentheses are part of the value,
+/// and the escapes of ISO 32000-2 §7.3.4.2 are resolved: a backslash
+/// before a byte that begins no escape is dropped and that byte kept, and
+/// a backslash before an end-of-line marker (CR, LF or CR LF) removes both.
+///
+/// Shared by the object parser and the content-stream tokenizer, which
+/// read the same syntax.
+pub fn decode_literal_string(src: &[u8], pos: &mut usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut depth = 1usize;
     while *pos < src.len() {
@@ -121,10 +135,11 @@ pub(crate) fn read_literal_string(src: &[u8], pos: &mut usize) -> Vec<u8> {
                     b'(' => out.push(b'('),
                     b')' => out.push(b')'),
                     b'\\' => out.push(b'\\'),
-                    b'\r'
-                        // Line continuation — CRLF or bare CR.
-                        if src.get(*pos) == Some(&b'\n') => {
-                        *pos += 1;
+                    b'\r' => {
+                        // Line continuation: CR LF or a bare CR.
+                        if src.get(*pos) == Some(&b'\n') {
+                            *pos += 1;
+                        }
                     }
                     b'\n' => {} // Line continuation.
                     d if d.is_ascii_digit() && d < b'8' => {
@@ -145,7 +160,8 @@ pub(crate) fn read_literal_string(src: &[u8], pos: &mut usize) -> Vec<u8> {
                         )]
                         out.push(val as u8);
                     }
-                    _ => {} // Unknown escape — ignore backslash per spec.
+                    // No escape: the backslash is dropped, the byte kept.
+                    other => out.push(other),
                 }
             }
             other => out.push(other),
@@ -161,14 +177,15 @@ pub(crate) fn read_hex_string(src: &[u8], pos: &mut usize) -> Vec<u8> {
     decode_hex_digits(src, pos)
 }
 
-/// Decode hexadecimal digit pairs from `pos` up to and including the next
-/// `>`, or to the end of `src`, skipping PDF whitespace; `*pos` ends after
-/// the `>`.  A final unpaired digit is read as if followed by `0`, and a
+/// Decode hexadecimal digit pairs from `pos`.
+///
+/// Decoding runs up to and including the next `>`, or to the end of `src`,
+/// skipping PDF whitespace; `*pos` ends after the `>`.  A final unpaired digit is read as if followed by `0`, and a
 /// byte that is not a hex digit reads as `0` (see [`hex_nibble`]).
 ///
 /// Shared by hex strings (ISO 32000-2 §7.3.4.3) and the `ASCIIHexDecode`
 /// filter (§7.4.2), which have the same syntax.
-pub(crate) fn decode_hex_digits(src: &[u8], pos: &mut usize) -> Vec<u8> {
+pub fn decode_hex_digits(src: &[u8], pos: &mut usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut hi: Option<u8> = None;
     while *pos < src.len() {

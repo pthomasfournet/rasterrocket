@@ -88,6 +88,28 @@ pub struct SessionConfig {
     /// [`ForceD3d12`](BackendPolicy::ForceD3d12), in a Windows build with the
     /// `d3d12` feature; every other policy ignores it.
     pub d3d12_device: Option<String>,
+    /// CUDA device of the CUDA context (ICC transforms, the device image
+    /// cache and its blit kernel) under
+    /// [`ForceCuda`](BackendPolicy::ForceCuda) and
+    /// [`ForceVaapi`](BackendPolicy::ForceVaapi), and of the GPU pages
+    /// ([`gpu_pages`](Self::gpu_pages)) under `ForceCuda`, or `None` for
+    /// CUDA device 0.
+    ///
+    /// The selectors of [`vulkan_device`](Self::vulkan_device), over the
+    /// CUDA devices in the driver's order (the ordinals `nvidia-smi` and
+    /// `CUDA_VISIBLE_DEVICES` use, unless `CUDA_DEVICE_ORDER` changes it),
+    /// by index or by a substring of the name the driver gives.
+    /// A value that does not resolve to exactly one device makes
+    /// [`open_session`] return [`RasterError::InvalidOptions`] listing the
+    /// devices.  The nvJPEG and nvJPEG2000 decoders and the NPP deskew stay
+    /// on device 0.
+    ///
+    /// [`SessionConfig::with_policy`] sets `None`; [`SessionConfig::default`]
+    /// reads `PDF_RASTER_CUDA_DEVICE` (see
+    /// [`SessionConfig::cuda_device_from_env`]).  Only relevant when the
+    /// `gpu-icc`, `cache` or `cuda` feature is enabled; every other policy
+    /// ignores it.
+    pub cuda_device: Option<String>,
     /// Whether to spawn the image-cache prefetcher at session open.
     /// Default `false` — opt-in because the prefetcher reads every
     /// page's resource dict eagerly, which is wasted work for short
@@ -185,6 +207,18 @@ pub struct SessionConfig {
     /// `false` scan-converts at pixel centres, giving hard bilevel edges;
     /// such fills always run on the CPU.
     pub vector_antialias: bool,
+    /// Whether a layered (mixed raster content) scan is drawn as its text
+    /// layers alone, for OCR.
+    ///
+    /// Default `false`.  `true` paints each image drawn through a bilevel
+    /// mask (a stencil `/Mask`, or an `/SMask` of one bit a sample), a
+    /// layered scan's text layer, black through its mask without decoding
+    /// its own samples, and leaves out each image that is not a text layer
+    /// whose drawn box contains the box of a text layer the page's content
+    /// stream draws: the scan's background.  Lossy: the colours of the text
+    /// and the background, photographs in it included, are lost; the
+    /// page's other content draws as it does without it.
+    pub text_layers_only: bool,
     /// Whether overprint (`OP`, `op`, `OPM`; PDF 2.0 §8.6.7) is simulated.
     ///
     /// Default `false`: every object knocks out what lies beneath it.  `true`
@@ -262,7 +296,8 @@ pub struct SessionConfig {
     /// Whether pages are rendered whole on a GPU beside the CPU workers:
     /// on Vulkan under [`Auto`](BackendPolicy::Auto) and
     /// [`ForceVulkan`](BackendPolicy::ForceVulkan), on Direct3D 12 under
-    /// [`ForceD3d12`](BackendPolicy::ForceD3d12).
+    /// [`ForceD3d12`](BackendPolicy::ForceD3d12), on CUDA under
+    /// [`ForceCuda`](BackendPolicy::ForceCuda).
     ///
     /// Default `false`.  `true` under [`Auto`](BackendPolicy::Auto) opens
     /// the device of [`vulkan_device`](Self::vulkan_device) on a thread of
@@ -270,7 +305,9 @@ pub struct SessionConfig {
     /// job none of whose pages can never opens it; under
     /// [`ForceVulkan`](BackendPolicy::ForceVulkan) and
     /// [`ForceD3d12`](BackendPolicy::ForceD3d12) the session's device is
-    /// used.  A page whose every paint the GPU raster renders (fills,
+    /// used, and under [`ForceCuda`](BackendPolicy::ForceCuda) the device
+    /// of [`cuda_device`](Self::cuda_device), opened with the session.  A
+    /// page whose every paint the GPU raster renders (fills,
     /// strokes and text in solid colours, images, forms and annotation
     /// appearances, under path clips and soft masks, `Normal` blend) is
     /// rendered on it, byte-identical to the CPU at 8 and 16 bits: its
@@ -279,18 +316,20 @@ pub struct SessionConfig {
     /// warning then; while no device is open afterwards, pages render on
     /// the CPU), records the page and waits for the device, which renders one page at a time
     /// while up to two others stage their inputs or read their pixels
-    /// back.  Every other page, and every band of
-    /// [`render_page_bands`](crate::render_page_bands), renders on the
-    /// CPU, with the same bytes.
+    /// back.  Every other page renders on the CPU, with the same bytes.
+    /// [`render_page_bands`](crate::render_page_bands) offers a page of
+    /// several bands to the device whole, and draws it in bands on the CPU
+    /// only when the device declines it.
     /// [`PageDiagnostics::device_page`](crate::PageDiagnostics::device_page)
     /// reports where each page rendered and why.  A device that does not
     /// open is logged at `error` and leaves every page on the CPU.
     ///
     /// Requires [`policy`](Self::policy) [`Auto`](BackendPolicy::Auto) or
     /// [`ForceVulkan`](BackendPolicy::ForceVulkan) in a build with the
-    /// `vulkan` feature, or [`ForceD3d12`](BackendPolicy::ForceD3d12) in a
-    /// Windows build with the `d3d12` feature, and
-    /// [`vector_antialias`](Self::vector_antialias); otherwise
+    /// `vulkan` feature, [`ForceD3d12`](BackendPolicy::ForceD3d12) in a
+    /// Windows build with the `d3d12` feature, or
+    /// [`ForceCuda`](BackendPolicy::ForceCuda) in a build with the `cuda`
+    /// feature, and [`vector_antialias`](Self::vector_antialias); otherwise
     /// [`open_session`] returns [`RasterError::InvalidOptions`] (see
     /// [`check_gpu_pages`](Self::check_gpu_pages)).
     pub gpu_pages: bool,
@@ -301,15 +340,19 @@ pub struct SessionConfig {
     /// [`vulkan_device`](Self::vulkan_device) takes; Direct3D 12 adapters
     /// under [`ForceD3d12`](BackendPolicy::ForceD3d12), each a selector as
     /// [`d3d12_device`](Self::d3d12_device) takes (`warp` or its index
-    /// names the WARP adapter).  The one entry `all` is every usable GPU of
-    /// the API (discrete, integrated or virtual), never a CPU
-    /// implementation of Vulkan or the WARP adapter.
+    /// names the WARP adapter); CUDA devices under
+    /// [`ForceCuda`](BackendPolicy::ForceCuda), each a selector as
+    /// [`cuda_device`](Self::cuda_device) takes.  The one entry `all` is
+    /// every usable GPU of the API (discrete, integrated or virtual, every
+    /// CUDA device), never a CPU implementation of Vulkan or the WARP
+    /// adapter.
     ///
     /// Default empty: the GPU pages render on the device of
     /// [`vulkan_device`](Self::vulkan_device) under
     /// [`Auto`](BackendPolicy::Auto), and on the session's device under
-    /// [`ForceVulkan`](BackendPolicy::ForceVulkan) and
-    /// [`ForceD3d12`](BackendPolicy::ForceD3d12).
+    /// [`ForceVulkan`](BackendPolicy::ForceVulkan),
+    /// [`ForceD3d12`](BackendPolicy::ForceD3d12) and
+    /// [`ForceCuda`](BackendPolicy::ForceCuda).
     /// With several devices each page takes the open device where it
     /// expects the shortest wait (the pages the device holds and itself,
     /// times the device's recent mean time per page raster), so a faster device takes more
@@ -317,8 +360,9 @@ pub struct SessionConfig {
     /// [`Auto`](BackendPolicy::Auto) the devices are opened, each on a
     /// thread of its own, when the first page that may render on one asks
     /// for one, and a page waits for the first to open; under
-    /// [`ForceVulkan`](BackendPolicy::ForceVulkan) and
-    /// [`ForceD3d12`](BackendPolicy::ForceD3d12) [`open_session`] opens
+    /// [`ForceVulkan`](BackendPolicy::ForceVulkan),
+    /// [`ForceD3d12`](BackendPolicy::ForceD3d12) and
+    /// [`ForceCuda`](BackendPolicy::ForceCuda) [`open_session`] opens
     /// every one and fails as it fails for its own device.
     /// [`RasterSession::device_page_counts`](crate::RasterSession::device_page_counts)
     /// counts the pages each device rendered, by its name (the adapter
@@ -404,6 +448,7 @@ impl SessionConfig {
             vaapi_device: DEFAULT_VAAPI_DEVICE.to_owned(),
             vulkan_device: None,
             d3d12_device: None,
+            cuda_device: None,
             #[cfg(feature = "cache")]
             prefetch: false,
             #[cfg(feature = "cache")]
@@ -416,6 +461,7 @@ impl SessionConfig {
             annotations: true,
             text_antialias: true,
             vector_antialias: true,
+            text_layers_only: false,
             overprint: false,
             font_dirs: Vec::new(),
             system_fonts: true,
@@ -497,8 +543,10 @@ impl SessionConfig {
     /// ([`gpu_pages`](Self::gpu_pages)): [`policy`](Self::policy)
     /// [`Auto`](BackendPolicy::Auto) or
     /// [`ForceVulkan`](BackendPolicy::ForceVulkan) in a build with the
-    /// `vulkan` feature, or [`ForceD3d12`](BackendPolicy::ForceD3d12) in a
-    /// Windows build with the `d3d12` feature, and
+    /// `vulkan` feature, [`ForceD3d12`](BackendPolicy::ForceD3d12) in a
+    /// Windows build with the `d3d12` feature, or
+    /// [`ForceCuda`](BackendPolicy::ForceCuda) in a build with the `cuda`
+    /// feature, and
     /// [`vector_antialias`](Self::vector_antialias) on, since the device
     /// raster paints antialiased coverage only.  [`open_session`] applies
     /// the same check; calling it first refuses the combination before any
@@ -527,7 +575,16 @@ impl SessionConfig {
         };
         let vulkan = cfg!(feature = "vulkan");
         let d3d12 = cfg!(all(windows, feature = "d3d12"));
+        let cuda = cfg!(feature = "cuda");
         match self.policy {
+            BackendPolicy::ForceCuda if cuda => {}
+            BackendPolicy::ForceCuda => {
+                return refuse(
+                    "on CUDA (backend `cuda`) needs a build with the `cuda` feature; rebuild \
+                     with `--features cuda` or drop --gpu-pages"
+                        .to_owned(),
+                );
+            }
             BackendPolicy::ForceD3d12 if d3d12 => {}
             BackendPolicy::ForceD3d12 if cfg!(windows) => {
                 return refuse(
@@ -543,14 +600,15 @@ impl SessionConfig {
                         .to_owned(),
                 );
             }
-            _ if !vulkan && !d3d12 => {
+            _ if !vulkan && !d3d12 && !cuda => {
                 return refuse(
                     if cfg!(windows) {
-                        "needs a build with the `vulkan` or `d3d12` feature; rebuild with \
-                         `--features vulkan` or `--features d3d12`, or drop --gpu-pages"
+                        "needs a build with the `vulkan`, `d3d12` or `cuda` feature; rebuild \
+                         with `--features vulkan`, `--features d3d12` or `--features cuda`, or \
+                         drop --gpu-pages"
                     } else {
-                        "needs a build with the `vulkan` feature; rebuild with \
-                         `--features vulkan` or drop --gpu-pages"
+                        "needs a build with the `vulkan` or `cuda` feature; rebuild with \
+                         `--features vulkan` or `--features cuda`, or drop --gpu-pages"
                     }
                     .to_owned(),
                 );
@@ -564,13 +622,20 @@ impl SessionConfig {
                 ));
             }
             _ => {
-                let (apis, backends) = if cfg!(windows) {
-                    (
+                let (apis, backends) = match (cfg!(windows), cuda) {
+                    (true, true) => (
+                        "Vulkan, Direct3D 12 or CUDA",
+                        "--backend auto, --backend vulkan, --backend d3d12 or --backend cuda",
+                    ),
+                    (true, false) => (
                         "Vulkan or Direct3D 12",
                         "--backend auto, --backend vulkan or --backend d3d12",
-                    )
-                } else {
-                    ("Vulkan", "--backend auto or --backend vulkan")
+                    ),
+                    (false, true) => (
+                        "Vulkan or CUDA",
+                        "--backend auto, --backend vulkan or --backend cuda",
+                    ),
+                    (false, false) => ("Vulkan", "--backend auto or --backend vulkan"),
                 };
                 return refuse(format!(
                     "runs on {apis}, which backend `{0}` (`policy`, --backend {0} or \
@@ -644,6 +709,15 @@ impl SessionConfig {
         selector_from_env(D3D12_DEVICE_ENV)
     }
 
+    /// The CUDA device selector named by the `PDF_RASTER_CUDA_DEVICE`
+    /// environment variable, read as
+    /// [`vulkan_device_from_env`](Self::vulkan_device_from_env) reads its
+    /// own.
+    #[must_use]
+    pub fn cuda_device_from_env() -> Option<String> {
+        selector_from_env(CUDA_DEVICE_ENV)
+    }
+
     /// The font directories named by the `RROCKET_FONT_DIR` environment
     /// variable, in the platform's `PATH` syntax
     /// (`/opt/fonts:/home/me/fonts` on Unix), in order; empty when unset.
@@ -682,6 +756,9 @@ pub(super) const VULKAN_DEVICE_ENV: &str = "PDF_RASTER_VULKAN_DEVICE";
 /// Environment variable read by [`SessionConfig::d3d12_device_from_env`].
 pub(super) const D3D12_DEVICE_ENV: &str = "PDF_RASTER_D3D12_DEVICE";
 
+/// Environment variable read by [`SessionConfig::cuda_device_from_env`].
+pub(super) const CUDA_DEVICE_ENV: &str = "PDF_RASTER_CUDA_DEVICE";
+
 /// Environment variable read by [`SessionConfig::font_dirs_from_env`].
 const FONT_DIR_ENV: &str = "RROCKET_FONT_DIR";
 
@@ -690,13 +767,16 @@ impl Default for SessionConfig {
     /// Vulkan device from `PDF_RASTER_VULKAN_DEVICE`
     /// ([`SessionConfig::vulkan_device_from_env`]), D3D12 adapter from
     /// `PDF_RASTER_D3D12_DEVICE`
-    /// ([`SessionConfig::d3d12_device_from_env`]), font directories from
+    /// ([`SessionConfig::d3d12_device_from_env`]), CUDA device from
+    /// `PDF_RASTER_CUDA_DEVICE` ([`SessionConfig::cuda_device_from_env`]),
+    /// font directories from
     /// `RROCKET_FONT_DIR` ([`SessionConfig::font_dirs_from_env`]), every
     /// other field as in [`SessionConfig::with_policy`].
     fn default() -> Self {
         let mut config = Self::with_policy(BackendPolicy::from_env());
         config.vulkan_device = Self::vulkan_device_from_env();
         config.d3d12_device = Self::d3d12_device_from_env();
+        config.cuda_device = Self::cuda_device_from_env();
         config.font_dirs = Self::font_dirs_from_env();
         config
     }

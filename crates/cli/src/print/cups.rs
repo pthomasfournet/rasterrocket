@@ -12,7 +12,7 @@ use color::SampleDepth;
 use encode::{IccProfile, PdfPage, PdfWriter};
 
 use super::{Duplex, PageOut, Spool, spool_dir};
-use crate::args::Args;
+use crate::args::Config;
 use crate::deliver;
 use crate::render::{OUTPUT_BUFFER_BYTES, RenderError};
 
@@ -38,13 +38,13 @@ struct Submission<'a> {
 }
 
 impl<'a> Submission<'a> {
-    /// The job `args` asks for.
-    fn of(args: &'a Args) -> Self {
+    /// The job `config` asks for.
+    fn of(config: &'a Config) -> Self {
         Self {
-            printer: args.printer.as_deref(),
-            copies: args.copies,
-            duplex: args.duplex,
-            title: super::job_title(args.input()),
+            printer: config.flags.printer.as_deref(),
+            copies: config.flags.copies,
+            duplex: config.flags.duplex,
+            title: super::job_title(config.flags.input()),
         }
     }
 }
@@ -76,14 +76,14 @@ fn lp_options(job: &Submission<'_>) -> Vec<String> {
 }
 
 /// Open an anonymous temporary file in [`spool_dir`] and begin the PDF of
-/// the job `args` asks for, whose pages hold images of samples of its
+/// the job `config` asks for, whose pages hold images of samples of its
 /// depth, each tagged with its output profile when given.
 ///
 /// # Errors
 ///
 /// The file could not be created or its first bytes written.
-pub(crate) fn begin(args: &Args) -> Result<Spool<Document>, String> {
-    create(args.depth(), args.output_icc.as_ref()).map_err(|e| e.to_string())
+pub(crate) fn begin(config: &Config) -> Result<Spool<Document>, String> {
+    create(config.flags.depth(), config.output_icc()).map_err(|e| e.to_string())
 }
 
 /// [`begin`] for pages of `depth`, tagged with `icc` when given.
@@ -115,15 +115,15 @@ fn finish(spool: Spool<Document>) -> Result<File, String> {
     Ok(file)
 }
 
-/// Complete the document and submit it as the job `args` asks for, `lp`
+/// Complete the document and submit it as the job `config` asks for, `lp`
 /// reading it from its standard input.
 ///
 /// # Errors
 ///
 /// No page was written, the document could not be completed, or `lp`
 /// refused it.
-pub(crate) fn complete(spool: Spool<Document>, args: &Args) -> Result<(), String> {
-    let job = Submission::of(args);
+pub(crate) fn complete(spool: Spool<Document>, config: &Config) -> Result<(), String> {
+    let job = Submission::of(config);
     let file = finish(spool).map_err(|e| format!("the print document was not written: {e}"))?;
     deliver::submit(
         "lp",

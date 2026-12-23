@@ -25,7 +25,6 @@ members = [
     "crates/harfrust",
     "crates/rav1d",
     "crates/zune_jpeg",
-    "crates/font_test_data",
     "crates/chrono",
 ]
 # Every member but `pdf_bridge`, whose build script needs a poppler source
@@ -52,7 +51,6 @@ default-members = [
     "crates/harfrust",
     "crates/rav1d",
     "crates/zune_jpeg",
-    "crates/font_test_data",
     "crates/chrono",
 ]
 
@@ -81,12 +79,14 @@ zip          = { version = "9", default-features = false, features = ["deflate-f
 sevenz-rust2 = { version = "0.28", default-features = false }
 tar          = { version = "0.4" }
 image-webp   = { version = "0.2" }
-tiff         = { version = "0.11" }
+# Without `jpeg`: the comic decoder decodes JPEG-compressed TIFF chunks
+# itself, with the local JPEG fork.
+tiff         = { version = "0.11", default-features = false, features = ["deflate", "fax", "lzw"] }
 # Zlib and LZW streams: decoded by the parser, encoded by the TIFF writer.
 flate2       = { version = "1", features = ["zlib-rs"] }
 weezl        = { version = "0.2" }
 # JPEG decoding: images in documents and archives, and encoder tests.  The
-# local fork; the patch below gives it to registry dependents as well.
+# local fork.
 zune-jpeg    = { path = "crates/zune_jpeg", version = "0.5.15" }
 # Property tests.  Without the default `fork` and `timeout` features, which
 # run each case in a subprocess and pull in tempfile and rusty-fork.
@@ -99,8 +99,6 @@ proptest     = { version = "1.12", default-features = false, features = ["std"] 
 [patch.crates-io]
 read-fonts = { path = "crates/read_fonts" }
 skrifa     = { path = "crates/skrifa" }
-# The local zune-jpeg fork also decodes the JPEG strips the tiff crate reads.
-zune-jpeg  = { path = "crates/zune_jpeg" }
 # rars depends on chrono for one Windows call; the registry crate is
 # unmaintained.
 chrono     = { path = "crates/chrono" }
@@ -140,3 +138,17 @@ strip      = "none"
 [profile.dev.package.rasterrocket-color]
 opt-level = 3
 
+
+# The image decoders run in the debug suites of every crate that renders
+# images; the suites' time is spent in them.
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.hayro-jpeg2000]
+opt-level = 3
+
+[profile.dev.package.hayro-jbig2]
+opt-level = 3
+
+[profile.dev.package.hayro-ccitt]
+opt-level = 3

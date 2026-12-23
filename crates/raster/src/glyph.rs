@@ -10,8 +10,8 @@ use crate::bitmap::Bitmap;
 use crate::clip::{Clip, ClipResult, ClipRows, RowClip};
 use crate::pipe::{self, PipeSrc, PipeState};
 use crate::simd;
-use color::Pixel;
 use color::convert::div255;
+use color::{Pixel, Sample};
 
 /// A rasterized glyph bitmap as produced by a font renderer.
 ///
@@ -193,6 +193,7 @@ fn blit_aa<P: Pixel>(
     );
     // Hoisted above the row loop to avoid per-row heap allocation.
     let mut run_shape: Vec<u8> = Vec::new();
+    let row_paint = pipe::opaque_paint(bitmap, pipe, src);
 
     for yy in 0..yy_limit {
         #[expect(
@@ -205,6 +206,26 @@ fn blit_aa<P: Pixel>(
             continue;
         };
         let row_off = (y_data_skip + yy) * row_bytes + x_data_skip;
+
+        // A row the clip admits whole composites through the kernel each
+        // of its runs would reach, in one call: zero coverage leaves a
+        // pixel unchanged there.
+        if let Some(paint) = &row_paint
+            && matches!(row_clip, RowClip::Full)
+            && let Some(shape) = data.get(row_off..row_off + xx_limit)
+        {
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "x_start and y are clamped to the bitmap, so non-negative"
+            )]
+            let (x0, row) = (x_start as usize, y as u32);
+            let (pixels, _, _) = bitmap.row_planes_mut(row);
+            if let Some(pixels) = P::Sample::as_u8_mut(pixels) {
+                let nc = paint.ncomps();
+                paint.composite(&mut pixels[x0 * nc..(x0 + xx_limit) * nc], shape);
+                continue;
+            }
+        }
 
         let mut run_start: Option<i32> = None;
         run_shape.clear();
@@ -525,8 +546,9 @@ mod tests {
     use super::*;
     use crate::bitmap::Bitmap;
     use crate::pipe::PipeSrc;
-    use crate::testutil::{make_clip, simple_pipe};
-    use color::Rgb8;
+    use crate::testutil::{make_clip, make_pipe, simple_pipe};
+    use crate::types::BlendMode;
+    use color::{Gray8, Rgb8};
 
     #[test]
     fn blit_aa_glyph_paints_pixels() {
@@ -864,5 +886,185 @@ mod tests {
             assert_eq!(res, ClipResult::AllOutside, "pen ({px}, {py})");
         }
         assert!(bmp.data().iter().all(|&b| b == 0));
+    }
+
+    // ── Whole-row composite of a glyph ─────────────────────────────────────
+
+    /// Coverage of the 8 × 2 glyph [`row_glyph`] blits: runs, gaps and
+    /// partial values in each row.
+    const ROW_COVERAGE: [u8; 16] = [
+        0, 64, 255, 255, 0, 0, 200, 17, //
+        255, 0, 128, 0, 1, 254, 255, 0,
+    ];
+
+    /// The 8 × 2 AA glyph of [`ROW_COVERAGE`] with its origin at its
+    /// top-left corner.
+    fn row_glyph() -> GlyphBitmap<'static> {
+        GlyphBitmap {
+            data: &ROW_COVERAGE,
+            x: 0,
+            y: 0,
+            w: 8,
+            h: 2,
+            aa: true,
+        }
+    }
+
+    /// `src` over `dst` at alpha `a_input · coverage`, the opaque
+    /// destination's source-over.
+    fn over(dst: u8, src: u8, a_input: u8, coverage: u8) -> u8 {
+        let a = u32::from(div255(u32::from(a_input) * u32::from(coverage)));
+        div255((255 - a) * u32::from(dst) + a * u32::from(src))
+    }
+
+    /// Blit [`row_glyph`] at `(1, 1)` onto `bmp` through `pipe` in `colour`.
+    fn blit_row_glyph<P: Pixel>(
+        bmp: &mut Bitmap<P>,
+        pipe: &PipeState<'_, P::Sample>,
+        colour: &[P::Sample],
+    ) {
+        let clip = make_clip(bmp.width, bmp.height);
+        let src = PipeSrc::Solid(colour);
+        blit_glyph::<P>(bmp, &clip, true, pipe, &src, 1, 1, &row_glyph());
+    }
+
+    /// A 10 × 4 RGB bitmap whose every sample is `v`.
+    fn rgb_page(v: u8) -> Bitmap<Rgb8> {
+        Bitmap::new_filled(10, 4, 1, false, v)
+    }
+
+    /// The glyph composites row by row exactly as run by run, for every
+    /// constant alpha: the run-by-run path is forced by tracking painted
+    /// channels, which never changes the colour.
+    #[test]
+    fn whole_row_composite_matches_the_runs() {
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed.to_le_bytes()[0]
+        };
+        for a_input in [255, 254, 200, 128, 1, 0] {
+            let mut rows = rgb_page(0);
+            let mut runs = rgb_page(0);
+            for (a, b) in rows.data_mut().iter_mut().zip(runs.data_mut()) {
+                *a = next();
+                *b = *a;
+            }
+            runs.track_painted().expect("allocates");
+            let colour = [next(), next(), next()];
+            let pipe = make_pipe(a_input, BlendMode::Normal);
+            blit_row_glyph(&mut rows, &pipe, &colour);
+            blit_row_glyph(&mut runs, &pipe, &colour);
+            assert_eq!(rows.data(), runs.data(), "a_input {a_input}");
+        }
+    }
+
+    /// Opaque 8-bit RGB: each pixel is the source over the page at its
+    /// coverage; pixels of zero coverage and outside the glyph keep the page.
+    #[test]
+    fn whole_row_composite_paints_each_pixel_at_its_coverage() {
+        let mut bmp = rgb_page(100);
+        blit_row_glyph(&mut bmp, &make_pipe(200, BlendMode::Normal), &[10, 20, 250]);
+        for y in 0..4u32 {
+            for x in 0..10usize {
+                let cov = match (x, y) {
+                    (1..=8, 1..=2) => ROW_COVERAGE[(y as usize - 1) * 8 + x - 1],
+                    _ => 0,
+                };
+                let px = &bmp.row_bytes(y)[x * 3..x * 3 + 3];
+                let want = [10, 20, 250].map(|c| over(100, c, 200, cov));
+                assert_eq!(px, want, "({x}, {y})");
+            }
+        }
+    }
+
+    /// A one-sample pixel takes the gray composite, one sample per pixel.
+    #[test]
+    fn whole_row_composite_needs_three_samples() {
+        let mut bmp: Bitmap<Gray8> = Bitmap::new_filled(10, 4, 1, false, 100);
+        blit_row_glyph(&mut bmp, &simple_pipe(), &[0]);
+        for x in 0..10usize {
+            let cov = if (1..=8).contains(&x) {
+                ROW_COVERAGE[x - 1]
+            } else {
+                0
+            };
+            assert_eq!(bmp.row_bytes(1)[x], over(100, 0, 255, cov), "x {x}");
+        }
+        assert!(bmp.row_bytes(3).iter().all(|&v| v == 100));
+    }
+
+    /// A bitmap with an alpha plane takes the glyph's coverage into it.
+    #[test]
+    fn whole_row_composite_needs_no_alpha_plane() {
+        let mut bmp: Bitmap<Rgb8> = Bitmap::new(10, 4, 1, true);
+        blit_row_glyph(&mut bmp, &simple_pipe(), &[0, 0, 0]);
+        let alpha = bmp.alpha_plane().expect("alpha plane");
+        assert_eq!(&alpha[11..19], &ROW_COVERAGE[..8]);
+    }
+
+    /// A bitmap tracking painted channels records them where the glyph
+    /// paints.
+    #[test]
+    fn whole_row_composite_needs_no_painted_plane() {
+        let mut bmp = rgb_page(255);
+        bmp.track_painted().expect("allocates");
+        blit_row_glyph(&mut bmp, &simple_pipe(), &[0, 0, 0]);
+        let painted = bmp.painted_row(1).expect("painted plane");
+        for x in 0..10usize {
+            let cov = if (1..=8).contains(&x) {
+                ROW_COVERAGE[x - 1]
+            } else {
+                0
+            };
+            assert_eq!(painted[x] != 0, cov != 0, "x {x}");
+        }
+    }
+
+    /// A blend mode other than `Normal` blends with the page: mid gray
+    /// multiplied over mid gray paints a quarter.
+    #[test]
+    fn whole_row_composite_needs_the_normal_blend() {
+        let mut bmp = rgb_page(128);
+        blit_row_glyph(
+            &mut bmp,
+            &make_pipe(255, BlendMode::Multiply),
+            &[128, 128, 128],
+        );
+        // Column 3 of row 1 has full coverage.
+        assert_eq!(&bmp.row_bytes(1)[9..12], &[64, 64, 64]);
+    }
+
+    /// A paint that writes some channels leaves the others as they are.
+    #[test]
+    fn whole_row_composite_needs_every_channel_painted() {
+        let mut bmp = rgb_page(128);
+        let mut pipe = simple_pipe();
+        pipe.overprint = Some(crate::pipe::ChannelMask::new(0b001));
+        blit_row_glyph(&mut bmp, &pipe, &[0, 0, 0]);
+        assert_eq!(&bmp.row_bytes(1)[9..12], &[0, 128, 128]);
+    }
+
+    /// A row the clip edge crosses keeps the pixels outside the clip.
+    #[test]
+    fn whole_row_composite_needs_the_whole_row_inside_the_clip() {
+        let mut bmp = rgb_page(255);
+        let clip = Clip::new(0.0, 0.0, 4.0, 4.0, false);
+        let src = PipeSrc::Solid(&[0, 0, 0]);
+        blit_glyph::<Rgb8>(
+            &mut bmp,
+            &clip,
+            false,
+            &simple_pipe(),
+            &src,
+            1,
+            1,
+            &row_glyph(),
+        );
+        // Row 1: columns 3 and 4 hold coverage 255; the clip ends at 4.
+        assert_eq!(&bmp.row_bytes(1)[9..12], &[0, 0, 0]);
+        assert_eq!(&bmp.row_bytes(1)[12..15], &[255, 255, 255]);
     }
 }

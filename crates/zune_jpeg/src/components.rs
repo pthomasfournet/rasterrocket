@@ -59,6 +59,9 @@ pub(crate) struct Components {
     /// An up-sampling function, can be basic or SSE, depending
     /// on the platform
     pub up_sampler: UpSampler,
+    /// Samples along a side of a decoded block: 8, or fewer in a decode
+    /// at a reduced size (see `JpegDecoder::set_scale_denominator`).
+    pub block: usize,
     /// How pixels do we need to go to get to the next line?
     pub width_stride: usize,
     /// Component ID for progressive
@@ -163,6 +166,7 @@ impl Components {
             dc_pred: 0,
             dc_diff: 0,
             up_sampler: upsample_no_op,
+            block: 8,
             // set later
             width_stride: horizontal_sample,
             id: a[0],

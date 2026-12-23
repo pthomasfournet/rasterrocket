@@ -5,13 +5,12 @@
 //! identically across input types.
 
 use std::ops::ControlFlow;
-use std::path::Path;
 
 use color::{Gray8, Gray16};
 use comic::{ComicError, ComicOptions, RenderedPage, open_comic};
 use raster::Bitmap;
 
-use crate::args::Args;
+use crate::args::Config;
 use crate::cleanup::Page;
 use crate::render::{self, RenderError};
 
@@ -54,7 +53,7 @@ impl std::fmt::Display for RunError {
 /// Whole-run failures surface as the outer `Err`, whose `Display` carries the
 /// user-facing message.
 pub(crate) fn run(
-    args: &Args,
+    config: &Config,
     spill: &crate::ram::SpillPolicy,
     session: pdf_raster::SessionConfig,
 ) -> Result<(usize, usize), RunError> {
@@ -67,19 +66,19 @@ pub(crate) fn run(
         clippy::cast_possible_truncation,
         reason = "DPI is a small positive value; f64→f32 is exact in practice"
     )]
-    let dpi = args.x_dpi() as f32;
+    let dpi = config.x_dpi() as f32;
     // The default page window decodes every page; page SELECTION (window,
     // odd/even, single) is done once, below, by the same selector the PDF
     // path uses. Windowing here too would double-apply first/last against a
     // shrunken total.
     let mut opts = ComicOptions::new(dpi);
     opts.session = session;
-    opts.depth = args.depth();
-    if let Some(mib) = args.max_archive_mib {
+    opts.depth = config.flags.depth();
+    if let Some(mib) = config.flags.max_archive_mib {
         opts.max_archive_bytes = mib << 20;
     }
 
-    let mut pages = open_comic(Path::new(args.input()), &opts).map_err(RunError::Archive)?;
+    let mut pages = open_comic(config.flags.input(), &opts).map_err(RunError::Archive)?;
 
     // A comic with more pages than `i32::MAX` cannot be page-listed or named;
     // fail hard rather than silently mis-number, matching the PDF path.
@@ -94,7 +93,10 @@ pub(crate) fn run(
     // (`session.total_pages()` there, the full decoded count here), so
     // `--first-page`/`--last-page`/`--odd`/`--even`/`--single` and the clamp
     // warnings behave identically across input types.
-    let (selected, warnings) = args.build_page_list(total).map_err(RunError::Selection)?;
+    let (selected, warnings) = config
+        .flags
+        .build_page_list(total)
+        .map_err(RunError::Selection)?;
     for w in &warnings {
         note!("rrocket: warning: {w}");
     }
@@ -103,17 +105,19 @@ pub(crate) fn run(
     pages.retain(|page| i32::try_from(page).is_ok_and(|p| selected.binary_search(&p).is_ok()));
     let wanted = pages.len();
 
-    let pool = crate::pool::RenderPool::new(args.num_threads).map_err(RunError::Pool)?;
-    let log = crate::progress::PageLog::new(args.timings, args.progress, selected.len());
+    let pool = crate::pool::RenderPool::new(config.flags.num_threads).map_err(RunError::Pool)?;
+    let log =
+        crate::progress::PageLog::new(config.flags.timings, config.flags.progress, selected.len());
     let (mut written, mut failed) = (0usize, 0usize);
-    let unreported = crate::pool::run_in_order(
+    let unreported = pdf_raster::ordered::run_in_order(
         &pool,
+        pdf_raster::ordered::default_window(&pool),
         std::iter::from_fn(|| pages.next_job()),
         |job| {
             let page_num = job.page();
             let outcome = log.page(page_num, || {
                 job.render().map_err(|e| e.to_string()).and_then(|page| {
-                    write_page(args, spill, page, total).map_err(|e| e.to_string())
+                    write_page(config, spill, page, total).map_err(|e| e.to_string())
                 })
             });
             (page_num, outcome)
@@ -147,7 +151,7 @@ pub(crate) fn run(
 /// operations and the output format exactly as the PDF path does. The page's
 /// packed pixel buffer becomes the bitmap's buffer.
 fn write_page(
-    args: &Args,
+    config: &Config,
     spill: &crate::ram::SpillPolicy,
     page: RenderedPage,
     total_pages: i32,
@@ -157,7 +161,7 @@ fn write_page(
         i32::try_from(page.page_num).expect("comic page numbers are bounded by the i32 page count");
     let sink = render::Sink::Files {
         spill,
-        format: args.output_format(),
+        format: config.output_format(),
     };
     let (width, height) = (page.width, page.height);
     let luma = match page.pixels {
@@ -167,8 +171,14 @@ fn write_page(
         pdf_raster::Pixels::U16(samples) => {
             Page::Gray16(Bitmap::<Gray16>::from_packed(width, height, samples))
         }
+        _ => {
+            return Err(pdf_raster::RasterError::InvalidOptions(
+                "the comic page's sample depth has no writer".to_owned(),
+            )
+            .into());
+        }
     };
-    render::write_cleaned(luma, args, sink, page_i32, total_pages)
+    render::write_cleaned(luma, config, sink, page_i32, total_pages)
 }
 
 #[cfg(test)]

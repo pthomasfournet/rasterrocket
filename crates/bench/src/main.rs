@@ -17,7 +17,8 @@ use vello_cpu::{
 
 use color::Rgb8;
 use raster::{
-    Bitmap, Clip, Path, PathBuilder, PipeSrc, PipeState, TransferSet, fill, types::BlendMode,
+    Bitmap, Clip, FillRule, FillShape, Path, PathBuilder, PipeSrc, PipeState, fill,
+    types::BlendMode,
 };
 
 // ── Config ────────────────────────────────────────────────────────────────────
@@ -231,11 +232,9 @@ fn bench_vello(cfg: &Config, params: &[(f64, f64, f64, f64, usize)]) -> f64 {
 
 fn bench_ours(cfg: &Config, params: &[(f64, f64, f64, f64, usize)]) -> f64 {
     let identity = [1.0f64, 0.0, 0.0, 1.0, 0.0, 0.0];
-    let transfer = TransferSet::identity_rgb();
     let pipe = PipeState {
         blend_mode: BlendMode::Normal,
         a_input: 255,
-        transfer,
         backdrop: None,
         overprint: None,
         gray: None,
@@ -254,12 +253,15 @@ fn bench_ours(cfg: &Config, params: &[(f64, f64, f64, f64, usize)]) -> f64 {
             fill::<Rgb8>(
                 &mut bitmap,
                 &clip,
-                path,
+                &FillShape {
+                    path,
+                    matrix: &identity,
+                    flatness: 1.0,
+                    antialias: true,
+                    rule: FillRule::NonZero,
+                },
                 &pipe,
                 &PipeSrc::Solid(&color),
-                &identity,
-                1.0,
-                true,
             );
         }
     }
@@ -272,12 +274,15 @@ fn bench_ours(cfg: &Config, params: &[(f64, f64, f64, f64, usize)]) -> f64 {
             fill::<Rgb8>(
                 black_box(&mut bitmap),
                 &clip,
-                path,
+                &FillShape {
+                    path,
+                    matrix: &identity,
+                    flatness: 1.0,
+                    antialias: true,
+                    rule: FillRule::NonZero,
+                },
                 &pipe,
                 &PipeSrc::Solid(&color),
-                &identity,
-                1.0,
-                true,
             );
         }
         drop(black_box(bitmap));

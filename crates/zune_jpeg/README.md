@@ -10,8 +10,8 @@
 > and changes are not sent upstream.
 >
 > `rasterrocket-interp` uses it to decode `DCTDecode` images,
-> `rasterrocket-comic` to decode JPEG pages, and a `[patch.crates-io]`
-> entry gives it to the `tiff` crate. Beyond upstream it decodes correctly baseline
+> `rasterrocket-comic` to decode JPEG pages and the JPEG-compressed
+> strips and tiles of TIFF pages. Beyond upstream it decodes correctly baseline
 > frames coded in several scans and arithmetic-coded frames (SOF9, SOF10;
 > the `arith` feature, which this fork turns on by default, where the
 > feature table below gives upstream's default),

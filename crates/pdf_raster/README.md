@@ -21,11 +21,13 @@ for (page_num, result) in raster_pdf(Path::new("scan.pdf"), &opts) {
 
 - `raster_pdf`, `raster_pdf_from_bytes`, `render_channel`: page iterators
   and a bounded channel, driven by a thread of its own and rendered on a
-  private pool, so it can be drained from inside any Rayon pool.
+  private pool, so it can be drained from inside any Rayon pool; the
+  channel renders up to `RasterOptions::lookahead` pages ahead and delivers
+  them in page order.
 - `open_session` + `render_page_rgb_with` / `render_page_gray`: one open
   document, per-page renders from any thread, with `RenderParams` for
   per-axis scale, a `RenderRegion` window and a `CancelToken`.
-- `PageBuffer::render_gray_into` / `render_gray_alpha_into` /
+- `PageBuffer::render_gray_into` / `render_gray16_into` / `render_gray_alpha_into` /
   `render_rgb_into` / `render_rgba_into`: pages written into a buffer the
   caller owns and reuses, at its stride, with the page canvas kept between
   renders, failed ones included; `RasterSession::page_size_px`
@@ -87,7 +89,8 @@ faces for non-CJK scripts, ~0.75 MB; `default-features = false` omits them),
 are listed in the [API reference](../../docs/api-reference.md#feature-flags).
 
 Distributed from GitHub only; depend on it with
-`rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket" }`.
+`rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.5.0" }`
+(a minor release may change public API; its release notes list the changes).
 The crates.io release (1.0.1) is abandoned and receives no updates. Full
 documentation: [Getting Started](../../docs/getting-started.md) and the
 [API reference](../../docs/api-reference.md).

@@ -8,12 +8,13 @@
 //! image was decoded at.
 
 use color::Sample;
-use pdf::{Dictionary, Document, Object, ObjectId, Stream};
+use pdf::{Document, Object, ObjectId, Stream};
 
 use super::colorspace::ImageColour;
 use super::dispatch::{ImageStream, decode_image_stream};
 use super::{ImageColorSpace, ImageData, ImageDecodeCtx, ImageDescriptor};
 use super::{try_with_capacity, validated_dims};
+use crate::resources::DictView;
 use crate::resources::colorspace::ColorSpace;
 
 // ── Public API ────────────────────────────────────────────────────────────────
@@ -118,13 +119,13 @@ impl SoftMask {
 /// a stencil, or its dimensions are degenerate.  The mask is part of the
 /// image's definition, so the image cannot be drawn without it.
 pub(super) fn decode_smask(ctx: &mut ImageDecodeCtx<'_>, id: ObjectId) -> Result<SoftMask, String> {
-    use crate::resources::dict_ext::DictExt as _;
-
     // Bind the Arc to a local so the borrow into the stream below stays alive.
     let obj_arc = ctx.doc.get_object(id).map_err(|e| e.to_string())?;
     let stream = obj_arc.as_ref().as_stream().ok_or("not a stream")?;
     let desc = decode_mask_stream(ctx, stream, false)?;
-    let interpolate = stream.dict.get_bool(b"Interpolate").unwrap_or(false);
+    let interpolate = DictView::new(ctx.doc, &stream.dict)
+        .bool(b"Interpolate")
+        .unwrap_or(false);
     if let Some(wide) = desc.data.as_cpu16() {
         let alpha: Vec<u16> = match desc.color_space {
             ImageColorSpace::Gray => wide.to_vec(),
@@ -197,17 +198,14 @@ pub(super) fn decode_explicit_mask(
     ctx: &mut ImageDecodeCtx<'_>,
     id: ObjectId,
 ) -> Result<SoftMask, String> {
-    use crate::resources::dict_ext::DictExt as _;
-
     let obj_arc = ctx.doc.get_object(id).map_err(|e| e.to_string())?;
     let stream = obj_arc.as_ref().as_stream().ok_or("not a stream")?;
+    let dict = DictView::new(ctx.doc, &stream.dict);
 
     // §8.9.6.3: an explicit mask is an image with `/ImageMask true`.  A
     // one-bit image without the flag is read as the stencil its samples
     // can only be.
-    if !stream.dict.get_bool(b"ImageMask").unwrap_or(false)
-        && stream.dict.get_i64(b"BitsPerComponent") != Some(1)
-    {
+    if !dict.bool(b"ImageMask").unwrap_or(false) && dict.i64(b"BitsPerComponent") != Some(1) {
         return Err("not an ImageMask stencil".to_owned());
     }
 
@@ -231,6 +229,41 @@ pub(super) fn decode_explicit_mask(
     soft_mask(&desc, alpha)
 }
 
+/// Decode the one-bit mask `stream` as a stencil: `0x00` where it shows
+/// the image it masks and `0xFF` where it does not.  A stencil `/Mask`
+/// shows the image where its sample decodes to 0 (§8.9.6.3), as a stencil
+/// paints, and a one-bit `/SMask` (`soft`) where its sample decodes to 1,
+/// its alpha (§11.6.5.2), so the decoded stencil of a soft mask is
+/// inverted.  The stream's own `/Decode` applies in both.
+///
+/// # Errors
+/// The reason, when the dimensions are missing or degenerate, or the
+/// stream does not decode to a stencil.
+pub(super) fn decode_stencil(
+    ctx: &mut ImageDecodeCtx<'_>,
+    stream: &Stream,
+    soft: bool,
+) -> Result<ImageDescriptor, String> {
+    let mut desc = decode_mask_stream(ctx, stream, true)?;
+    if desc.color_space != ImageColorSpace::Mask {
+        return Err(format!("decoded as {:?}, not a stencil", desc.color_space));
+    }
+    if soft {
+        match &mut desc.data {
+            ImageData::Bilevel(bits) => bits.relabel(bits.clear(), bits.set()),
+            data => {
+                let bytes = data
+                    .as_cpu_mut()
+                    .ok_or("stencil samples are not host-resident bytes")?;
+                for b in bytes {
+                    *b = !*b;
+                }
+            }
+        }
+    }
+    Ok(desc)
+}
+
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
 /// Decode a mask stream (an `SMask` when `is_mask` is false, an explicit
@@ -244,20 +277,16 @@ fn decode_mask_stream(
     stream: &Stream,
     is_mask: bool,
 ) -> Result<ImageDescriptor, String> {
-    use crate::resources::dict_ext::DictExt as _;
-
-    let (Some(w_raw), Some(h_raw)) = (
-        stream.dict.get_i64(b"Width"),
-        stream.dict.get_i64(b"Height"),
-    ) else {
+    let dict = DictView::new(ctx.doc, &stream.dict);
+    let (Some(w_raw), Some(h_raw)) = (dict.i64(b"Width"), dict.i64(b"Height")) else {
         return Err("missing /Width or /Height".to_owned());
     };
     let (width, height) = validated_dims(w_raw, h_raw)
         .ok_or_else(|| format!("degenerate dimensions {w_raw}×{h_raw}"))?;
     // A mask's samples are its own alpha or stencil: the `/Default*`
     // spaces of the page do not apply to them.
-    let colour = ImageColour::resolve(ctx.doc, &stream.dict, None);
-    let src = ImageStream::new(stream, width, height, is_mask, colour)?;
+    let colour = ImageColour::resolve(dict, None);
+    let src = ImageStream::new(ctx.doc, stream, width, height, is_mask, colour)?;
     decode_image_stream(
         ctx,
         &src,
@@ -266,6 +295,7 @@ fn decode_mask_stream(
         None,
     )
     .map(|decoded| decoded.image)
+    .map_err(String::from)
 }
 
 /// A mask buffer that could not be allocated.
@@ -406,16 +436,14 @@ pub(super) fn colour_key_mask_with(
 /// number.
 pub(super) fn matte(doc: &Document, id: ObjectId) -> Option<Vec<f64>> {
     let obj_arc = doc.get_object(id).ok()?;
-    dict_matte(&obj_arc.as_ref().as_stream()?.dict)
+    dict_matte(DictView::new(doc, &obj_arc.as_ref().as_stream()?.dict))
 }
 
 /// The `/Matte` array of `dict` as numbers; `None` when absent, not an
 /// array or holding a non-number.
-pub(super) fn dict_matte(dict: &Dictionary) -> Option<Vec<f64>> {
-    let Object::Array(arr) = dict.get(b"Matte")? else {
-        return None;
-    };
-    arr.iter().map(Object::as_f64).collect()
+pub(super) fn dict_matte(dict: DictView<'_>) -> Option<Vec<f64>> {
+    let arr = dict.array(b"Matte")?;
+    (0..arr.len()).map(|i| arr.f64(i)).collect()
 }
 
 /// Recover the colours of an image pre-blended with the matte colour

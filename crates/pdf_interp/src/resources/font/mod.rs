@@ -29,10 +29,10 @@ use std::sync::Arc;
 use font::program::FontProgram;
 use pdf::{Dictionary, Document, Object, ObjectId};
 
-use crate::resources::dict_ext::DictExt;
 use crate::resources::font_substitute::{
     FaceName, SubstituteFamily, SubstituteStyle, differences_script, substitute_style,
 };
+use crate::resources::{DictView, finite_number};
 
 mod cid;
 mod type3;
@@ -181,7 +181,8 @@ pub(crate) fn fallback_font(doc: &Document) -> FontDescriptor {
 /// default so the renderer can always produce *something*, even if it is wrong.
 #[must_use]
 pub fn resolve_font(doc: &Document, dict: &Dictionary, id: Option<ObjectId>) -> FontDescriptor {
-    let subtype = dict.get_name(b"Subtype").unwrap_or(b"");
+    let subtype = DictView::new(doc, dict).name(b"Subtype");
+    let subtype = subtype.as_deref().unwrap_or_default();
 
     if matches!(subtype, b"Type0") {
         return resolve_type0_font(doc, dict);
@@ -190,15 +191,15 @@ pub fn resolve_font(doc: &Document, dict: &Dictionary, id: Option<ObjectId>) -> 
         return resolve_type3_font(doc, dict, id);
     }
 
-    let kind = classify_kind(dict);
+    let kind = classify_kind(doc, dict);
     let program = embedded_program(doc, dict);
     let (first_char, real_widths) = extract_widths(doc, dict);
     let widths: Vec<i32> = real_widths.into_iter().map(width_units).collect();
     let missing_width = extract_missing_width(doc, dict);
     let (differences, mut base_encoding) = extract_encoding(doc, dict);
     let fd = resolve_fd(doc, dict);
-    let mut substitute = substitute_style(dict, fd.as_ref());
-    let symbolic = descriptor_flags(fd.as_ref()) & FLAG_SYMBOLIC != 0;
+    let mut substitute = substitute_style(doc, dict, fd.as_ref());
+    let symbolic = descriptor_flags(doc, fd.as_ref()) & FLAG_SYMBOLIC != 0;
 
     // A symbolic standard font drawn by its substitute keeps its built-in
     // encoding as the base: its codes denote symbols, not Latin letters,
@@ -232,7 +233,7 @@ pub fn resolve_font(doc: &Document, dict: &Dictionary, id: Option<ObjectId>) -> 
         type3: None,
         face_name: program
             .is_none()
-            .then(|| FaceName::of(dict, fd.as_ref()))
+            .then(|| FaceName::of(doc, dict, fd.as_ref()))
             .flatten(),
         program,
         substitute,
@@ -254,8 +255,9 @@ pub(crate) const FLAG_FORCE_BOLD: i64 = 1 << 18;
 
 /// The `Flags` entry of the resolved font descriptor `fd`; 0 when there
 /// is no descriptor or no integer entry.
-pub(crate) fn descriptor_flags(fd: Option<&Dictionary>) -> i64 {
-    fd.and_then(|fd| fd.get_i64(b"Flags")).unwrap_or(0)
+pub(crate) fn descriptor_flags(doc: &Document, fd: Option<&Dictionary>) -> i64 {
+    fd.and_then(|fd| DictView::new(doc, fd).i64(b"Flags"))
+        .unwrap_or(0)
 }
 
 /// `MissingWidth` of the font descriptor (not of the font dictionary
@@ -264,16 +266,16 @@ fn extract_missing_width(doc: &Document, dict: &Dictionary) -> i32 {
     resolve_fd(doc, dict)
         .as_ref()
         .and_then(|fd| fd.get(b"MissingWidth"))
-        .and_then(|w| number(doc, w))
+        .and_then(|w| finite_number(doc, w))
         .map_or(0, width_units)
 }
 
 // ── Kind classification ───────────────────────────────────────────────────────
 
-fn classify_kind(dict: &Dictionary) -> PdfFontKind {
-    let subtype = dict.get_name(b"Subtype").unwrap_or(b"");
+fn classify_kind(doc: &Document, dict: &Dictionary) -> PdfFontKind {
+    let subtype = DictView::new(doc, dict).name(b"Subtype");
 
-    match subtype {
+    match subtype.as_deref().unwrap_or_default() {
         b"Type1" | b"MMType1" => PdfFontKind::Type1,
         b"TrueType" => PdfFontKind::TrueType,
         _ => PdfFontKind::Other,
@@ -302,7 +304,7 @@ fn embedded_program(doc: &Document, dict: &Dictionary) -> Option<Arc<FontProgram
 /// The `FontDescriptor` dictionary of the font (or `CIDFont`) dictionary
 /// `dict`, direct or indirect.
 pub(crate) fn resolve_fd(doc: &Document, dict: &Dictionary) -> Option<Dictionary> {
-    super::resolve_dict(doc, dict.get(b"FontDescriptor")?)
+    super::resolve_dict(doc, dict.get(b"FontDescriptor")?).map(pdf::DictRef::into_owned)
 }
 
 /// Maximum decompressed font stream size (64 MiB).
@@ -340,27 +342,16 @@ fn read_stream(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<Vec<u8>>
 
 // ── Advance-width extraction ──────────────────────────────────────────────────
 
-/// The finite number `obj` holds, through an indirect reference when it
-/// is one; `None` for a non-number, a non-finite real or a broken
-/// reference.  Any number of a font dictionary may be indirect.
-fn number(doc: &Document, obj: &Object) -> Option<f64> {
-    match obj {
-        Object::Reference(_) => doc.resolve(obj).ok()?.as_f64(),
-        direct => direct.as_f64(),
-    }
-    .filter(|n| n.is_finite())
-}
-
-/// The numbers of the array `obj`, itself possibly indirect, each read by
-/// [`number`]; 0 for an element that is no number.  Empty when `obj` is
-/// absent or no array.
-fn number_array(doc: &Document, obj: Option<&Object>) -> Vec<f64> {
-    obj.and_then(|o| doc.resolve(o).ok())
-        .and_then(|arr| {
-            arr.as_array()
-                .map(|arr| arr.iter().map(|o| number(doc, o).unwrap_or(0.0)).collect())
-        })
-        .unwrap_or_default()
+/// The elements of the array at `key` as finite numbers, 0 for an element
+/// that is no finite number; empty when the key is absent or holds no
+/// array.  Any number of a font dictionary, and the array itself, may be
+/// indirect.
+fn metrics(doc: &Document, dict: &Dictionary, key: &[u8]) -> Vec<f64> {
+    DictView::new(doc, dict).array(key).map_or_default(|arr| {
+        (0..arr.len())
+            .map(|i| arr.f64(i).filter(|n| n.is_finite()).unwrap_or(0.0))
+            .collect()
+    })
 }
 
 /// A glyph metric in thousandths of a text-space unit, rounded to the
@@ -382,7 +373,7 @@ pub(crate) const fn width_units(w: f64) -> i32 {
 /// of a single-byte encoding (0–255), since the array cannot then be
 /// aligned to the codes it describes.
 fn extract_widths(doc: &Document, dict: &Dictionary) -> (u32, Vec<f64>) {
-    let first = dict.get(b"FirstChar").map(|o| number(doc, o));
+    let first = dict.get(b"FirstChar").map(|o| finite_number(doc, o));
     let first = match first {
         None => 0,
         Some(Some(n)) if n.fract() == 0.0 && (0.0..=255.0).contains(&n) => {
@@ -399,7 +390,7 @@ fn extract_widths(doc: &Document, dict: &Dictionary) -> (u32, Vec<f64>) {
             return (0, Vec::new());
         }
     };
-    (first, number_array(doc, dict.get(b"Widths")))
+    (first, metrics(doc, dict, b"Widths"))
 }
 
 // ── Char → glyph-index mapping ────────────────────────────────────────────────
@@ -421,7 +412,7 @@ fn extract_encoding(
     match encoding.as_deref() {
         Some(Object::Dictionary(d)) => (
             parse_differences(doc, d),
-            parse_base_encoding(d.get_name(b"BaseEncoding")),
+            parse_base_encoding(DictView::new(doc, d).name(b"BaseEncoding").as_deref()),
         ),
         // A bare named encoding (`/WinAnsiEncoding`, `/MacRomanEncoding`, …):
         // no Differences, base encoding selected by the name.
@@ -448,7 +439,7 @@ const fn parse_base_encoding(name: Option<&[u8]>) -> BaseEncoding {
 /// [`embedded_program`]; `None` when it embeds none.
 fn extract_bytes(doc: &Document, dict: &Dictionary) -> Option<Vec<u8>> {
     let fd = resolve_fd(doc, dict)?;
-    let priority: &[&[u8]] = match classify_kind(dict) {
+    let priority: &[&[u8]] = match classify_kind(doc, dict) {
         PdfFontKind::Type1 => &[b"FontFile", b"FontFile3", b"FontFile2"],
         _ => &[b"FontFile2", b"FontFile3", b"FontFile"],
     };
@@ -485,7 +476,7 @@ fn parse_differences(doc: &Document, dict: &Dictionary) -> Box<[Option<Box<str>>
                 *slot = Some(String::from_utf8_lossy(name).into());
             }
             code = code.map(|c| c + 1);
-        } else if let Some(n) = number(doc, obj) {
+        } else if let Some(n) = finite_number(doc, obj) {
             code = (n.fract() == 0.0 && (0.0..256.0).contains(&n)).then(|| {
                 #[expect(
                     clippy::cast_possible_truncation,
@@ -521,19 +512,19 @@ mod tests {
     #[test]
     fn classify_type1() {
         let d = make_dict(&[(b"Subtype", Object::Name(b"Type1".to_vec()))]);
-        assert_eq!(classify_kind(&d), PdfFontKind::Type1);
+        assert_eq!(classify_kind(&empty_doc(), &d), PdfFontKind::Type1);
     }
 
     #[test]
     fn classify_truetype() {
         let d = make_dict(&[(b"Subtype", Object::Name(b"TrueType".to_vec()))]);
-        assert_eq!(classify_kind(&d), PdfFontKind::TrueType);
+        assert_eq!(classify_kind(&empty_doc(), &d), PdfFontKind::TrueType);
     }
 
     #[test]
     fn classify_unknown_is_other() {
         let d = make_dict(&[(b"Subtype", Object::Name(b"Type0".to_vec()))]);
-        assert_eq!(classify_kind(&d), PdfFontKind::Other);
+        assert_eq!(classify_kind(&empty_doc(), &d), PdfFontKind::Other);
     }
 
     #[test]

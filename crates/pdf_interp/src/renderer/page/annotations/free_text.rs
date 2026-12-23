@@ -17,7 +17,7 @@
 
 use std::fmt::Write as _;
 
-use pdf::{Dictionary, Document, Object};
+use pdf::{Dictionary, Document};
 use raster::types::BlendMode;
 
 use super::content::{
@@ -29,7 +29,7 @@ use super::text::{DefaultAppearance, decode_text_string};
 use super::typeset::{AUTO_MULTILINE_SIZE, Paragraph, Style, Typesetter, write_block};
 use super::widget::AcroForm;
 use super::{IDENTITY, Synthesized};
-use crate::resources::dict_ext::DictExt;
+use crate::resources::DictView;
 
 /// The default appearance of a free text annotation that has none and
 /// whose form has none.
@@ -78,13 +78,14 @@ impl FreeText {
             .iter()
             .map(|&p| p.into())
             .collect();
-        let ending = match annot.get(b"LE") {
-            Some(Object::Name(name)) => LineEnding::from_name(name),
-            other => super::content::resolve_array(doc, other)
-                .first()
-                .and_then(Object::as_name)
-                .and_then(LineEnding::from_name),
-        };
+        let view = DictView::new(doc, annot);
+        let ending = view.name(b"LE").map_or_else(
+            || {
+                view.array(b"LE")
+                    .and_then(|a| a.get(0)?.as_name().and_then(LineEnding::from_name))
+            },
+            |name| LineEnding::from_name(&name),
+        );
         let da = DefaultAppearance::parse(&da);
         let style = Style::of(
             &da,
@@ -96,7 +97,7 @@ impl FreeText {
         );
         let base = Base {
             style: &style,
-            quadding: annot.get_i64(b"Q").unwrap_or(0),
+            quadding: DictView::new(doc, annot).i64(b"Q").unwrap_or(0),
         };
         let text = |key: &[u8]| text_or_stream(doc, annot.get(key)).map(|t| decode_text_string(&t));
         let ds = text(b"DS");
@@ -113,7 +114,9 @@ impl FreeText {
             interior: colour(doc, annot.get(b"IC"), false),
             border: Border::of(doc, annot),
             text_box: inset(rect, &numbers(doc, annot.get(b"RD"))),
-            rotation: annot.get_i64(b"Rotate").map_or(0, super::quarter_turns),
+            rotation: DictView::new(doc, annot)
+                .i64(b"Rotate")
+                .map_or(0, super::quarter_turns),
             rect,
             callout: if matches!(callout.len(), 2 | 3) {
                 callout
@@ -207,7 +210,7 @@ mod tests {
     fn content(annot: &str) -> String {
         let doc = make_doc_with_object(annot);
         let dict = doc.get_dictionary((2, 0)).expect("a dictionary");
-        let rect = super::super::read_rect(&dict).expect("a rect");
+        let rect = super::super::read_rect(&doc, &dict).expect("a rect");
         let ft = FreeText::of(&doc, &dict, rect, None);
         String::from_utf8(ft.appearance(&mut WinAnsiTypesetter).content).expect("ASCII")
     }

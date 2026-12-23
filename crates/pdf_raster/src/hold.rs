@@ -5,6 +5,7 @@
     feature = "gpu-icc",
     feature = "cache",
     feature = "vulkan",
+    feature = "cuda",
     all(windows, feature = "d3d12")
 ))]
 use std::sync::Arc;
@@ -39,6 +40,8 @@ pub struct DeviceHold {
     vulkan: Vec<Arc<gpu::backend::vulkan::VulkanBackend>>,
     #[cfg(all(windows, feature = "d3d12"))]
     d3d12: Vec<Arc<gpu::backend::d3d12::D3d12Backend>>,
+    #[cfg(feature = "cuda")]
+    cuda_pages: Vec<Arc<gpu::backend::cuda::CudaBackend>>,
 }
 
 impl DeviceHold {
@@ -56,19 +59,23 @@ impl DeviceHold {
     /// held.  An unresolvable [`SessionConfig::gpu_devices`] entry is
     /// [`RasterError::InvalidOptions`].
     pub fn open(config: &SessionConfig) -> Result<Self, RasterError> {
-        crate::open::check_backend_compiled(config.policy)?;
+        crate::open::check_backend_compiled(config.policy, config.gpu_pages)?;
         config.check()?;
         #[cfg(feature = "vulkan")]
         let vulkan = held_devices(config)?;
         #[cfg(all(windows, feature = "d3d12"))]
         let d3d12 = held_devices(config)?;
+        #[cfg(feature = "cuda")]
+        let cuda_pages = held_devices(config)?;
         Ok(Self {
             #[cfg(any(feature = "gpu-icc", feature = "cache"))]
-            cuda: crate::open::init_gpu_ctx(config.policy)?,
+            cuda: crate::open::init_gpu_ctx(config)?,
             #[cfg(feature = "vulkan")]
             vulkan,
             #[cfg(all(windows, feature = "d3d12"))]
             d3d12,
+            #[cfg(feature = "cuda")]
+            cuda_pages,
         })
     }
 
@@ -84,6 +91,7 @@ impl DeviceHold {
             feature = "gpu-icc",
             feature = "cache",
             feature = "vulkan",
+            feature = "cuda",
             all(windows, feature = "d3d12")
         )),
         expect(
@@ -99,6 +107,8 @@ impl DeviceHold {
             (!self.vulkan.is_empty()).then_some("Vulkan"),
             #[cfg(all(windows, feature = "d3d12"))]
             (!self.d3d12.is_empty()).then_some("Direct3D 12"),
+            #[cfg(feature = "cuda")]
+            (!self.cuda_pages.is_empty()).then_some("CUDA page devices"),
         ];
         held.iter().flatten().copied().collect()
     }
@@ -115,8 +125,7 @@ impl DeviceHold {
 fn held_devices<B: crate::device_init::SessionDevice>(
     config: &SessionConfig,
 ) -> Result<Vec<Arc<B>>, RasterError> {
-    let session =
-        crate::device_init::init_backend::<B>(config.policy, B::session_selector(config))?;
+    let session = crate::device_init::session_backend::<B>(config)?;
     let mut held = crate::device_pages::open_all(config, session.as_ref())?;
     let session = session.filter(|s| !held.iter().any(|h| Arc::ptr_eq(h, s)));
     held.extend(session);

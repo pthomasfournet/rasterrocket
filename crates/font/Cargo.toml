@@ -30,7 +30,7 @@ quick_cache = "0.8"
 self_cell   = "1.3"
 
 [dev-dependencies]
-font-test-data = { path = "../font_test_data" }
+font-test-data = "=0.10.1"
 
 [lints]
 workspace = true

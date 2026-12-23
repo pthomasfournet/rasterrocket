@@ -85,7 +85,8 @@
 # git, nasm (on PATH or in %ProgramFiles%\NASM, added to PATH for the
 # builds), and the fixtures named in the rows file under tests\fixtures\
 # (gitignored).  RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS and CARGO_BUILD_RUSTFLAGS
-# must be unset, so that the repository's -C target-cpu=native applies.  A
+# must be unset: every cargo build runs with RUSTFLAGS="-C target-cpu=native",
+# a binary tied to this host's CPU.  A
 # full run also requires the High performance or Ultimate Performance power
 # scheme, the Normal priority class and a working tree equal to HEAD; each
 # failed check prints its remedy, and the system change needs the owner's
@@ -142,6 +143,8 @@ $RamLabel = 'RR-BENCH-RAM'
 $AvxCommits = @('a5cfd530', '205be502')
 $CudaFeatures = @('nvjpeg', 'nvjpeg2k', 'gpu-icc', 'gpu-deskew', 'cache')
 $CudaDriverFloor = 580
+# The flags of every cargo build: the binaries are tied to this host's CPU.
+$BuildRustflags = '-C target-cpu=native'
 $TaskName = 'rr-os-bench'
 $ParamsName = 'launch-params.txt'
 $PowerSchemes = @{
@@ -371,7 +374,7 @@ try {
         $Step = 'build environment check'
         foreach ($v in @('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_BUILD_RUSTFLAGS')) {
             if ([Environment]::GetEnvironmentVariable($v)) {
-                Exit-Failure "$v is set and would replace the repository's -C target-cpu=native" "Remove-Item Env:$v"
+                Exit-Failure "$v is set and would change the builds' flags (RUSTFLAGS=`"$BuildRustflags`")" "Remove-Item Env:$v"
             }
         }
     }
@@ -399,7 +402,7 @@ try {
 
     # ---- builds -------------------------------------------------------------------------------
 
-    $BuildEnv = @{}
+    $BuildEnv = @{ RUSTFLAGS = $BuildRustflags }
     $nasm = Get-Command nasm -ErrorAction SilentlyContinue
     if (-not $nasm) {
         $nasmDir = Join-Path $env:ProgramFiles 'NASM'

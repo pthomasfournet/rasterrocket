@@ -24,7 +24,6 @@
 //! levels of 65 535 at 16 bits (`GPU_ROTATION_BOUND_8` and
 //! `GPU_ROTATION_BOUND_16`, which the device tests assert).
 
-use color::Gray8;
 use raster::Bitmap;
 
 #[cfg(feature = "gpu-deskew")]
@@ -121,11 +120,16 @@ pub(crate) fn rotate_cpu<P: DeskewPixel>(src: &Bitmap<P>, angle_deg: f32) -> Bit
 }
 
 /// [`rotate_cpu`] writing output row `y` to
-/// `dst[y * stride..y * stride + src.width]`.
+/// `dst[y * stride..y * stride + src.width]`, in samples.
 ///
-/// `dst` must hold `(src.height - 1) * stride + src.width` bytes and
+/// `dst` must hold `(src.height - 1) * stride + src.width` samples and
 /// `stride ≥ src.width`.
-pub(crate) fn rotate_cpu_into(src: &Bitmap<Gray8>, angle_deg: f32, dst: &mut [u8], stride: usize) {
+pub(crate) fn rotate_cpu_into<P: DeskewPixel>(
+    src: &Bitmap<P>,
+    angle_deg: f32,
+    dst: &mut [P::Sample],
+    stride: usize,
+) {
     rotate_rows(src, angle_deg, dst, stride, dispatch_rotate_row);
 }
 
@@ -183,6 +187,8 @@ fn fill_from<S: Copy>(dst: &mut [S], src: Option<&[S]>, w: u32, h: u32) -> Resul
 
 #[cfg(test)]
 mod tests {
+    use color::Gray8;
+
     use super::*;
 
     /// Rotating by 0° is a no-op (pixels should be unchanged).

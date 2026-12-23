@@ -6,6 +6,8 @@
 //! in integer arithmetic, rounded to nearest; [`BlendedRows`] forms the same
 //! means a row at a time for a separable grid, with identical results.
 
+use std::ops::Range;
+
 use color::{Sample, Wide};
 
 use super::{HALF_SAMPLE, WEIGHT_BITS};
@@ -65,7 +67,8 @@ impl Taps {
 /// `left × (1 − wx) + right × wx` per channel, in units of `2^-WEIGHT_BITS`:
 /// a row's horizontal blend before the vertical one.  The sums are formed
 /// in [`Sample::Wide`], which holds a sample times `2^(2·WEIGHT_BITS)`.
-#[inline]
+#[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+#[inline(always)]
 fn horizontal_blend<S: Sample, const N: usize>(
     left: [S; N],
     right: [S; N],
@@ -79,7 +82,8 @@ fn horizontal_blend<S: Sample, const N: usize>(
 /// The blend of two horizontal blends `top` and `bottom` with `bottom`
 /// weighted `wy`, rounded to nearest: a weighted mean of samples with
 /// weights summing to `2^(2·WEIGHT_BITS)`, so a sample after the shift.
-#[inline]
+#[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+#[inline(always)]
 fn vertical_blend<S: Sample, const N: usize>(
     top: &[S::Wide; N],
     bottom: &[S::Wide; N],
@@ -104,7 +108,8 @@ pub(super) fn on_axis(i: i32, n: u32) -> bool {
 /// The first `N` samples of pixel `(x, y)` of an image `width` pixels wide
 /// stored at `bpp` samples per pixel, or the largest sample in every
 /// channel when the pixel lies past the end of `samples`.
-#[inline]
+#[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+#[inline(always)]
 pub(in crate::renderer::page) fn sample_bytes<S: Sample, const N: usize>(
     samples: &[S],
     width: usize,
@@ -166,35 +171,130 @@ impl<'a, const N: usize, S: Sample> BlendedRows<'a, N, S> {
         row: AxisTaps,
         fetch: impl Fn(u32, u32) -> [S; N],
     ) -> &[[S; N]] {
+        let wy = self.hold_rows(row, &fetch);
+        let [(_, top), (_, bottom)] = &self.slots;
+        // An unweighted lower row contributes nothing.
+        let bottom = if wy != 0 { bottom } else { top };
+        raster::vectorised(VerticalRow::<N, S, u8> {
+            out: &mut self.out,
+            top,
+            bottom,
+            wy,
+            alpha: None,
+        });
+        &self.out
+    }
+
+    /// [`Self::blend_row`] at the columns where `alpha`, one per
+    /// bounding-box column, is not 0; the samples at the other columns are
+    /// unspecified.
+    pub(in crate::renderer::page) fn blend_row_where<A: Sample>(
+        &mut self,
+        row: AxisTaps,
+        fetch: impl Fn(u32, u32) -> [S; N],
+        alpha: &[A],
+    ) -> &[[S; N]] {
+        let wy = self.hold_rows(row, &fetch);
+        let [(_, top), (_, bottom)] = &self.slots;
+        let bottom = if wy != 0 { bottom } else { top };
+        raster::vectorised(VerticalRow {
+            out: &mut self.out,
+            top,
+            bottom,
+            wy,
+            alpha: Some(alpha),
+        });
+        &self.out
+    }
+
+    /// Hold the source rows the device row whose y taps are `row` reads,
+    /// blended horizontally, in the slots: the upper row in slot 0 and,
+    /// when it is weighted, the lower in slot 1; a slot already holding
+    /// either row is kept, so a draw stepping through the source rows in
+    /// either direction blends each row once.  Returns the lower row's
+    /// weight.
+    fn hold_rows(&mut self, row: AxisTaps, fetch: &impl Fn(u32, u32) -> [S; N]) -> u32 {
         let ([upper, lower], wy) = row;
-        // Slot 0 holds the upper row and, when it is weighted, slot 1 the
-        // lower; a slot already holding either row is kept, so a draw
-        // stepping through the source rows in either direction blends each
-        // row once.
         let lower_needed = wy != 0;
         let holds = |slot: usize, y: u32| self.slots[slot].0 == Some(y);
         if !holds(0, upper) && (holds(1, upper) || (lower_needed && holds(0, lower))) {
             self.slots.swap(0, 1);
         }
         if self.slots[0].0 != Some(upper) {
-            self.fill(0, upper, &fetch);
+            self.fill(0, upper, fetch);
         }
         if lower_needed && self.slots[1].0 != Some(lower) {
-            self.fill(1, lower, &fetch);
+            self.fill(1, lower, fetch);
         }
-        let [(_, top), (_, bottom)] = &self.slots;
-        // An unweighted lower row contributes nothing.
-        let bottom = if lower_needed { bottom } else { top };
-        for ((o, t), b) in self.out.iter_mut().zip(top).zip(bottom) {
-            *o = vertical_blend(t, b, wy);
-        }
-        &self.out
+        wy
     }
 
     /// Blend source row `y` horizontally into slot `slot`.
     fn fill(&mut self, slot: usize, y: u32, fetch: &impl Fn(u32, u32) -> [S; N]) {
         let (held, blended) = &mut self.slots[slot];
-        for (h, col) in blended.iter_mut().zip(&self.cols.cols) {
+        raster::vectorised(HorizontalBlend {
+            out: blended,
+            cols: &self.cols.cols,
+            y,
+            fetch,
+        });
+        *held = Some(y);
+    }
+}
+
+/// The vertical blend of the horizontally blended rows `top` and
+/// `bottom`, `bottom` weighted `wy`, into `out`; with `alpha`, only at the
+/// columns whose alpha is not 0.  A kernel of the host's vector tier.
+struct VerticalRow<'a, const N: usize, S: Sample, A> {
+    out: &'a mut [[S; N]],
+    top: &'a [[S::Wide; N]],
+    bottom: &'a [[S::Wide; N]],
+    wy: u32,
+    alpha: Option<&'a [A]>,
+}
+
+impl<const N: usize, S: Sample, A: Sample> raster::Kernel for VerticalRow<'_, N, S, A> {
+    type Output = ();
+    #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+    #[inline(always)]
+    fn run(self) {
+        let rows = self.out.iter_mut().zip(self.top).zip(self.bottom);
+        match self.alpha {
+            None => {
+                for ((o, t), b) in rows {
+                    *o = vertical_blend(t, b, self.wy);
+                }
+            }
+            Some(alpha) => {
+                for (((o, t), b), &a) in rows.zip(alpha) {
+                    if a != A::ZERO {
+                        *o = vertical_blend(t, b, self.wy);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Source row `y` blended horizontally at every column of `cols` into
+/// `out`, reading samples through `fetch`.  A kernel of the host's vector
+/// tier.
+struct HorizontalBlend<'a, const N: usize, S: Sample, F> {
+    out: &'a mut [[S::Wide; N]],
+    cols: &'a [Option<AxisTaps>],
+    y: u32,
+    fetch: &'a F,
+}
+
+impl<const N: usize, S: Sample, F: Fn(u32, u32) -> [S; N]> raster::Kernel
+    for HorizontalBlend<'_, N, S, F>
+{
+    type Output = ();
+    #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+    #[inline(always)]
+    fn run(self) {
+        let (fetch, y) = (self.fetch, self.y);
+        for (h, col) in self.out.iter_mut().zip(self.cols) {
             *h = match *col {
                 Some(([left, right], wx)) => {
                     let l = fetch(left, y);
@@ -204,11 +304,38 @@ impl<'a, const N: usize, S: Sample> BlendedRows<'a, N, S> {
                 None => [<S::Wide as Wide>::ZERO; N],
             };
         }
-        *held = Some(y);
     }
 }
 
 impl SeparableTaps {
+    /// The source column that bounding-box column 0 reads when every
+    /// column `i` reads source column `start + i` alone, unweighted: a draw
+    /// placed one sample per device pixel along x.
+    pub(in crate::renderer::page) fn unit_columns(&self) -> Option<u32> {
+        let (start, _) = (*self.cols.first()?)?;
+        let start = start[0];
+        self.cols
+            .iter()
+            .zip(start..)
+            .all(|(col, x)| matches!(*col, Some(([left, _], 0)) if left == x))
+            .then_some(start)
+    }
+
+    /// The bounding-box columns whose source x lies on the image, when they
+    /// are one run: a row with y taps has taps at exactly these columns.
+    /// `None` when no column lies on the image or the run has a gap.
+    pub(in crate::renderer::page) fn on_image_columns(&self) -> Option<Range<usize>> {
+        let start = self.cols.iter().position(Option::is_some)?;
+        let end = self.cols[start..]
+            .iter()
+            .position(Option::is_none)
+            .map_or(self.cols.len(), |n| start + n);
+        self.cols[end..]
+            .iter()
+            .all(Option::is_none)
+            .then_some(start..end)
+    }
+
     /// Taps of the pixel in bounding-box column `col` of a row whose y taps
     /// are `row`; `None` when the pixel centre falls outside the image.
     #[inline]

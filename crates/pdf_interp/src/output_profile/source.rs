@@ -25,12 +25,13 @@ use moxcms::{ColorProfile, RenderingIntent};
 use crate::WorkingSpace;
 use crate::pcs::D50;
 use crate::pcs::black::{
-    MAX_BLACK_Y, PERCEPTUAL_BLACK_Y, as_version_2, is_v4, lab_l_to_y, lifted_srgb_curve,
+    MAX_BLACK_Y, PERCEPTUAL_BLACK_Y, compensates, is_v4, lab_l_to_y, lifted_srgb_curve,
     round_trip_ramp, source_black,
 };
 
 /// The source profile of a conversion to `dest` under `intent`: the
-/// working space `space`, scaled to the destination's media white under absolute
+/// working space `space`, scaled to the destination's media white
+/// ([`crate::pcs::media_white`]) under absolute
 /// colorimetry, its black lifted to `black` (the luminance of the neutral
 /// destination black) when given.
 pub(super) fn source_profile(
@@ -38,11 +39,10 @@ pub(super) fn source_profile(
     dest: &ColorProfile,
     intent: RenderingIntent,
     black: Option<f64>,
-) -> Result<ColorProfile, moxcms::CmsError> {
+) -> ColorProfile {
     let mut source = space.profile();
-    if intent == RenderingIntent::AbsoluteColorimetric
-        && let Some(white) = dest.media_white_point
-    {
+    if intent == RenderingIntent::AbsoluteColorimetric {
+        let white = crate::pcs::media_white(dest);
         let scale = [D50[0] / white.x, D50[1] / white.y, D50[2] / white.z];
         if scale.iter().all(|s| s.is_finite() && *s > 0.0) {
             crate::pcs::scale_colorants(&mut source, scale);
@@ -54,7 +54,7 @@ pub(super) fn source_profile(
         source.green_trc = Some(curve.clone());
         source.blue_trc = Some(curve);
     }
-    as_version_2(&source)
+    source
 }
 
 /// Whether `dest` converts under `intent` through version 4 perceptual or
@@ -73,13 +73,11 @@ fn perceptual_v4_tables(dest: &ColorProfile, intent: RenderingIntent) -> bool {
 /// is lifted to for a conversion to `dest` under `intent`, or `None` for
 /// none.
 ///
-/// A perceptual or saturation conversion to a version 4 profile always
-/// compensates the black point: through its tables to the black of the
-/// perceptual reference medium (ICC.1:2022 §6.3.4.4), to a matrix/TRC
-/// destination to the destination's own.  To a version 2 profile, and
-/// under relative colorimetry, the black is compensated, to the
-/// destination's own, when `bpc` asks for it; under absolute colorimetry
-/// never.  A destination's own black is [`destination_black`]'s.
+/// The black is compensated when [`compensates`] says so (a perceptual or
+/// saturation conversion to a version 4 profile always): through version 4
+/// perceptual or saturation tables to the black of the perceptual reference
+/// medium (ICC.1:2022 §6.3.4.4), otherwise to the destination's own,
+/// [`destination_black`]'s.
 ///
 /// # Errors
 ///
@@ -88,19 +86,12 @@ pub(super) fn black_lift(
     dest: &ColorProfile,
     intent: RenderingIntent,
     bpc: bool,
-) -> Result<Option<f64>, moxcms::CmsError> {
-    let own_black = match intent {
-        RenderingIntent::Perceptual | RenderingIntent::Saturation => {
-            if perceptual_v4_tables(dest, intent) {
-                return Ok(Some(PERCEPTUAL_BLACK_Y));
-            }
-            bpc || is_v4(dest)
-        }
-        RenderingIntent::RelativeColorimetric => bpc,
-        RenderingIntent::AbsoluteColorimetric => false,
-    };
-    if !own_black {
+) -> Result<Option<f64>, String> {
+    if !compensates(dest, intent, bpc) {
         return Ok(None);
+    }
+    if perceptual_v4_tables(dest, intent) {
+        return Ok(Some(PERCEPTUAL_BLACK_Y));
     }
     destination_black(dest, intent).map(Some)
 }
@@ -121,7 +112,7 @@ pub(super) fn black_lift(
 pub(super) fn destination_black(
     dest: &ColorProfile,
     intent: RenderingIntent,
-) -> Result<f64, moxcms::CmsError> {
+) -> Result<f64, String> {
     let relative = intent == RenderingIntent::RelativeColorimetric;
     let tables = dest.lut_b_to_a_perceptual.is_some()
         || dest.lut_b_to_a_colorimetric.is_some()
@@ -273,16 +264,15 @@ mod tests {
             &dest,
             RenderingIntent::RelativeColorimetric,
             None,
-        )
-        .unwrap();
+        );
         let abs = source_profile(
             WorkingSpace::Srgb,
             &dest,
             RenderingIntent::AbsoluteColorimetric,
             None,
-        )
-        .unwrap();
-        assert!((plain.red_colorant.x - ColorProfile::new_srgb().red_colorant.x).abs() < 1e-4);
+        );
+        let working = WorkingSpace::Srgb.profile();
+        assert!((plain.red_colorant.x - working.red_colorant.x).abs() < 1e-4);
         let ratio = abs.green_colorant.z / plain.green_colorant.z;
         assert!((ratio - D50[2] / 0.7).abs() < 1e-4, "{ratio}");
     }

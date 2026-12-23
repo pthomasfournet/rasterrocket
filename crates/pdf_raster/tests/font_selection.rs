@@ -15,7 +15,7 @@ use common::{session, stream_object, with_page_tree};
 use rasterrocket::{BackendPolicy, render_page_rgb};
 
 /// Ahem: every printing glyph is a full em square; `space` is blank.
-const AHEM: &[u8] = include_bytes!("../../font_test_data/test_data/ttf/ahem.ttf");
+const AHEM: &[u8] = include_bytes!("../../../tests/fixtures/fonts/ahem.ttf");
 
 /// A nonsymbolic `TrueType` font drawing code `a` as the glyph `glyph`,
 /// with `FontDescriptor` object 8.

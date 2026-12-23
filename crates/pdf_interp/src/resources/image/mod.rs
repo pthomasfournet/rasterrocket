@@ -50,6 +50,7 @@ pub(crate) mod bitpack;
 pub(crate) mod codecs;
 pub(crate) mod colorspace;
 pub(crate) mod dispatch;
+mod error;
 mod filters;
 #[cfg(feature = "gpu-icc")]
 pub(crate) mod icc_device;
@@ -62,6 +63,7 @@ mod thresholds;
 mod types;
 
 pub(crate) use bilevel::Bilevel;
+pub(crate) use codecs::dct_scale_denominator;
 #[cfg(feature = "nvjpeg2k")]
 pub(crate) use codecs::{DeviceJpx, Jpeg2kSource};
 pub(crate) use filters::filter_name;
@@ -78,6 +80,7 @@ use limits::{
 #[cfg(feature = "nvjpeg2k")]
 pub(crate) use resolve::reduced_draw_size;
 pub use resolve::resolve_image;
+pub(crate) use resolve::{TextLayerMask, decode_text_layer};
 pub use smask::SoftMask;
 #[cfg(any(feature = "nvjpeg", feature = "vaapi"))]
 pub(crate) use thresholds::GPU_JPEG_THRESHOLD_PX;
@@ -86,7 +89,7 @@ pub(crate) use thresholds::{JpxSupply, draw_halves, jpx_area_dispatches, jpx_thr
 pub(crate) use types::dominant_filter;
 pub use types::{
     DecodedImage, IMAGE_FILTER_COUNT, ImageColorSpace, ImageData, ImageDecodeCtx, ImageDescriptor,
-    ImageFilter, ImageRequest, ImageResolution, ImageTints, KeptTints, TintData,
+    ImageFilter, ImageRequest, ImageResolution, ImageTints, JpegDraft, KeptTints, TintData,
 };
 
 // Visible only when cargo-fuzz sets `--cfg fuzzing`.  Not part of the public API.
@@ -109,7 +112,7 @@ pub(crate) mod fuzz_entry {
         is_mask: bool,
         parms: Option<&Object>,
     ) -> bool {
-        codecs::decode_ccitt(data, width, height, is_mask, parms).is_some()
+        codecs::decode_ccitt(data, width, height, is_mask, parms).is_ok()
     }
 
     /// Whether the stream decodes.
@@ -122,6 +125,6 @@ pub(crate) mod fuzz_entry {
         is_mask: bool,
         parms: Option<&Object>,
     ) -> bool {
-        codecs::decode_jbig2(doc, data, width, height, is_mask, parms).is_some()
+        codecs::decode_jbig2(doc, data, width, height, is_mask, parms).is_ok()
     }
 }

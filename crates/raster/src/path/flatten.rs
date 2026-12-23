@@ -20,6 +20,8 @@
 //! endpoint of the first emitted sub-segment, and the last point appended is
 //! always `p3` (the curve endpoint).
 
+use std::cell::Cell;
+
 use super::PathPoint;
 use crate::types::MAX_CURVE_SPLITS;
 
@@ -50,8 +52,9 @@ fn dist_sq_to_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f
 
 /// Stack storage for the De Casteljau subdivision loop.
 ///
-/// Lazy-allocated (via `Option<CurveData>`): its three slices total ~25 KB
-/// and are only needed for paths containing Bezier curves.
+/// Its three slices total about 57 KB.  Each thread keeps one, allocated at
+/// its first curve and reused, uncleared, by every later one: the loop
+/// reads only slots it has written for the current curve.
 ///
 /// ## Array sizing
 ///
@@ -62,19 +65,24 @@ fn dist_sq_to_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f
 ///   which is within bounds (no off-by-one).
 /// * `c_next`: length `n = 1025`.  The maximum index used is `MAX_CURVE_SPLITS = 1024`,
 ///   which is also within bounds.
-pub(crate) struct CurveData {
+struct CurveData {
     /// X coordinates: 3 control points per slot, indexed by `slot * 3 + {0,1,2}`.
-    pub cx: Box<[f64]>,
+    cx: Box<[f64]>,
     /// Y coordinates: same layout as `cx`.
-    pub cy: Box<[f64]>,
+    cy: Box<[f64]>,
     /// `cNext[p1]` = index of the next segment's first slot after `p1`.
-    pub c_next: Box<[usize]>,
+    c_next: Box<[usize]>,
+}
+
+thread_local! {
+    /// The calling thread's subdivision storage, between curves.
+    static CURVE_DATA: Cell<Option<CurveData>> = const { Cell::new(None) };
 }
 
 impl CurveData {
     /// Allocate a new `CurveData`.
     #[must_use]
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         let n = MAX_CURVE_SPLITS + 1;
         Self {
             cx: vec![0.0f64; n * 3].into_boxed_slice(),
@@ -107,10 +115,6 @@ fn on_local_grid(v: f64) -> f64 {
 /// point, and hence of the curve, from the chord that replaces it.  Use
 /// `flatness * flatness` when calling from `XPath::new`.
 ///
-/// `curve_data` is lazy-allocated storage reused across multiple calls on the
-/// same `XPath`. Pass `None` on the first call; the `CurveData` is
-/// returned and should be stored for the next call.
-///
 /// Midpoints are computed with `f64::midpoint` / `usize::midpoint`, which are
 /// correctly rounded and cannot overflow.
 ///
@@ -128,7 +132,6 @@ pub(crate) fn flatten_curve(
     p3: PathPoint,
     flatness_sq: f64,
     out: &mut Vec<PathPoint>,
-    curve_data: &mut Option<CurveData>,
 ) {
     // A curve with a non-finite point has no shape to approximate: its
     // chord stands for it, without subdividing.
@@ -139,7 +142,20 @@ pub(crate) fn flatten_curve(
         out.push(p3);
         return;
     }
-    let data = curve_data.get_or_insert_with(CurveData::new);
+    let mut data = CURVE_DATA
+        .try_with(Cell::take)
+        .ok()
+        .flatten()
+        .unwrap_or_else(CurveData::new);
+    subdivide([p0, p1, p2, p3], flatness_sq, out, &mut data);
+    // A thread being torn down keeps no storage.
+    let _ = CURVE_DATA.try_with(|spare| spare.set(Some(data)));
+}
+
+/// The subdivision loop of [`flatten_curve`] over the finite points `p`,
+/// on the storage `data`.
+fn subdivide(p: [PathPoint; 4], flatness_sq: f64, out: &mut Vec<PathPoint>, data: &mut CurveData) {
+    let [p0, p1, p2, p3] = p;
     let (bx, by) = (p0.x.floor(), p0.y.floor());
     let local = |p: PathPoint| (p.x - bx, p.y - by);
     let ((x0, y0), (x1, y1), (x2, y2), (x3, y3)) = (local(p0), local(p1), local(p2), local(p3));
@@ -239,7 +255,6 @@ mod tests {
         // A degenerate curve with all control points on the chord y=0
         // between its ends is the chord: one segment to (3, 0).
         let mut out = Vec::new();
-        let mut data = None;
         flatten_curve(
             pt(0.0, 0.0),
             pt(1.0, 0.0),
@@ -247,7 +262,6 @@ mod tests {
             pt(3.0, 0.0),
             0.1,
             &mut out,
-            &mut data,
         );
         assert_eq!(out, [pt(3.0, 0.0)]);
     }
@@ -261,8 +275,7 @@ mod tests {
         let p1 = pt(0.0, k);
         let p2 = pt(1.0 - k, 1.0);
         let mut out = Vec::new();
-        let mut data = None;
-        flatten_curve(p0, p1, p2, p3, 0.01 * 0.01, &mut out, &mut data);
+        flatten_curve(p0, p1, p2, p3, 0.01 * 0.01, &mut out);
         // First emitted point is the last in the sequence → approaches p3.
         let last = out.last().unwrap();
         assert!((last.x - p3.x).abs() < 1e-10, "last x = {}", last.x);
@@ -277,8 +290,7 @@ mod tests {
         let p2 = pt(-1e8, 1e8);
         let p3 = pt(0.0, 0.0);
         let mut out = Vec::new();
-        let mut data = None;
-        flatten_curve(p0, p1, p2, p3, 0.5 * 0.5, &mut out, &mut data);
+        flatten_curve(p0, p1, p2, p3, 0.5 * 0.5, &mut out);
         // Must terminate and emit ≤ MAX_CURVE_SPLITS segments.
         assert!(out.len() <= MAX_CURVE_SPLITS);
     }
@@ -292,16 +304,7 @@ mod tests {
         // p3 = p0 = the single shared coordinate).
         let origin = pt(5.0, 7.0);
         let mut out = Vec::new();
-        let mut data = None;
-        flatten_curve(
-            origin,
-            origin,
-            origin,
-            origin,
-            f64::EPSILON,
-            &mut out,
-            &mut data,
-        );
+        flatten_curve(origin, origin, origin, origin, f64::EPSILON, &mut out);
         assert_eq!(out.len(), 1, "degenerate curve must emit exactly one point");
         assert_eq!(out[0], origin, "emitted point must equal p3");
     }
@@ -311,7 +314,6 @@ mod tests {
         // Control points on the chord's line but beyond its ends: the curve
         // overshoots both ends, so it is not replaced by the chord.
         let mut out = Vec::new();
-        let mut data = None;
         flatten_curve(
             pt(0.0, 0.0),
             pt(4.0, 0.0),
@@ -319,7 +321,6 @@ mod tests {
             pt(1.0, 0.0),
             0.1 * 0.1,
             &mut out,
-            &mut data,
         );
         assert!(out.len() > 1);
         let reach = out.iter().fold(0.0_f64, |m, p| m.max(p.x));
@@ -334,7 +335,6 @@ mod tests {
         // each is a few flatness units long.
         let k = crate::types::BEZIER_CIRCLE * 100.0;
         let mut out = Vec::new();
-        let mut data = None;
         flatten_curve(
             pt(100.0, 0.0),
             pt(100.0, k),
@@ -342,7 +342,6 @@ mod tests {
             pt(0.0, 100.0),
             0.1 * 0.1,
             &mut out,
-            &mut data,
         );
         let mut prev = pt(100.0, 0.0);
         for p in &out {

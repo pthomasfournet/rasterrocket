@@ -36,6 +36,14 @@ const CID_FONT_HEADER: &[u8] = b"%!PS-Adobe-3.0 Resource-CIDFont";
 /// Comment that opens each font dictionary of the `FDArray`.
 const FONT_DICT_MARKER: &[u8] = b"%ADOBeginFontDict";
 
+/// The most subroutines the font dictionaries of a font hold together,
+/// those of dictionaries that share a set counted once.
+const MAX_SUBRS: usize = 1 << 20;
+
+/// The most CIDs a font holds glyphs for: a CID is a 16-bit value, so the
+/// entries a larger `CIDCount` declares are never addressed.
+const MAX_CIDS: u64 = 1 << 16;
+
 /// A CID-keyed Type 1 font. Glyph identifiers are CIDs.
 pub struct CidType1Font {
     name: Option<String>,
@@ -142,6 +150,10 @@ impl CidType1Font {
         // would otherwise cost memory quadratic in the input) is rejected
         // when its subroutines exceed it and loses the glyphs that do.
         let mut budget = binary.len();
+        // An empty subroutine costs none of that bound and an index entry
+        // all the same, so the entries are bounded too: a map holds at
+        // least a byte of the section for each of its subroutines.
+        let mut subrs_left = binary.len().min(MAX_SUBRS);
         let mut upem = 1000;
         let mut dicts = Vec::with_capacity(raw_dicts.len());
         let mut len_ivs = Vec::with_capacity(raw_dicts.len());
@@ -162,7 +174,13 @@ impl CidType1Font {
             let subrs_index = match subrs_by_map.get(&key) {
                 Some(&index) => index,
                 None => {
-                    subrs.push(read_subrs(binary, raw, len_iv, &mut budget)?);
+                    subrs.push(read_subrs(
+                        binary,
+                        raw,
+                        len_iv,
+                        &mut budget,
+                        &mut subrs_left,
+                    )?);
                     subrs_by_map.insert(key, subrs.len() - 1);
                     subrs.len() - 1
                 }
@@ -173,7 +191,7 @@ impl CidType1Font {
             });
             len_ivs.push(len_iv);
         }
-        let cid_count = usize::try_from(cid_count).ok()?;
+        let cid_count = cid_count.min(MAX_CIDS) as usize;
         let read = |pos: u64, size: u64| read_offset(binary, pos, size);
         let mut glyphs = Vec::with_capacity(cid_count);
         let mut charstrings = Vec::new();
@@ -458,10 +476,17 @@ fn read_unsigned(parser: &mut Parser) -> Option<u64> {
 }
 
 /// Reads the subroutines of one font dictionary from the data section,
-/// deducting their encoded length from `budget`; `None` if they exceed it.
+/// deducting their encoded length from `budget` and their number from
+/// `subrs_left`; `None` if they exceed either.
 ///
 /// <https://gitlab.freedesktop.org/freetype/freetype/-/blob/80a507a6b8e3d2906ad2c8ba69329bd2fb2a85ef/src/cid/cidload.c#L420>
-fn read_subrs(binary: &[u8], dict: &RawFontDict, len_iv: i64, budget: &mut usize) -> Option<Subrs> {
+fn read_subrs(
+    binary: &[u8],
+    dict: &RawFontDict,
+    len_iv: i64,
+    budget: &mut usize,
+    subrs_left: &mut usize,
+) -> Option<Subrs> {
     let mut subrs = Subrs {
         is_dense: true,
         ..Subrs::default()
@@ -478,6 +503,7 @@ fn read_subrs(binary: &[u8], dict: &RawFontDict, len_iv: i64, budget: &mut usize
     {
         return None;
     }
+    *subrs_left = subrs_left.checked_sub(usize::try_from(count).ok()?)?;
     let mut start = read_offset(binary, dict.subrmap_offset, dict.sd_bytes)?;
     for index in 0..count {
         let pos = dict.subrmap_offset + (index + 1) * dict.sd_bytes;

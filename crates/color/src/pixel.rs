@@ -21,12 +21,6 @@
 //! The `Pixel` bound is used as a generic parameter on `Bitmap<P>` and the hot
 //! rasterizer loops. The compiler generates one specialised code path per pixel
 //! format, eliminating runtime mode dispatch in the inner loop.
-//!
-//! ## `AnyColor` vs `Pixel`
-//!
-//! Use [`AnyColor`] when you need to carry a pixel value alongside its mode at
-//! runtime (e.g. paper colour, graphics-state default colour). Use a concrete
-//! `impl Pixel` type — or a `Pixel`-bounded generic — everywhere else.
 
 use bytemuck::{Pod, Zeroable};
 
@@ -218,87 +212,6 @@ impl Pixel for Gray16 {
     const NCOMPS: usize = 1;
 }
 
-// ── Erased pixel buffer ───────────────────────────────────────────────────────
-
-/// A mode-erased pixel value carrying up to 16 bytes, the widest pixel mode.
-///
-/// # When to use `AnyColor` vs a concrete `Pixel` type
-///
-/// Prefer a concrete `impl Pixel` type — or a `Pixel`-bounded generic — in
-/// every performance-sensitive path; the monomorphized code paths avoid runtime
-/// dispatch. Use `AnyColor` only in the small number of places that must handle
-/// **all** modes at runtime without monomorphizing the entire call stack: paper
-/// colour, graphics-state default colour, and similar configuration values.
-#[derive(Copy, Clone, Debug, Default)]
-pub struct AnyColor {
-    /// Raw pixel bytes; only the first `mode.bytes_per_pixel()` entries are meaningful.
-    pub bytes: [u8; 16],
-    /// The pixel format that determines how `bytes` should be interpreted.
-    pub mode: PixelMode,
-}
-
-impl AnyColor {
-    /// Return the black (zero-ink / zero-intensity) colour for `mode`.
-    #[must_use]
-    pub const fn black(mode: PixelMode) -> Self {
-        Self {
-            bytes: [0; 16],
-            mode,
-        }
-    }
-
-    /// Return the white colour for `mode`.
-    ///
-    /// # Per-mode encoding
-    ///
-    /// | Mode | White encoding |
-    /// |------|----------------|
-    /// | `Mono1` | `bytes[0] = 0xFF` — all 8 bits set = all pixels white (MSB-first packed format) |
-    /// | `Mono8` | `bytes[0] = 255` |
-    /// | `Rgb8`, `Bgr8` | `bytes[0..3] = [255, 255, 255]` |
-    /// | `Xbgr8` | `bytes[0..4] = [255, 255, 255, 255]` — `byte[3]` is the ignored X/padding byte, set to 255 for consistency so the full 4-byte value reads as opaque white in any RGBA interpretation |
-    /// | `Mono16`, `Rgb16` | every byte of every sample `0xFF` |
-    /// | `Cmyk8`, `Cmyk16`, `DeviceN8`, `DeviceN16` | all bytes zero — CMYK white is zero ink on all channels |
-    #[must_use]
-    pub const fn white(mode: PixelMode) -> Self {
-        let mut bytes = [0u8; 16];
-        match mode {
-            // Mono1: 0xFF means all 8 packed bits = 1 = white (MSB-first format).
-            // Mono8: 255 = maximum luminance = white.
-            PixelMode::Mono1 | PixelMode::Mono8 => bytes[0] = 255,
-            PixelMode::Mono16 => {
-                bytes[0] = 255;
-                bytes[1] = 255;
-            }
-            PixelMode::Rgb16 => {
-                let mut i = 0;
-                while i < 6 {
-                    bytes[i] = 255;
-                    i += 1;
-                }
-            }
-            PixelMode::Rgb8 | PixelMode::Bgr8 => {
-                bytes[0] = 255;
-                bytes[1] = 255;
-                bytes[2] = 255;
-            }
-            PixelMode::Xbgr8 => {
-                bytes[0] = 255;
-                bytes[1] = 255;
-                bytes[2] = 255;
-                // byte[3] is the X (ignored/padding) byte in XBGR. Setting it
-                // to 255 ensures the 4-byte word reads as fully-opaque white
-                // when interpreted as any RGBA variant, and avoids leaving
-                // uninitialised-looking padding in the output buffer.
-                bytes[3] = 255;
-            }
-            // CMYK/DeviceN white = no ink on any channel = all zeros.
-            PixelMode::Cmyk8 | PixelMode::Cmyk16 | PixelMode::DeviceN8 | PixelMode::DeviceN16 => {}
-        }
-        Self { bytes, mode }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,33 +243,5 @@ mod tests {
             crate::cmyk::cmyk_to_rgb(px.c, px.m, px.y, px.k),
             crate::cmyk::CORNERS[8]
         );
-    }
-
-    /// White for `Mono1` must be `0xFF` — all 8 packed bits set to 1.
-    #[test]
-    fn any_color_white_mono1_is_all_bits_set() {
-        let w = AnyColor::white(PixelMode::Mono1);
-        assert_eq!(w.bytes[0], 0xFF, "Mono1 white must be 0xFF (all bits = 1)");
-    }
-
-    /// White for `Xbgr8` must set all four bytes including the padding X byte.
-    #[test]
-    fn any_color_white_xbgr8_sets_padding_byte() {
-        let w = AnyColor::white(PixelMode::Xbgr8);
-        assert_eq!(w.bytes[..8], [255, 255, 255, 255, 0, 0, 0, 0]);
-        assert_eq!(w.bytes[8..], [0; 8]);
-    }
-
-    /// CMYK/DeviceN white is zero ink on all channels.
-    #[test]
-    fn any_color_white_cmyk_is_zero() {
-        for mode in [
-            PixelMode::Cmyk8,
-            PixelMode::Cmyk16,
-            PixelMode::DeviceN8,
-            PixelMode::DeviceN16,
-        ] {
-            assert_eq!(AnyColor::white(mode).bytes, [0u8; 16], "{mode:?}");
-        }
     }
 }

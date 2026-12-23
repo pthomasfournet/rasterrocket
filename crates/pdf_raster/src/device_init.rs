@@ -3,22 +3,26 @@
 //! A backend owns a logical device and its compiled pipelines, so it is
 //! built once per device, however a selector names it
 //! ([`SessionDevice::session_selector`]: [`SessionConfig::vulkan_device`]
-//! for Vulkan, [`SessionConfig::d3d12_device`] for Direct3D 12, or a
-//! device index from [`resolve_page_devices`]), and shared by every
+//! for Vulkan, [`SessionConfig::d3d12_device`] for Direct3D 12,
+//! [`SessionConfig::cuda_device`] for CUDA, or a device index from
+//! [`resolve_page_devices`]), and shared by every
 //! session alive at once that names the same device.  The registry of each API ([`SessionDevice::registry`]) holds a
-//! backend weakly: it is destroyed, its device and instance with it, when
+//! backend weakly: it is destroyed, its device with it, when
 //! the last session holding it drops, and a later session builds it anew.
 //! Failures are retained: repeated sessions do not retry an init that
 //! already failed.
 //!
 //! [`SessionConfig::vulkan_device`]: crate::SessionConfig::vulkan_device
 //! [`SessionConfig::d3d12_device`]: crate::SessionConfig::d3d12_device
+//! [`SessionConfig::cuda_device`]: crate::SessionConfig::cuda_device
 
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::registry::{Registry, shared_by_identity};
 use crate::{BackendPolicy, RasterError, SessionConfig};
 use gpu::backend::BackendError;
+#[cfg(feature = "cuda")]
+use gpu::backend::cuda::CudaBackend;
 #[cfg(all(windows, feature = "d3d12"))]
 use gpu::backend::d3d12::D3d12Backend;
 use gpu::backend::page_device::PageDevice;
@@ -80,6 +84,10 @@ pub(crate) trait SessionDevice: PageDevice + Send + Sync + 'static {
     /// Whether [`BackendPolicy::Auto`] renders GPU pages on the API's
     /// devices.
     const UNDER_AUTO: bool;
+
+    /// Whether the backend serves GPU pages alone, so that a session
+    /// without them opens no device of it ([`session_backend`]).
+    const PAGES_ONLY: bool;
 }
 
 #[cfg(feature = "vulkan")]
@@ -107,6 +115,7 @@ impl SessionDevice for VulkanBackend {
         "Verify with `vulkaninfo` that a Vulkan 1.3+ device is present.";
     const FORCE: BackendPolicy = BackendPolicy::ForceVulkan;
     const UNDER_AUTO: bool = true;
+    const PAGES_ONLY: bool = false;
 }
 
 #[cfg(all(windows, feature = "d3d12"))]
@@ -136,6 +145,37 @@ impl SessionDevice for D3d12Backend {
          `PDF_RASTER_D3D12_DEVICE=warp` selects the WARP software adapter.";
     const FORCE: BackendPolicy = BackendPolicy::ForceD3d12;
     const UNDER_AUTO: bool = false;
+    const PAGES_ONLY: bool = false;
+}
+
+#[cfg(feature = "cuda")]
+impl SessionDevice for CudaBackend {
+    fn registry() -> &'static Registry<Option<String>, Self, InitError> {
+        static BACKENDS: Registry<Option<String>, CudaBackend, InitError> = Mutex::new(Vec::new());
+        &BACKENDS
+    }
+
+    fn resolved() -> &'static Mutex<Vec<(Vec<String>, Resolution)>> {
+        static RESOLVED: Mutex<Vec<(Vec<String>, Resolution)>> = Mutex::new(Vec::new());
+        &RESOLVED
+    }
+
+    /// [`SessionConfig::cuda_device`] under `ForceCuda`, the one policy
+    /// that opens a CUDA page device; `None` under every other, so that
+    /// `Auto` does not check it.
+    fn session_selector(config: &SessionConfig) -> Option<&str> {
+        config
+            .cuda_device
+            .as_deref()
+            .filter(|_| config.policy == Self::FORCE)
+    }
+
+    const API: &'static str = "CUDA";
+    const PROBE_HINT: &'static str =
+        "Verify with `nvidia-smi` that an NVIDIA GPU and its driver are present.";
+    const FORCE: BackendPolicy = BackendPolicy::ForceCuda;
+    const UNDER_AUTO: bool = false;
+    const PAGES_ONLY: bool = true;
 }
 
 /// The error of an unavailable API under [`SessionDevice::FORCE`].
@@ -180,6 +220,23 @@ pub(crate) fn init_backend<B: SessionDevice>(
         Err(InitError::Selection(msg)) => Err(RasterError::InvalidOptions(msg)),
         Err(InitError::Unavailable(e)) => Err(unavailable::<B>(&e)),
     }
+}
+
+/// The session's own backend `B` under `config`: [`init_backend`] of
+/// [`SessionDevice::session_selector`], or `None` without opening a
+/// device for a backend that serves GPU pages alone
+/// ([`SessionDevice::PAGES_ONLY`]) when `config` renders none.
+///
+/// # Errors
+///
+/// As [`init_backend`].
+pub(crate) fn session_backend<B: SessionDevice>(
+    config: &SessionConfig,
+) -> Result<Option<Arc<B>>, RasterError> {
+    if B::PAGES_ONLY && !config.gpu_pages {
+        return Ok(None);
+    }
+    init_backend::<B>(config.policy, B::session_selector(config))
 }
 
 /// Parse `selector` into the form [`PageDevice::open`] takes.
@@ -309,18 +366,26 @@ fn device_index<B: SessionDevice>(selector: &str) -> Option<usize> {
     Some(index)
 }
 
-/// The value `cache` holds for `key`, computed by `make` and retained on
-/// first use.  The lock is held across `make`, so concurrent first callers
-/// compute it once; a poisoned lock is taken over, since every entry is
-/// pushed whole.
-fn memo<K: PartialEq, T: Clone>(cache: &Mutex<Vec<(K, T)>>, key: K, make: impl FnOnce() -> T) -> T {
+/// The outcome `cache` holds for `key`, else the one `make` computes,
+/// retained unless it is an unavailable API, so an API that becomes
+/// available later in the process is tried then; a selector's resolution
+/// against the devices present is retained.  The lock is held across
+/// `make`, so concurrent first callers compute it once; a poisoned lock is
+/// taken over, since every entry is pushed whole.
+fn memo<K: PartialEq, T: Clone>(
+    cache: &Mutex<Vec<(K, Result<T, InitError>)>>,
+    key: K,
+    make: impl FnOnce() -> Result<T, InitError>,
+) -> Result<T, InitError> {
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((_, value)) = cache.iter().find(|(k, _)| *k == key) {
-        return value.clone();
+    if let Some((_, outcome)) = cache.iter().find(|(k, _)| *k == key) {
+        return outcome.clone();
     }
-    let value = make();
-    cache.push((key, value.clone()));
-    value
+    let outcome = make();
+    if !matches!(outcome, Err(InitError::Unavailable(_))) {
+        cache.push((key, outcome.clone()));
+    }
+    outcome
 }
 
 fn construct<B: SessionDevice>(selector: Option<&str>) -> Result<Arc<B>, InitError> {
@@ -332,17 +397,71 @@ fn construct<B: SessionDevice>(selector: Option<&str>) -> Result<Arc<B>, InitErr
 mod tests {
     use super::{SessionDevice, init_backend};
     use crate::{BackendPolicy, RasterError, SessionConfig};
+    #[cfg(feature = "cuda")]
+    use gpu::backend::cuda::CudaBackend;
     #[cfg(all(windows, feature = "d3d12"))]
     use gpu::backend::d3d12::D3d12Backend;
     #[cfg(feature = "vulkan")]
     use gpu::backend::vulkan::VulkanBackend;
 
-    /// A config of `policy` naming the selector `selector` for both APIs.
+    /// A config of `policy` naming the selector `selector` for every API.
     fn naming(policy: BackendPolicy, selector: &str) -> SessionConfig {
         let mut config = SessionConfig::with_policy(policy);
         config.vulkan_device = Some(format!("vk-{selector}"));
         config.d3d12_device = Some(format!("dx-{selector}"));
+        config.cuda_device = Some(format!("cu-{selector}"));
         config
+    }
+
+    /// The CUDA page device is named by `cuda_device` under `ForceCuda`
+    /// alone; under every other policy none is opened or checked, and
+    /// without `gpu_pages` none is opened under `ForceCuda` either.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn the_cuda_selector_is_read_under_force_cuda_only() {
+        let config = naming(BackendPolicy::ForceCuda, "x");
+        assert_eq!(CudaBackend::session_selector(&config), Some("cu-x"));
+        assert!(matches!(
+            super::session_backend::<CudaBackend>(&config),
+            Ok(None)
+        ));
+        for policy in [
+            BackendPolicy::Auto,
+            BackendPolicy::CpuOnly,
+            BackendPolicy::ForceVulkan,
+        ] {
+            let config = naming(policy, "x");
+            assert_eq!(CudaBackend::session_selector(&config), None, "{policy:?}");
+            assert!(
+                matches!(
+                    init_backend::<CudaBackend>(policy, CudaBackend::session_selector(&config)),
+                    Ok(None)
+                ),
+                "{policy:?}"
+            );
+        }
+    }
+
+    /// Under `ForceCuda` with GPU pages a selector naming no device is a
+    /// configuration error, which lists the devices.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn force_cuda_rejects_an_unresolvable_selector() {
+        if gpu::backend::cuda::cuda_device_names().is_err() {
+            eprintln!("skipping: no CUDA driver to resolve against");
+            return;
+        }
+        let mut config = naming(BackendPolicy::ForceCuda, "no-such-gpu-7f3c");
+        config.gpu_pages = true;
+        match super::session_backend::<CudaBackend>(&config) {
+            Err(RasterError::InvalidOptions(msg)) => {
+                assert!(msg.contains("available CUDA devices"), "{msg}");
+            }
+            other => panic!(
+                "expected InvalidOptions, got {:?}",
+                other.map(|b| b.is_some())
+            ),
+        }
     }
 
     /// The Vulkan session device is named by `vulkan_device`, never by

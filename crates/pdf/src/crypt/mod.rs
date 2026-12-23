@@ -23,7 +23,7 @@ use self::{
 };
 use crate::{
     dictionary::Dictionary,
-    error::PdfError,
+    error::{EncryptionError, PdfError},
     object::{Object, ObjectId},
 };
 
@@ -110,17 +110,6 @@ impl OpenOptions {
     }
 }
 
-/// Error message handed back when decryption of an encrypted document was
-/// not authorised by the caller.
-#[must_use]
-pub fn msg_gate_declined() -> String {
-    "document is encrypted (PDF Standard Security Handler); decryption was \
-     not authorised. Re-run interactively and confirm the private-copy / \
-     liability prompt, or set --decrypt-owned / RROCKET_DECRYPT_OWNED=1 for \
-     unattended use."
-        .to_owned()
-}
-
 /// The cipher a crypt filter applies to data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cipher {
@@ -176,21 +165,16 @@ impl SecurityHandler {
         id0: &[u8],
         password: Option<&str>,
     ) -> Result<Self, PdfError> {
-        let standard = StandardSecurity::parse(dict, id0).map_err(|detail| {
-            PdfError::EncryptedDocument(format!(
-                "document is encrypted and cannot be decrypted: {detail}"
-            ))
-        })?;
+        let standard = StandardSecurity::parse(dict, id0)
+            .map_err(|detail| PdfError::EncryptedDocument(EncryptionError::Unsupported(detail)))?;
         let key = standard
             .authenticate("")
             .or_else(|| password.and_then(|p| standard.authenticate(p)))
             .ok_or_else(|| {
                 PdfError::EncryptedDocument(if password.is_some() {
-                    "document is encrypted and the supplied password is neither its user nor \
-                     its owner password"
-                        .to_owned()
+                    EncryptionError::WrongPassword
                 } else {
-                    "document is encrypted and requires a password (none was given)".to_owned()
+                    EncryptionError::PasswordRequired
                 })
             })?;
         Ok(Self {
@@ -499,13 +483,5 @@ mod tests {
             obj.as_stream().map(|s| s.content.as_slice()),
             Some(&b"plain"[..])
         );
-    }
-
-    #[test]
-    fn gate_declined_message_is_actionable() {
-        let m = msg_gate_declined();
-        assert!(m.contains("--decrypt-owned"));
-        assert!(m.contains("RROCKET_DECRYPT_OWNED=1"));
-        assert!(!m.contains("no pages"));
     }
 }

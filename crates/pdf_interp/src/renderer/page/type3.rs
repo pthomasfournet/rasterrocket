@@ -18,7 +18,7 @@ use super::super::gstate::ctm_multiply;
 use super::super::text::TextState;
 use super::MAX_FORM_DEPTH;
 use super::PageRenderer;
-use super::canvas::{CanvasKind, CanvasPipe, CanvasSource, PageCanvas, with_canvas};
+use super::canvas::{CanvasKind, CanvasSource, PageCanvas, with_canvas};
 use super::text_census::GlyphCensus;
 use super::text_ops::{glyph_advance, text_to_device, translate_text_x};
 use crate::content::Operator;
@@ -71,48 +71,48 @@ impl PageRenderer<'_> {
         do_paint: bool,
         (mut census, mut glyph_trace): (Option<&mut GlyphCensus>, Option<&mut String>),
     ) {
-        // The CharProcs resolve their named resources in the font's own
-        // `/Resources` when it has them, else in the resources in effect.
-        let parent_resources = t3.resources.map(|id| {
-            let child = self.resources.for_context(id);
-            std::mem::replace(&mut self.resources, child)
-        });
         // The CharProc's glyph space maps to text space through
         // `FontMatrix × [Tfs×Th 0 0 Tfs 0 Ts]` (PDF §9.4.4 with §9.6.5's
         // `FontMatrix`).
         let text_space = [font_size * horiz_scaling, 0.0, 0.0, font_size, 0.0, rise];
         let glyph_to_text = ctm_multiply(&t3.font_matrix, &text_space);
-        for &byte in bytes {
-            if let Some(census) = census.as_deref_mut() {
-                census.glyph(&tm, t3.glyph(byte).is_some());
-            }
-            if let Some(out) = glyph_trace.as_deref_mut() {
-                let pen = text_to_device(&ctm, &tm, 0.0, rise, self.page_height);
-                let proc = t3.glyph(byte).map(|_| (u32::from(byte), false));
-                super::trace::push_glyph(out, u32::from(byte), proc, pen);
-            }
-            // A code without a CharProc paints nothing but advances by its
-            // width (PDF §9.4.4).
-            if let Some(glyph) = t3.glyph(byte)
-                && do_paint
-            {
-                let charproc_ctm = ctm_multiply(&ctm_multiply(&glyph_to_text, &tm), &ctm);
-                if !self.paint_type3_cached(font_key, byte, glyph, charproc_ctm) {
-                    self.paint_type3_glyph(byte, glyph, charproc_ctm);
+        // The CharProcs resolve their named resources in the font's own
+        // `/Resources` when it has them, else in the resources in effect.
+        let mut show = |r: &mut Self| {
+            for &byte in bytes {
+                if let Some(census) = census.as_deref_mut() {
+                    census.glyph(&tm, t3.glyph(byte).is_some());
                 }
-            }
+                if let Some(out) = glyph_trace.as_deref_mut() {
+                    let pen = text_to_device(&ctm, &tm, 0.0, rise, r.page_height);
+                    let proc = t3.glyph(byte).map(|_| (u32::from(byte), false));
+                    super::trace::push_glyph(out, u32::from(byte), proc, pen);
+                }
+                // A code without a CharProc paints nothing but advances by its
+                // width (PDF §9.4.4).
+                if let Some(glyph) = t3.glyph(byte)
+                    && do_paint
+                {
+                    let charproc_ctm = ctm_multiply(&ctm_multiply(&glyph_to_text, &tm), &ctm);
+                    if !r.paint_type3_cached(font_key, byte, glyph, charproc_ctm) {
+                        r.paint_type3_glyph(byte, glyph, charproc_ctm);
+                    }
+                }
 
-            // Advance the text matrix by the glyph width (PDF §9.4.4).
-            // Widths are in glyph space; `FontMatrix[0]` maps them to text
-            // space.
-            let width = t3.width(byte) * t3.font_matrix[0];
-            let extra = if byte == b' ' { word_spacing } else { 0.0 };
-            let tx_adv = glyph_advance(width, font_size, char_spacing, extra, horiz_scaling);
-            tm = translate_text_x(tm, tx_adv);
-        }
-        if let Some(parent) = parent_resources {
-            self.resources = parent;
-        }
+                // Advance the text matrix by the glyph width (PDF §9.4.4).
+                // Widths are in glyph space; `FontMatrix[0]` maps them to text
+                // space.
+                let width = t3.width(byte) * t3.font_matrix[0];
+                let extra = if byte == b' ' { word_spacing } else { 0.0 };
+                let tx_adv = glyph_advance(width, font_size, char_spacing, extra, horiz_scaling);
+                tm = translate_text_x(tm, tx_adv);
+            }
+            tm
+        };
+        let tm = match t3.resources.map(|id| self.stream.resources.for_context(id)) {
+            Some(resources) => self.with_resources(resources, show),
+            None => show(self),
+        };
 
         // Write updated text matrix back.
         self.gstate.current_mut().text.text_matrix = tm;
@@ -122,7 +122,7 @@ impl PageRenderer<'_> {
     /// glyph-to-device matrix `charproc_ctm`, in a graphics state saved
     /// around it.
     fn paint_type3_glyph(&mut self, byte: u8, glyph: &Type3Glyph, charproc_ctm: [f64; 6]) {
-        if self.form_depth >= MAX_FORM_DEPTH {
+        if self.stream.form_depth >= MAX_FORM_DEPTH {
             log::warn!(
                 "rasterrocket-interp: Type 3 CharProc depth {MAX_FORM_DEPTH} exceeded — \
                  glyph 0x{byte:02X} not painted (text position still advances)"
@@ -130,7 +130,7 @@ impl PageRenderer<'_> {
             return;
         }
         self.gstate.save();
-        self.form_depth += 1;
+        self.stream.form_depth += 1;
         self.gstate.current_mut().ctm = charproc_ctm;
         // Reset text state inside charproc (PDF §9.6.5 — charproc is a
         // fresh graphics state, not a text object).
@@ -138,7 +138,7 @@ impl PageRenderer<'_> {
 
         self.without_glyph_census(|r| r.without_trace(|r| r.execute_content_stream(&glyph.ops)));
 
-        self.form_depth -= 1;
+        self.stream.form_depth -= 1;
         self.gstate.restore();
     }
 
@@ -167,7 +167,7 @@ impl PageRenderer<'_> {
         if gs.fill_pattern.is_some() || gs.fill_alpha != 255 || gs.blend_mode != BlendMode::Normal {
             return false;
         }
-        if self.form_depth >= MAX_FORM_DEPTH {
+        if self.stream.form_depth >= MAX_FORM_DEPTH {
             return false;
         }
         let [m0, m1, m2, m3, tx, ty] = charproc_ctm;
@@ -207,6 +207,9 @@ impl PageRenderer<'_> {
         }
         let fill = self.gstate.current().painted_fill_color();
         let paint = self.solid_paint(false, &fill, u8::MAX, BlendMode::Normal);
+        if !self.admit_solid(&fill, &paint) {
+            return true;
+        }
         let clip = self.gstate.current().clip.clone_shared();
         #[expect(
             clippy::cast_possible_wrap,
@@ -220,11 +223,10 @@ impl PageRenderer<'_> {
             h: coverage.height as i32,
             aa: coverage.aa,
         };
-        let pipe = CanvasPipe::of(&paint);
         let separator = self.fill_separator();
         let source = CanvasSource::Solid(&fill, &separator);
-        with_canvas!(&mut self.canvas, |b| {
-            let pipe = pipe.at();
+        with_canvas!(&mut self.target.canvas, |b| {
+            let pipe = paint.pipe();
             source.paint(b, |b, src| {
                 let _ = fill_glyph(b, &clip, &pipe, src, frame.pen_x, frame.pen_y, &bitmap);
             });
@@ -245,18 +247,20 @@ impl PageRenderer<'_> {
         frame: &GlyphFrame,
     ) -> Option<CachedGlyph> {
         let (width, height) = (frame.width, frame.height);
-        let context = self.resources.resource_context_id();
+        let context = self.stream.resources.resource_context_id();
         let mut child = self.try_child(CanvasKind::Rgb, width, height, context)?;
-        child.pattern_depth = self.pattern_depth;
-        child.form_depth = self.form_depth + 1;
-        child.resources = self.resources.inherited();
+        child.stream.form_depth = self.stream.form_depth + 1;
+        child.stream.resources = self.stream.resources.inherited();
         child.gstate.current_mut().ctm = frame.child_ctm;
         child.execute(&glyph.ops);
         child.fold_child_into(self);
         // The coverage is the alpha plane of the child's 8-bit RGB canvas.
         let data = match child.finish_canvas() {
             PageCanvas::Rgb(bitmap) => bitmap.alpha_plane().map_or_default(<[u8]>::to_vec),
-            PageCanvas::Rgb16(_) | PageCanvas::Ink(_) | PageCanvas::Ink16(_) => {
+            PageCanvas::Gray(_)
+            | PageCanvas::Rgb16(_)
+            | PageCanvas::Ink(_)
+            | PageCanvas::Ink16(_) => {
                 debug_assert!(false, "a Type 3 coverage canvas is 8-bit RGB");
                 Vec::new()
             }
@@ -440,7 +444,8 @@ mod tests {
         )
         .unwrap();
         let mut renderer = PageRenderer::new(32, 32, &doc, (4, 0));
-        renderer.resources = renderer
+        renderer.stream.resources = renderer
+            .stream
             .resources
             .with_resources((0, 0), resources.as_dict().unwrap());
         renderer.execute(&crate::content::parse(b"BT /T 16 Tf 4 4 Td (A) Tj ET"));

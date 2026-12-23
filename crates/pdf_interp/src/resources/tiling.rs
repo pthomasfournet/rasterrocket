@@ -18,7 +18,7 @@
 
 use pdf::{Dictionary, Document, Object, ObjectId};
 
-use super::{read_bbox, read_f64_1, read_matrix};
+use super::DictView;
 
 /// Parameters extracted from a PDF Type 1 (tiling) pattern stream.
 ///
@@ -81,9 +81,10 @@ pub(crate) fn resolve_tiling(
 
     let obj = doc.get_object(stream_id).ok()?;
     let stream = obj.as_ref().as_stream()?;
+    let dict = DictView::new(doc, &stream.dict);
 
     // Must be `PatternType` 1 (tiling).
-    let pattern_type = stream.dict.get(b"PatternType")?.as_i64()?;
+    let pattern_type = dict.i64(b"PatternType")?;
     if pattern_type != 1 {
         log::debug!(
             "rasterrocket-interp: Pattern /{} has PatternType {pattern_type} (only 1 supported for tiling)",
@@ -99,7 +100,7 @@ pub(crate) fn resolve_tiling(
         );
         None
     };
-    let paint_type = match stream.dict.get(b"PaintType").and_then(Object::as_i64) {
+    let paint_type = match dict.i64(b"PaintType") {
         Some(1) => PaintType::Coloured,
         Some(2) => PaintType::Uncoloured,
         other => {
@@ -111,13 +112,10 @@ pub(crate) fn resolve_tiling(
             PaintType::Coloured
         }
     };
-    let Some(bbox) = read_bbox(&stream.dict) else {
+    let Some(bbox) = dict.bbox() else {
         return missing("BBox");
     };
-    let (Some(x_step), Some(y_step)) = (
-        read_f64_1(&stream.dict, b"XStep"),
-        read_f64_1(&stream.dict, b"YStep"),
-    ) else {
+    let (Some(x_step), Some(y_step)) = (dict.f64(b"XStep"), dict.f64(b"YStep")) else {
         return missing("XStep or YStep");
     };
 
@@ -130,7 +128,7 @@ pub(crate) fn resolve_tiling(
         return None;
     }
 
-    let matrix = read_matrix(&stream.dict).unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    let matrix = dict.matrix().unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
 
     let content = stream
         .decompressed_content()

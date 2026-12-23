@@ -22,7 +22,9 @@ pub struct PageTimes {
     /// Host: writing the inputs into the staging buffers, or into the
     /// device buffers in place.
     pub write: Duration,
-    /// Host: beginning and recording the page's command buffer.
+    /// Host: beginning and recording the page's command buffer.  A
+    /// backend whose device runs work as it is queued (CUDA) runs part of
+    /// the page during this time.
     pub record: Duration,
     /// Host: submitting the page and waiting for it to complete.
     pub submit_wait: Duration,
@@ -119,22 +121,29 @@ pub trait PageDevice: GpuBackend + Sized {
     /// `out[y × stride..][..width × 3]`, `stride` in samples.  Samples
     /// between rows are left unchanged.
     ///
+    /// A page whose device page exceeds a buffer limit of the device, or
+    /// whose buffers do not fit the memory left, renders in horizontal
+    /// bands of whole tile rows, one submission each, with the pixels of
+    /// the page rendered whole.
+    ///
     /// Concurrent calls stage their inputs and read their pixels in
     /// parallel, each with buffers of its own, and run on the device one
     /// at a time.
     ///
     /// # Errors
     ///
-    /// [`BackendError::DeviceLimit`] when an input or the page exceeds a
-    /// buffer limit of the device, before anything is allocated;
-    /// [`BackendError::OutOfMemory`] when the page's buffers do not fit in
-    /// the memory left; [`BackendError::KernelFault`] when the raster of
-    /// the page's outlines reports a division it could not complete
-    /// exactly, its pixels then being discarded; otherwise an error when
-    /// the page has no pixel, its depth is not that of `S`, `out` or
-    /// `stride` is too small for it, it has outlines the device does not
-    /// rasterise, an allocation fails otherwise, or the device reports an
-    /// error.  `out` is unchanged then.
+    /// [`BackendError::DeviceLimit`] when an input, or a band of one tile
+    /// row of the page, exceeds a buffer limit of the device, before
+    /// anything is allocated; [`BackendError::OutOfMemory`] when the
+    /// buffers of a band of one tile row do not fit in the memory left;
+    /// [`BackendError::KernelFault`] when the raster of the page's outlines
+    /// reports a division it could not complete exactly, the pixels of its
+    /// band then being discarded; otherwise an error when the page has no
+    /// pixel, its depth is not that of `S`, `out` or `stride` is too small
+    /// for it, it has outlines the device does not rasterise, an
+    /// allocation fails otherwise, or the device reports an error.  `out`
+    /// is unchanged then but for the rows of the bands that completed
+    /// before the error, which hold their pixels.
     fn render_page<S: PageSample>(
         &self,
         page: &PageCommands,
@@ -143,7 +152,7 @@ pub trait PageDevice: GpuBackend + Sized {
     ) -> Result<()>;
 
     /// As [`Self::render_page`], and return the duration of each of the
-    /// page's stages.
+    /// page's stages, summed over its bands.
     ///
     /// # Errors
     ///
@@ -165,6 +174,17 @@ pub trait PageDevice: GpuBackend + Sized {
             BackendError::DeviceLimit { .. } | BackendError::OutOfMemory { .. }
         )
     }
+}
+
+/// Run `f` with the page rasters of this thread ([`PageDevice::render_page`])
+/// rendering in bands of at most `tile_rows` rows of
+/// [`PAGE_TILE`](crate::page::PAGE_TILE) pixels, and return its result with
+/// the bands they dispatched; a `tile_rows` of 0 sets no bound.  A
+/// development tool of the workspace's tests, not part of the crate's
+/// stable interface.
+#[doc(hidden)]
+pub fn with_page_bands<R>(tile_rows: u32, f: impl FnOnce() -> R) -> (R, u64) {
+    crate::backend::page_job::with_page_bands(tile_rows, f)
 }
 
 /// For each `name => body`, a test `name` on every backend this build
@@ -197,9 +217,23 @@ macro_rules! on_each_backend {
                 }
             )*
         }
+
+        #[cfg(feature = "cuda")]
+        mod cuda {
+            $(
+                #[test]
+                fn $name() {
+                    if let Some(backend) = crate::backend::cuda::test_backend() {
+                        super::$body(&backend);
+                    }
+                }
+            )*
+        }
     };
 }
 
+#[cfg(all(test, device_pages))]
+mod band_tests;
 #[cfg(all(test, device_pages))]
 mod image_tests;
 #[cfg(all(test, device_pages))]

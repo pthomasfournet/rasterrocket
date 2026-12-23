@@ -64,7 +64,7 @@ impl LabSpace {
         };
         let white = dict
             .and_then(|d| d.get(b"WhitePoint"))
-            .and_then(numbers::<3>)
+            .and_then(|o| numbers::<3>(doc, o))
             .filter(|w| {
                 #[expect(
                     clippy::float_cmp,
@@ -76,7 +76,7 @@ impl LabSpace {
             .unwrap_or(D65);
         let range = dict
             .and_then(|d| d.get(b"Range"))
-            .and_then(numbers::<4>)
+            .and_then(|o| numbers::<4>(doc, o))
             .filter(|r| r.iter().all(|v| v.is_finite()) && r[0] <= r[1] && r[2] <= r[3])
             .unwrap_or(DEFAULT_RANGE);
         Self::new(white, range)

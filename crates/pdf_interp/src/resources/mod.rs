@@ -9,7 +9,7 @@ pub(crate) mod black_generation;
 pub(crate) mod cmap;
 pub(crate) mod cmap_predefined;
 pub(crate) mod colorspace;
-pub(crate) mod dict_ext;
+pub(crate) mod dict_view;
 mod ext_gstate;
 pub(crate) mod font;
 pub(crate) mod font_substitute;
@@ -22,7 +22,9 @@ pub(crate) mod tiling;
 pub(crate) mod transfer;
 mod transparency_group;
 
-use pdf::{Dictionary, Document, Object};
+use pdf::{DictRef, Document, Object};
+
+pub(crate) use dict_view::{DictView, array_of, finite_number, number};
 
 pub use colorspace::{ColorSpace, GroupSpace, RgbGroupSpace};
 pub(crate) use ext_gstate::parse_blend_mode;
@@ -35,7 +37,7 @@ pub use font::{BaseEncoding, FontDescriptor, PdfFontKind, resolve_font};
 pub use gpu::nvjpeg::NvJpegDecoder;
 pub use image::{
     DecodedImage, IMAGE_FILTER_COUNT, ImageColorSpace, ImageDescriptor, ImageFilter, ImageRequest,
-    ImageResolution, ImageTints, SoftMask, TintData, resolve_image,
+    ImageResolution, ImageTints, JpegDraft, SoftMask, TintData, resolve_image,
 };
 pub use page_resources::{
     FormXObject, PageResources, ResourceIdentity, ResourceKey, ShadingPattern,
@@ -57,64 +59,15 @@ pub(crate) fn obj_to_f64(obj: &Object) -> Option<f64> {
     }
 }
 
-/// Read a single numeric value from a dictionary key.
+/// The dictionary `obj` is, or the dictionary or stream dictionary the
+/// reference `obj` names, shared with the document's object cache rather
+/// than copied; `None` for any other object.
 ///
-/// Returns `None` if the key is absent or the value is not a Real or Integer.
-pub(crate) fn read_f64_1(dict: &Dictionary, key: &[u8]) -> Option<f64> {
-    obj_to_f64(dict.get(key)?)
-}
-
-/// Parse a fixed-length array of `f64` values from a PDF dictionary.
-///
-/// Returns `None` if the key is absent, the value is not an array, the array
-/// has fewer than `N` elements, or any of the first `N` elements is not numeric.
-pub(crate) fn read_f64_n<const N: usize>(dict: &Dictionary, key: &[u8]) -> Option<[f64; N]> {
-    let arr = dict.get(key)?.as_array()?;
-    if arr.len() < N {
-        return None;
-    }
-    let mut out = [0.0f64; N];
-    for (i, obj) in arr.iter().take(N).enumerate() {
-        out[i] = obj_to_f64(obj)?;
-    }
-    Some(out)
-}
-
-/// Read the `BBox` array `[llx, lly, urx, ury]` from a dictionary.
-///
-/// Returns `None` if absent or fewer than 4 numeric entries.
-/// Normalises the result so that `llx ≤ urx` and `lly ≤ ury` — PDF allows
-/// inverted `BBox` values.
-pub(crate) fn read_bbox(dict: &Dictionary) -> Option<[f64; 4]> {
-    let mut r = read_f64_n::<4>(dict, b"BBox")?;
-    if r[0] > r[2] {
-        r.swap(0, 2);
-    }
-    if r[1] > r[3] {
-        r.swap(1, 3);
-    }
-    Some(r)
-}
-
-/// Read a 6-element `Matrix` array from a dictionary, returning `None` if the
-/// key is absent or has fewer than 6 numeric entries.
-pub(crate) fn read_matrix(dict: &Dictionary) -> Option<[f64; 6]> {
-    read_f64_n::<6>(dict, b"Matrix")
-}
-
-/// Dereference a PDF `Object` to an owned `Dictionary`.
-///
-/// Accepts `Dictionary` (cloned) or `Reference` (dereferenced via `doc` and
-/// cloned).  Returns owned rather than borrowed because the underlying lazy
-/// document parser materialises objects on demand and hands back `Arc`s, not
-/// long-lived borrows.  Dicts are small (a few hundred entries at most), so
-/// the clone cost is negligible.
-///
-/// Use [`resolve_stream_dict`] when the referent may be a stream object.
-pub(crate) fn resolve_dict(doc: &Document, obj: &Object) -> Option<Dictionary> {
+/// Use [`resolve_stream_dict`] when the referent may itself be a reference.
+pub(crate) fn resolve_dict<'a>(doc: &Document, obj: &'a Object) -> Option<DictRef<'a>> {
     match obj {
-        Object::Dictionary(d) => Some(d.clone()),
-        Object::Reference(id) => doc.get_dictionary(*id).ok().map(|a| (*a).clone()),
+        Object::Dictionary(d) => Some(DictRef::direct(d)),
+        Object::Reference(id) => doc.get_dictionary(*id).ok(),
         _ => None,
     }
 }
@@ -133,19 +86,19 @@ pub(crate) fn resolve_array(doc: &Document, obj: Option<&Object>) -> Vec<Object>
     }
 }
 
-/// Like [`resolve_dict`] but also handles `Reference → Stream → stream.dict`.
+/// Like [`resolve_dict`], and also through a reference to a reference.
 ///
-/// Needed for `ICCBased` colour spaces where the second array element is a
-/// `Reference` to a stream whose dictionary carries the ICC metadata.
-pub(crate) fn resolve_stream_dict(doc: &Document, obj: &Object) -> Option<Dictionary> {
+/// Used where the entry names a stream whose dictionary carries the
+/// metadata, such as the profile stream of an `ICCBased` colour space.
+pub(crate) fn resolve_stream_dict<'a>(doc: &Document, obj: &'a Object) -> Option<DictRef<'a>> {
     match obj {
-        Object::Dictionary(d) => Some(d.clone()),
+        Object::Dictionary(d) => Some(DictRef::direct(d)),
         Object::Reference(id) => {
             let referent = doc.get_object(*id).ok()?;
-            match referent.as_ref() {
-                Object::Stream(s) => Some(s.dict.clone()),
-                // Reference to a plain dictionary: share the plain-dict path.
-                other => resolve_dict(doc, other),
+            match *referent {
+                Object::Stream(_) | Object::Dictionary(_) => DictRef::shared(referent),
+                Object::Reference(next) => doc.get_dictionary(next).ok(),
+                _ => None,
             }
         }
         _ => None,

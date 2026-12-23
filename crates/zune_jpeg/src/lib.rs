@@ -176,6 +176,9 @@ mod marker;
 mod mcu;
 mod mcu_prog;
 mod misc;
+#[cfg(all(test, feature = "std", feature = "x86", target_arch = "x86_64"))]
+#[path = "../../../tests/support/simd_tier.rs"]
+mod simd_tier;
 mod unsafe_utils;
 mod unsafe_utils_avx2;
 mod unsafe_utils_neon;

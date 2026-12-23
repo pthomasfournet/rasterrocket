@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use color::SampleDepth;
 
 use crate::BackendPolicy;
+use pdf_interp::resources::JpegDraft;
 use pdf_interp::{PreserveBlack, RenderingIntent};
 
 #[cfg(doc)]
@@ -151,6 +152,22 @@ pub struct RenderParams {
     /// [`transparent_background`](Self::transparent_background), and with
     /// an output profile that is not CMYK.
     pub color: ColorModel,
+    /// How far the decode of a JPEG (`DCTDecode`) image may depart from
+    /// the exact one to save work: [`JpegDraft::Exact`] (the default)
+    /// decodes every JPEG exactly; [`JpegDraft::Scaled`] decodes one drawn
+    /// at 1/2, 1/4 or 1/8 of its size or less at that size, which changes
+    /// pixels.
+    pub jpeg_draft: JpegDraft,
+    /// Whether the page is wanted as gray.  An opaque page of 8-bit sRGB
+    /// samples, rendered whole by [`render_page_canvas`](crate::render_page_canvas)
+    /// in a session without an output profile or GPU pages, is then painted
+    /// on a canvas of one sample a pixel while every pixel's three sRGB
+    /// samples are equal, and returned as
+    /// [`FinishedCanvas::Gray8`](crate::FinishedCanvas::Gray8), the
+    /// gray ([`rgb_to_gray`](crate::rgb_to_gray)) of the RGB page it would
+    /// otherwise return, when they stay equal; as that RGB page when they
+    /// do not.  Other renders ignore it.
+    pub gray: bool,
 }
 
 /// The colour model a page is rendered in.
@@ -199,6 +216,8 @@ impl RenderParams {
             black_point_compensation: false,
             preserve_black: None,
             color: ColorModel::Rgb,
+            jpeg_draft: JpegDraft::Exact,
+            gray: false,
         }
     }
 
@@ -263,15 +282,33 @@ impl RenderParams {
     }
 
     /// The layout of the canvas the render allocates in the sRGB working
-    /// space: of ink for a CMYK page; a page simulating overprint is
-    /// painted on ink too (see
-    /// [`CanvasLayout::with_ink`](crate::CanvasLayout::with_ink)), and a
-    /// page of the wide working space at 16 bits (see
-    /// [`depth`](Self::depth)).
+    /// space for a page without transparency group or overprint preview:
+    /// of ink for a CMYK page.  A page simulating overprint or with a CMYK
+    /// page group is painted on ink too, and a page of the wide working
+    /// space at 16 bits (see [`depth`](Self::depth));
+    /// [`RasterSession::canvas_layout`](crate::RasterSession::canvas_layout)
+    /// gives a page's own.
     #[must_use]
     pub const fn canvas_layout(&self) -> crate::CanvasLayout {
-        crate::CanvasLayout::new(self.depth, self.transparent_background)
-            .with_ink(matches!(self.color, ColorModel::Cmyk))
+        let samples = match self.color {
+            ColorModel::Cmyk => crate::CanvasSamples::Ink,
+            ColorModel::Rgb => crate::CanvasSamples::Rgb,
+        };
+        crate::CanvasLayout::new(samples, self.depth, self.transparent_background)
+    }
+
+    /// Want the page as gray (see [`gray`](Self::gray)).
+    #[must_use]
+    pub const fn with_gray(mut self) -> Self {
+        self.gray = true;
+        self
+    }
+
+    /// Decode JPEG images under `draft` (see [`jpeg_draft`](Self::jpeg_draft)).
+    #[must_use]
+    pub const fn with_jpeg_draft(mut self, draft: JpegDraft) -> Self {
+        self.jpeg_draft = draft;
+        self
     }
 
     /// Render bands of `rows` rows (see [`band_rows`](Self::band_rows)).
@@ -316,6 +353,9 @@ mod tests {
         assert_eq!(params.depth, SampleDepth::Sixteen);
         assert_eq!(params.canvas_layout().bytes_per_px(), 8);
         assert_eq!(params.color, ColorModel::Rgb);
+        assert_eq!(params.jpeg_draft, JpegDraft::Exact);
+        let draft = RenderParams::new(1.0).with_jpeg_draft(JpegDraft::Scaled);
+        assert_eq!(draft.jpeg_draft, JpegDraft::Scaled);
         let cmyk = RenderParams::new(1.0).with_cmyk();
         assert_eq!(cmyk.color, ColorModel::Cmyk);
         assert_eq!(cmyk.canvas_layout().bytes_per_px(), 8);

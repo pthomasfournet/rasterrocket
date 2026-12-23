@@ -55,6 +55,7 @@ pub mod avx512;
 pub mod neon;
 
 pub mod scalar;
+pub(crate) mod scaled;
 
 /// Choose an appropriate IDCT function
 #[allow(unused_variables)]
