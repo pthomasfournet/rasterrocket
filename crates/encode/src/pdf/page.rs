@@ -581,20 +581,10 @@ impl std::fmt::Debug for PdfPage {
 mod tests {
     use std::io::Read;
 
-    use color::{Gray8, SampleDepth};
-    use raster::Bitmap;
+    use color::SampleDepth;
 
     use super::{PdfPage, RowImage};
-
-    fn gray(w: u32, h: u32, f: impl Fn(u32, u32) -> u8) -> Bitmap<Gray8> {
-        let mut bmp: Bitmap<Gray8> = Bitmap::new(w, h, 4, false);
-        for y in 0..h {
-            for (x, px) in (0..w).zip(bmp.row_bytes_mut(y).iter_mut()) {
-                *px = f(x, y);
-            }
-        }
-        bmp
-    }
+    use crate::pdf::tests::gray;
 
     /// A page reads back as its rows, held in memory or in a spill file,
     /// with its size, colour, depth and size in points; a spilled page

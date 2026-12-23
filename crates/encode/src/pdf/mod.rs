@@ -372,7 +372,8 @@ mod tests {
     use super::{PdfPage, PdfWriter, fmt_num};
     use crate::{EncodeError, RowImage};
 
-    fn gray(w: u32, h: u32, f: impl Fn(u32, u32) -> u8) -> Bitmap<Gray8> {
+    /// A `w × h` gray bitmap whose pixel `(x, y)` is `f(x, y)`.
+    pub(super) fn gray(w: u32, h: u32, f: impl Fn(u32, u32) -> u8) -> Bitmap<Gray8> {
         let mut bmp: Bitmap<Gray8> = Bitmap::new(w, h, 4, false);
         for y in 0..h {
             for (x, px) in (0..w).zip(bmp.row_bytes_mut(y).iter_mut()) {
