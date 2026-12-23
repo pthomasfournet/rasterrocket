@@ -229,6 +229,26 @@ mod tests {
         }
     }
 
+    /// A CMYK output profile is refused under `--pdf` for what the PDF
+    /// holds, not with advice `--pdf` refuses in turn.
+    #[test]
+    fn pdf_refuses_a_cmyk_output_profile_asking_for_rgb_or_gray() {
+        let profile = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/icc/printer-cmyk-v4.icc"
+        );
+        let error = Config::resolve(args_with(&["--pdf", "--output-profile", profile]))
+            .err()
+            .expect("a CMYK profile is refused");
+        assert!(
+            error.contains("CMYK profile")
+                && error.contains("--pdf holds RGB or gray pages")
+                && error.contains("an RGB or gray output profile"),
+            "{error}"
+        );
+        assert!(!error.contains("--cmyk"), "{error}");
+    }
+
     /// `--print` and the flags that imply it are refused with `--pdf`,
     /// with or without an output name.
     #[test]

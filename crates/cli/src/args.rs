@@ -1388,6 +1388,12 @@ impl Args {
                      display: give an RGB or gray display profile, or drop it for sRGB"
                 ));
             }
+            pdf_raster::OutputSpace::Cmyk if self.pdf_output() => {
+                return Err(format!(
+                    "--output-profile {shown} is a CMYK profile and --pdf holds RGB or gray \
+                     pages: give an RGB or gray output profile, or drop it for sRGB"
+                ));
+            }
             pdf_raster::OutputSpace::Cmyk if !self.cmyk() => {
                 return Err(format!(
                     "--output-profile {shown} is a CMYK profile, which separates CMYK pages: \
