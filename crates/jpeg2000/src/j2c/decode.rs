@@ -106,7 +106,8 @@ pub(crate) fn decode<'a>(
         if defer {
             deferred = Deferred::Mct(mct);
         } else {
-            mct::apply_inverse(&mut ctx.channel_data, mct);
+            let maxima = core::array::from_fn(|i| sample_max(&header.component_infos[i]));
+            mct::apply_inverse(&mut ctx.channel_data, mct, maxima);
         }
         shifted = 3;
     } else if defer && ctx.channel_data.len() == 1 {
@@ -628,16 +629,26 @@ fn sign_shift_offset(component_info: &ComponentInfo) -> f32 {
     (1_u32 << (component_info.size_info.precision - 1)) as f32
 }
 
+/// The largest sample of a component: `2^precision - 1`.
+fn sample_max(component_info: &ComponentInfo) -> f32 {
+    ((1_u32 << component_info.size_info.precision) - 1) as f32
+}
+
+/// Add the DC level shift and clamp to the range of the precision (G.1.2):
+/// quantisation can reconstruct samples outside it.
 fn apply_sign_shift(channel_data: &mut [ComponentData], component_infos: &[ComponentInfo]) {
     use crate::math::{Level, dispatch, f32x8};
 
     for (channel, component_info) in channel_data.iter_mut().zip(component_infos.iter()) {
         let offset = sign_shift_offset(component_info);
+        let max = sample_max(component_info);
         dispatch!(Level::new(), simd => {
             let offset_v = f32x8::splat(simd, offset);
+            let zero_v = f32x8::splat(simd, 0.0);
+            let max_v = f32x8::splat(simd, max);
             for chunk in channel.container.as_chunks_mut::<8>().0 {
                 let v = f32x8::from_slice(simd, chunk);
-                (v + offset_v).store(chunk);
+                (v + offset_v).max(zero_v).min(max_v).store(chunk);
             }
         });
     }

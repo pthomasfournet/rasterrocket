@@ -16,7 +16,7 @@ mod roi;
 mod tile_parts;
 mod wavelet;
 
-use hayro_jpeg2000::{DecodeSettings, DecoderContext, Image};
+use hayro_jpeg2000::{ComponentData, DecodeSettings, DecoderContext, Image};
 use image::{ImageDecoder, ImageReader};
 use moxcms::{ColorProfile, Layout, TransformOptions};
 use std::fs::File;
@@ -249,6 +249,29 @@ fn compare_components(stream: &str, actual: &Decoded, expected: Reference) {
 fn check_output(stream: &str, expected: Reference) {
     let actual = decode_output(stream).unwrap_or_else(|e| panic!("{stream}: decoding failed: {e}"));
     expected.compare(stream, &actual);
+}
+
+fn check_in_range(stream: &str, expected: Reference) {
+    for (i, component) in decode_components(stream).iter().enumerate() {
+        let range = 0.0..=((1_u32 << component.bit_depth()) - 1) as f32;
+        assert!(
+            component.samples().iter().all(|s| range.contains(s)),
+            "{stream}: component {i} has samples outside {range:?}"
+        );
+    }
+
+    check(stream, expected);
+}
+
+fn decode_components(stream: &str) -> Vec<ComponentData> {
+    let data = read_stream(stream);
+    let image = Image::new(&data, &DecodeSettings::default())
+        .unwrap_or_else(|e| panic!("{stream}: decoding failed: {e}"));
+    let mut ctx = DecoderContext::default();
+    let decoded = image
+        .decode(&mut ctx)
+        .unwrap_or_else(|e| panic!("{stream}: decoding failed: {e}"));
+    decoded.components().to_vec()
 }
 
 fn check_error(stream: &str, settings: DecodeSettings, message: &str) {

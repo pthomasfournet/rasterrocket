@@ -53,13 +53,19 @@ pub(crate) fn inverse_transform(
 }
 
 /// Apply `pending` in place to the first three components: each sample
-/// becomes its inverse-MCT value plus the component's DC level shift.
-pub(crate) fn apply_inverse(components: &mut [ComponentData], pending: PendingMct) {
+/// becomes its inverse-MCT value plus the component's DC level shift,
+/// clamped to 0 and the component's largest sample in `maxima` (G.1.2).
+pub(crate) fn apply_inverse(
+    components: &mut [ComponentData],
+    pending: PendingMct,
+    maxima: [f32; 3],
+) {
     let (s, _) = components.split_at_mut(3);
     let [s0, s1, s2] = s else { unreachable!() };
     dispatch!(Level::new(), simd => apply_inner_impl(
         simd,
         pending,
+        maxima.map(|max| (0.0, max)),
         &mut s0.container,
         &mut s1.container,
         &mut s2.container,
@@ -95,7 +101,11 @@ pub(crate) fn apply_inverse_in(
     }
 }
 
-/// Apply `pending` to rows of any length: the samples past the last whole
+/// No bound on the samples of a component: the level shift and its clamp
+/// are still to come.
+const UNBOUNDED: (f32, f32) = (f32::NEG_INFINITY, f32::INFINITY);
+
+/// Apply `pending`, unclamped, to rows of any length: the samples past the last whole
 /// chunk go through a padded one.
 #[inline(always)]
 fn apply_row_impl<S: Simd>(simd: S, pending: PendingMct, [s0, s1, s2]: [&mut [f32]; 3]) {
@@ -103,7 +113,7 @@ fn apply_row_impl<S: Simd>(simd: S, pending: PendingMct, [s0, s1, s2]: [&mut [f3
     let (s0, rest0) = s0.split_at_mut(whole);
     let (s1, rest1) = s1.split_at_mut(whole);
     let (s2, rest2) = s2.split_at_mut(whole);
-    apply_inner_impl(simd, pending, s0, s1, s2);
+    apply_inner_impl(simd, pending, [UNBOUNDED; 3], s0, s1, s2);
 
     let mut padded = [[0.0_f32; 8]; 3];
     let mut rests = [rest0, rest1, rest2];
@@ -111,7 +121,7 @@ fn apply_row_impl<S: Simd>(simd: S, pending: PendingMct, [s0, s1, s2]: [&mut [f3
         padded[..rest.len()].copy_from_slice(rest);
     }
     let [p0, p1, p2] = &mut padded;
-    apply_inner_impl(simd, pending, p0, p1, p2);
+    apply_inner_impl(simd, pending, [UNBOUNDED; 3], p0, p1, p2);
     for (rest, padded) in rests.iter_mut().zip(&padded) {
         rest.copy_from_slice(&padded[..rest.len()]);
     }
@@ -123,7 +133,8 @@ fn apply_row_impl<S: Simd>(simd: S, pending: PendingMct, [s0, s1, s2]: [&mut [f3
 ///
 /// Every sample goes through the same operations as [`apply_inverse`]
 /// followed by `data_u8`, so the output is identical; the transformed
-/// samples are only never written back to the component buffers.
+/// samples are only never written back to the component buffers.  The clamp of
+/// [`apply_inverse`] is that of the rounding to bytes.
 pub(crate) fn inverse_into_rgb8(components: &[ComponentData], pending: PendingMct) -> Vec<u8> {
     let pixels = components[0].container.truncated().len();
     let mut out = vec![0_u8; pixels * 3];
@@ -142,10 +153,16 @@ pub(crate) fn inverse_into_rgb8(components: &[ComponentData], pending: PendingMc
 fn apply_inner_impl<S: Simd>(
     simd: S,
     pending: PendingMct,
+    ranges: [(f32, f32); 3],
     s0: &mut [f32],
     s1: &mut [f32],
     s2: &mut [f32],
 ) {
+    let [(min0, max0), (min1, max1), (min2, max2)] = ranges;
+    let (min0, max0) = (f32x8::splat(simd, min0), f32x8::splat(simd, max0));
+    let (min1, max1) = (f32x8::splat(simd, min1), f32x8::splat(simd, max1));
+    let (min2, max2) = (f32x8::splat(simd, min2), f32x8::splat(simd, max2));
+
     for ((y0, y1), y2) in s0
         .as_chunks_mut::<8>()
         .0
@@ -160,9 +177,9 @@ fn apply_inner_impl<S: Simd>(
             f32x8::from_slice(simd, y1),
             f32x8::from_slice(simd, y2),
         );
-        i0.store(y0);
-        i1.store(y1);
-        i2.store(y2);
+        i0.max(min0).min(max0).store(y0);
+        i1.max(min1).min(max1).store(y1);
+        i2.max(min2).min(max2).store(y2);
     }
 }
 
