@@ -209,6 +209,9 @@ impl PageRenderer<'_> {
         with_canvas!(&mut self.target.canvas, |bitmap| {
             let mut compositor = ImageCompositor::new(bitmap, &paint, separator);
             match kind {
+                CanvasKind::Gray => {
+                    unreachable!("draw_device_image makes a gray canvas RGB before the blit")
+                }
                 CanvasKind::Rgb => {}
                 CanvasKind::Rgb16 => compositor.wide_transfer = transfer.as_deref(),
                 CanvasKind::Ink | CanvasKind::Ink16 => compositor.transfer = transfer.as_deref(),

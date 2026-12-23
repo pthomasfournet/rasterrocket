@@ -88,7 +88,7 @@ fn samples(r: &PageRenderer<'_>) -> Vec<u16> {
     match &r.target.canvas {
         PageCanvas::Rgb(b) => b.data().iter().map(|&v| u16::from(v)).collect(),
         PageCanvas::Rgb16(b) => b.data().to_vec(),
-        PageCanvas::Ink(_) | PageCanvas::Ink16(_) => panic!("an RGB canvas"),
+        PageCanvas::Gray(_) | PageCanvas::Ink(_) | PageCanvas::Ink16(_) => panic!("an RGB canvas"),
     }
 }
 
@@ -172,7 +172,9 @@ fn device_aa(
                     dst[..row].copy_from_slice(src);
                 }
             }
-            PageCanvas::Ink(_) | PageCanvas::Ink16(_) => panic!("an RGB canvas"),
+            PageCanvas::Gray(_) | PageCanvas::Ink(_) | PageCanvas::Ink16(_) => {
+                panic!("an RGB canvas")
+            }
         }
     }
     samples(&r)
