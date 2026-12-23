@@ -18,8 +18,9 @@ profiles), not their own licence, which is LICENSE at the root.
 
 Each distinct text is written once, after the files that carry it.  A
 package published without a licence file takes the files of the package
-BORROWED names for it; any other package without one fails the run,
-naming it.
+BORROWED names for it, or the copy of its repository's licence file that
+SUPPLIED names under scripts/third_party_licences; any other package
+without one fails the run, naming it.
 
 Exit code: 0 = written; 1 = a package has no licence file, or cargo failed.
 """
@@ -63,8 +64,21 @@ BORROWED = {
             "whose LICENSE covers it"
         ),
     ),
+    "mimalloc": (
+        "libmimalloc-sys",
+        ("published from the same repository (microsoft/mimalloc), whose LICENSE covers it"),
+    ),
+}
+# Packages published without a licence file that no linked package lends
+# one to, mapped to where the files under SUPPLIED_DIR/<package> come from.
+SUPPLIED = {
+    "blake2s_simd": (
+        "the LICENSE at the root of its repository (oconnor663/blake2_simd), "
+        "which the package's manifest names and its archive leaves out"
+    ),
 }
 ROOT = Path(__file__).resolve().parent.parent
+SUPPLIED_DIR = ROOT / "scripts" / "third_party_licences"
 
 Package = dict[str, Any]
 
@@ -137,6 +151,10 @@ def package_files(
         directory = Path(by_name[lender]["manifest_path"]).parent
         files = licence_files(directory)
         origin += f" ({lender}'s file: {reason})"
+    elif not files and name in SUPPLIED:
+        directory = SUPPLIED_DIR / name
+        files = licence_files(directory)
+        origin += f" ({SUPPLIED[name]})"
     return origin, directory, files
 
 
