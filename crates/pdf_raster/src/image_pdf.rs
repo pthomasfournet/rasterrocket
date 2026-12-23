@@ -11,6 +11,7 @@
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use color::{Gray8, SampleDepth};
 use encode::{EncodeError, PdfCompression, PdfInfo, PdfPage, PdfWriter, RowImage};
@@ -161,7 +162,8 @@ impl std::error::Error for ImagePdfError {
 /// - [`ImagePdfError::Empty`] for a document without pages; nothing is
 ///   written.
 /// - [`ImagePdfError::Page`] for the lowest-numbered page of its window
-///   that did not render or encode.
+///   that did not render or encode; the pages above it in the window that
+///   had not started are not rendered.
 /// - [`ImagePdfError::Cancelled`] when the token is raised.
 /// - [`ImagePdfError::Write`] when the sink fails.
 ///
@@ -212,14 +214,7 @@ pub fn pdf_to_image_pdf<W: Write>(
             return Err(ImagePdfError::Cancelled);
         }
         let last = total.min(first.saturating_add(window - 1));
-        // An indexed collect keeps page order, and the first error of the
-        // in-order results is the lowest failing page's.
-        let pages = (first..=last)
-            .into_par_iter()
-            .map(|page| page_image(session, page, options))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .collect::<Result<Vec<PdfPage>, ImagePdfError>>()?;
+        let pages = window_pages(first, last, |page| page_image(session, page, options))?;
         for page in &pages {
             writer.write_page(page).map_err(ImagePdfError::Write)?;
         }
@@ -230,6 +225,42 @@ pub fn pdf_to_image_pdf<W: Write>(
     }
     let out = writer.finish().map_err(ImagePdfError::Write)?;
     Ok((out, report))
+}
+
+/// The pages `first..=last` through `render`, run in parallel on the
+/// current rayon pool: every page's value in page order, or the error of
+/// the lowest-numbered page whose `render` fails.
+///
+/// Once a page has failed, `render` is not started for a higher page.
+/// Every page below a failed one is still rendered, so the page reported
+/// does not depend on the order the renders ran in.
+fn window_pages<T, E, F>(first: u32, last: u32, render: F) -> Result<Vec<T>, E>
+where
+    T: Send,
+    E: Send,
+    F: Fn(u32) -> Result<T, E> + Sync,
+{
+    // The lowest page that has failed so far.
+    let failed = AtomicU32::new(u32::MAX);
+    // An indexed collect keeps page order.  A page is passed over only
+    // above a failed one, so the first error of the in-order results is
+    // the lowest failing page's, and without an error no page is missing.
+    (first..=last)
+        .into_par_iter()
+        .map(|page| {
+            if page > failed.load(Ordering::Relaxed) {
+                return None;
+            }
+            let result = render(page);
+            if result.is_err() {
+                let _ = failed.fetch_min(page, Ordering::Relaxed);
+            }
+            Some(result)
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// [`pdf_to_image_pdf`] of the file `input`, opened read-only in a CPU
@@ -309,4 +340,62 @@ fn page_image(
     image
         .and_then(|image| image.with_size_pts((geom.width_pts, geom.height_pts)))
         .map_err(encoding)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::window_pages;
+
+    fn pool(threads: usize) -> rayon::ThreadPool {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("pool")
+    }
+
+    #[test]
+    fn a_window_without_a_failure_gives_its_pages_in_order() {
+        let pages = pool(4).install(|| window_pages(3, 40, Ok::<u32, ()>));
+        assert_eq!(pages, Ok((3..=40).collect()));
+        assert_eq!(window_pages(7, 7, Ok::<u32, ()>), Ok(vec![7]));
+    }
+
+    #[test]
+    fn a_failed_page_stops_the_higher_pages_of_its_window() {
+        // One thread takes the pages of a window in page order.
+        let rendered = AtomicU32::new(0);
+        let result = pool(1).install(|| {
+            window_pages(1, 64, |page| {
+                let _ = rendered.fetch_add(1, Ordering::Relaxed);
+                if page == 5 { Err(page) } else { Ok(page) }
+            })
+        });
+        assert_eq!(result, Err(5));
+        assert_eq!(rendered.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn the_lowest_failed_page_is_reported_whatever_the_order_of_renders() {
+        let pool = pool(8);
+        for _ in 0..200 {
+            let lowest_rendered = AtomicU32::new(0);
+            let result = pool.install(|| {
+                window_pages(1, 64, |page| {
+                    if page < 9 {
+                        let _ = lowest_rendered.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if matches!(page, 9 | 10 | 33 | 64) {
+                        Err(page)
+                    } else {
+                        Ok(page)
+                    }
+                })
+            });
+            assert_eq!(result, Err(9));
+            // No page below the failed one is passed over.
+            assert_eq!(lowest_rendered.load(Ordering::Relaxed), 8);
+        }
+    }
 }
