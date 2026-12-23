@@ -25,7 +25,7 @@ log        = { workspace = true }
 # quick_cache gives a sharded concurrent LRU cache where reads do not
 # require write locks (unlike dashmap + lru::LruCache, where get() takes
 # &mut self and therefore serializes reads within each shard).
-quick_cache = "0.7"
+quick_cache = "0.8"
 # Holds the parsed views of a font program next to the bytes they borrow.
 self_cell   = "1.3"
 

@@ -76,7 +76,7 @@ dashmap    = { version = ">=6.0,  <7" }
 # Comic-archive (.cbz/.cb7/.cbt) input.
 # Read-only use: the flate2/zlib-rs inflater, not the zopfli compressor that `deflate` adds.
 zip          = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-sevenz-rust2 = { version = "0.25", default-features = false }
+sevenz-rust2 = { version = "0.28", default-features = false }
 tar          = { version = "0.4" }
 image-webp   = { version = "0.2" }
 tiff         = { version = "0.11" }
@@ -91,8 +91,9 @@ zune-jpeg    = { path = "crates/zune_jpeg", version = "0.5.15" }
 proptest     = { version = "1.12", default-features = false, features = ["std"] }
 
 # The local read-fonts (0.46) and skrifa (0.49) forks replace the registry
-# crates for every dependent whose requirement those versions satisfy, the
-# bench crate's vello_cpu (through glifo) included.
+# crates for every dependent whose requirement those versions satisfy.  The
+# bench crate's vello_cpu (through glifo) requires 0.47 and 0.50, so it
+# builds the registry crates.
 [patch.crates-io]
 read-fonts = { path = "crates/read_fonts" }
 skrifa     = { path = "crates/skrifa" }

@@ -37,7 +37,7 @@ raster     = { package = "rasterrocket-render", path = "../raster" }
 color      = { package = "rasterrocket-color",  path = "../color" }
 encode     = { package = "rasterrocket-encode", path = "../encode" }
 pdf_raster = { package = "rasterrocket",        path = "../pdf_raster" }
-vello_cpu  = "0.4.0"
+vello_cpu  = "0.5.0"
 bytemuck   = { workspace = true }
 gpu        = { package = "rasterrocket-gpu",    path = "../gpu", optional = true, default-features = false }
 

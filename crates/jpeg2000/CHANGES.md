@@ -263,6 +263,15 @@ On 2026-11-14 it was reviewed through `3449e54b9` (2026-11-14, crates.io
 On 2026-12-02 it was reviewed through `113b8f105` (2026-11-27, crates.io
 0.5.0). Brought over: #1894, above.
 
+## Colour-management dependency (2026-12-23)
+
+`moxcms` 0.8.1 → 0.9.3 (the `image` feature's ICC and CIELab conversions).
+The six colour-managed references are upstream's own, regenerated for
+moxcms 0.9 in `257b49a31` (#2167); against the previous ones they move by at
+most 3 levels.  Every colour-managed test passes on them at its existing
+tolerance.  The renderer builds the crate without `image`, so its output is
+unaffected.
+
 ## Hardening
 
 Limits and checks against codestreams whose header fields make the decoder

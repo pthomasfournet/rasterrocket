@@ -61,7 +61,7 @@ libc        = "0.2"
 # spooler (winspool) and GDI: --print and --list-printers.  The console
 # control handler: an interrupted run stops, removing its RAM output and
 # aborting its print job.
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Printing",
