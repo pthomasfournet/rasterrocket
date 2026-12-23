@@ -123,6 +123,21 @@ fn single_pattern_mmr() {
 }
 
 #[test]
+fn pattern_width_128() {
+    check("halftone_pattern_width_128", "truchet");
+}
+
+#[test]
+fn pattern_width_129() {
+    check("halftone_pattern_width_129", "truchet");
+}
+
+#[test]
+fn pattern_width_255() {
+    check("halftone_pattern_width_255", "truchet");
+}
+
+#[test]
 fn large_patterns() {
     check("halftone_large_patterns", "truchet");
 }

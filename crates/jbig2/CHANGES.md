@@ -201,6 +201,13 @@ wrote them with their tests. The base in `UPSTREAM.toml` is unchanged;
   undefined symbol: skipped in lenient mode, `SymbolError::OutOfRange` in
   strict mode. Test:
   `decode::symbol::tests::aggregate_symbol_ids_are_fixed_length_codes`.
+- `6e41e23ca` (#2153), the part this fork lacked: a region location is
+  saturated to `i32::MAX`, outside every page, when it is parsed. This fork
+  already kept a region beyond `i32::MAX` off the page, but a refinement
+  region there failed with `OverflowError::ReferenceOffset`: an
+  intermediate one failed the page, an immediate one was dropped or, in
+  strict mode, failed the page. Tests: `composite::regions_outside_page`,
+  `composite::refinement_region_outside_page`.
 
 ## Upstream review (2026-10-30)
 

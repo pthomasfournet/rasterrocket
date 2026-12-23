@@ -44,10 +44,10 @@ pub(crate) struct Bitmap {
     pub(crate) data: Vec<Word>,
     /// "This four-byte field gives the horizontal offset in pixels of the bitmap
     /// encoded in this segment relative to the page bitmap." (7.4.1.3)
-    pub(crate) x_location: u32,
+    pub(crate) x_location: i32,
     /// "This four-byte field gives the vertical offset in pixels of the bitmap
     /// encoded in this segment relative to the page bitmap." (7.4.1.4)
-    pub(crate) y_location: u32,
+    pub(crate) y_location: i32,
 }
 
 impl Bitmap {
@@ -85,8 +85,8 @@ impl Bitmap {
     pub(crate) fn new_with(
         width: u32,
         height: u32,
-        x_location: u32,
-        y_location: u32,
+        x_location: i32,
+        y_location: i32,
         default_pixel: bool,
         budget: &Budget,
     ) -> Result<Self> {

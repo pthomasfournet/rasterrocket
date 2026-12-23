@@ -1017,8 +1017,8 @@ fn page_bitmap_area(
     )?;
     area.combine(
         page,
-        -i32::try_from(region_info.x_location).unwrap_or(i32::MAX),
-        -i32::try_from(region_info.y_location).unwrap_or(i32::MAX),
+        -region_info.x_location,
+        -region_info.y_location,
         CombinationOperator::Replace,
     );
 

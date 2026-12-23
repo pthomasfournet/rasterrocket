@@ -25,15 +25,12 @@ pub(crate) struct RegionBitmap {
 
 impl RegionBitmap {
     /// Combine the region into `page` at the region's location (7.4.1.3,
-    /// 7.4.1.4). The location is unsigned; one beyond `i32::MAX` lies outside
-    /// every page bitmap.
+    /// 7.4.1.4).
     pub(crate) fn combine_into(&self, page: &mut Bitmap) {
-        let offset = |location: u32| i32::try_from(location).unwrap_or(i32::MAX);
-
         page.combine(
             &self.bitmap,
-            offset(self.bitmap.x_location),
-            offset(self.bitmap.y_location),
+            self.bitmap.x_location,
+            self.bitmap.y_location,
             self.combination_operator,
         );
     }
@@ -146,10 +143,10 @@ pub(crate) struct RegionSegmentInfo {
     pub(crate) height: u32,
     /// "This four-byte field gives the horizontal offset in pixels of the bitmap
     /// encoded in this segment relative to the page bitmap." (7.4.1.3)
-    pub(crate) x_location: u32,
+    pub(crate) x_location: i32,
     /// "This four-byte field gives the vertical offset in pixels of the bitmap
     /// encoded in this segment relative to the page bitmap." (7.4.1.4)
-    pub(crate) y_location: u32,
+    pub(crate) y_location: i32,
     /// "Bits 0-2: External combination operator." (7.4.1.5)
     pub(crate) combination_operator: CombinationOperator,
 }
@@ -161,9 +158,9 @@ pub(crate) fn parse_region_segment_info(reader: &mut Reader<'_>) -> Result<Regio
     // 7.4.1.2: Region segment bitmap height
     let height = reader.read_u32().ok_or(ParseError::UnexpectedEof)?;
     // 7.4.1.3: Region segment bitmap X location
-    let x_location = reader.read_u32().ok_or(ParseError::UnexpectedEof)?;
+    let x_location = parse_region_location(reader)?;
     // 7.4.1.: Region segment bitmap Y location
-    let y_location = reader.read_u32().ok_or(ParseError::UnexpectedEof)?;
+    let y_location = parse_region_location(reader)?;
 
     // 7.4.1.5: Region segment flags
     let flags = reader.read_byte().ok_or(ParseError::UnexpectedEof)?;
@@ -183,6 +180,16 @@ pub(crate) fn parse_region_segment_info(reader: &mut Reader<'_>) -> Result<Regio
         y_location,
         combination_operator,
     })
+}
+
+/// Parse a region location (7.4.1.3, 7.4.1.4), which is unsigned. Pages are
+/// at most [`MAX_DIMENSION`](crate::bitmap::MAX_DIMENSION) pixels wide and
+/// high, so a location saturated to `i32::MAX` still lies outside them, and
+/// the difference of two locations fits an `i32`.
+fn parse_region_location(reader: &mut Reader<'_>) -> Result<i32> {
+    let location = reader.read_u32().ok_or(ParseError::UnexpectedEof)?;
+
+    Ok(i32::try_from(location).unwrap_or(i32::MAX))
 }
 
 /// Adaptive template pixel position for generic and refinement regions (6.2.5.4, Figure 7).
