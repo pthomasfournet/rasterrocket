@@ -275,3 +275,25 @@ On 2026-12-02 it was reviewed through `113b8f105` (2026-11-27, crates.io
 (the adaptive-template x offset of a pattern dictionary held in `i16`, for
 patterns wider than 128 pixels; test
 `halftone::patterns_at_least_128_pixels_wide`).
+
+On 2026-12-23 it was reviewed through `715b154b4` (2026-12-23, crates.io
+0.5.0). Brought over: #2037, #2146, #2147, #2148, #2149, #2152 and #2153, as
+listed above; from #1858 its three streams of wide patterns, and from #2188
+the Huffman tables with too many or very long codes
+(`huffman_table::tests`), all of which this fork already handled. Covered:
+#1921 (by #2147). Left out:
+
+- #1944 (reserved flag bits rejected in strict mode): the renderer decodes
+  in lenient mode, where nothing changes.
+- #2150 (faster 8-bit and packed output of `PageBitmap`): the renderer
+  reads `PageBitmap::rows`.
+- #1830 (`Page::decode_with`, a page size given by the caller), #2005
+  (`PageBitmap::store_packed_into`) and #2006 (`DecodeSettings` builder):
+  API additions without a caller.
+- #2066 (standard Huffman tables as statics), #2067, #2068, #2069 and #2070
+  (region segments, refinement parameters, integer decoding and symbol
+  placement each stated once), #2007 (borrowed decode state), #2019 (items
+  reordered) and #2051 (unused fields removed): refactorings with no
+  decoding change.
+- #2060 and #2061 (API changes of upstream's `hayro-ccitt` that the ccitt
+  fork leaves out) and #1951 (version bump and changelog): not applicable.
