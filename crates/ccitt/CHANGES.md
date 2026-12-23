@@ -40,6 +40,10 @@ bumps and changelogs).
   data inside a row ends decoding without an error.  Changes output: a
   truncated stream yields one more row.
 
+- `7f915cc63` (#2062): with 2^32 - 1 columns, the search for b1 after a
+  full row no longer overflows (a panic with overflow checks). Output is
+  unchanged. Test: `dimensions::max_columns_g4`.
+
 Upstream history through `67349f02e` (2026-11-14) was reviewed on
 2026-11-14. Left out:
 

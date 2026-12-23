@@ -1,4 +1,5 @@
-use crate::{G3_1D, G3_2D, check};
+use crate::{G3_1D, G3_2D, G4, check};
+use hayro_ccitt::{DecodeSettings, Decoder, DecoderContext, decode};
 
 #[test]
 fn width_1_g4() {
@@ -28,4 +29,25 @@ fn height_1_g3_1d() {
 #[test]
 fn height_1_g3_2d() {
     check("height_1_g3_2d", "height_1", |s| s.encoding = G3_2D);
+}
+
+#[test]
+fn max_columns_g4() {
+    struct Discard;
+
+    impl Decoder for Discard {
+        fn push_row(&mut self, _: &[u32]) {}
+    }
+
+    let mut settings = DecodeSettings::new(u32::MAX, 1);
+    settings.end_of_block = false;
+    settings.encoding = G4;
+
+    // One vertical-mode code ends the row at its last column.
+    let decoded = decode(
+        &[0x80, 0x00],
+        &mut Discard,
+        &mut DecoderContext::new(settings),
+    );
+    assert!(decoded.is_ok());
 }
