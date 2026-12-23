@@ -323,7 +323,7 @@ impl<W: Write> PdfWriter<W> {
         if self.out.written > MAX_XREF_OFFSET {
             return Err(EncodeError::InvalidInput(
                 "a PDF of more than 9 999 999 999 bytes cannot be indexed by a \
-                 cross-reference table: print fewer pages at once",
+                 cross-reference table: write fewer pages, or at a lower resolution",
             ));
         }
         Ok(self.out.written)
@@ -370,7 +370,7 @@ mod tests {
     use raster::Bitmap;
 
     use super::{PdfPage, PdfWriter, fmt_num};
-    use crate::RowImage;
+    use crate::{EncodeError, RowImage};
 
     fn gray(w: u32, h: u32, f: impl Fn(u32, u32) -> u8) -> Bitmap<Gray8> {
         let mut bmp: Bitmap<Gray8> = Bitmap::new(w, h, 4, false);
@@ -461,7 +461,10 @@ mod tests {
         let page = PdfPage::encode(RowImage::Gray(&gray(1, 1, |_, _| 0)), (72.0, 72.0)).unwrap();
         let mut writer = PdfWriter::new(Vec::new(), SampleDepth::Eight, None).unwrap();
         writer.out.written = super::MAX_XREF_OFFSET + 1;
-        assert!(writer.write_page(&page).is_err());
+        let Err(EncodeError::InvalidInput(why)) = writer.write_page(&page) else {
+            panic!("an offset of eleven digits is refused");
+        };
+        assert!(why.ends_with("write fewer pages, or at a lower resolution"));
     }
 
     #[test]
