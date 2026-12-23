@@ -15,6 +15,13 @@
 //! | [`write_tiff`], [`TiffWriter`], [`TiffStream`] | TIFF (`BigTIFF` past 4 GiB), one or more pages | `Rgb8` and `Rgb16` (RGBA with an alpha plane), `Gray8`, `Gray16`, `Cmyk8`, `Cmyk16`, bilevel from `Gray8` |
 //! | [`PdfWriter`] | PDF of raster pages, one image each | `Rgb8`, `Gray8`, `Rgb16`, `Gray16` |
 //!
+//! # PDF documents
+//!
+//! A [`PdfWriter`] takes a title and a producer ([`PdfInfo`]) and writes
+//! no other information: no date, no identifier, no author.  The same
+//! build of the library, given the same page images, options, outline and
+//! information, writes the same bytes.
+//!
 //! # ICC profiles
 //!
 //! An [`IccProfile`] of RGB, gray or CMYK tags the image's colour: an `iCCP`
@@ -72,7 +79,7 @@ pub(crate) mod tiff;
 pub use icc::IccProfile;
 pub use jpeg::{JpegOptions, jpeg_gray, write_jpeg};
 pub use pbm::write_pbm;
-pub use pdf::{PdfPage, PdfPageEncoder, PdfWriter};
+pub use pdf::{PdfInfo, PdfPage, PdfPageEncoder, PdfWriter};
 pub use pgm::write_pgm;
 pub use png::{PngColor, PngWriter, write_png, write_png_bilevel};
 pub use pnm::{PnmKind, PnmWriter};
