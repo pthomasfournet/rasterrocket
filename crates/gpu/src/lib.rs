@@ -212,22 +212,24 @@ impl GpuCtx {
     /// As [`GpuCtx::init`]; an ordinal past the last device fails as the
     /// driver reports it.
     pub fn init_on(ordinal: usize) -> Result<Self, Box<dyn std::error::Error>> {
-        #[cfg(ptx_placeholder)]
-        return Err(
-            "GpuCtx::init: PTX kernels are placeholders — the `gpu` crate was \
-             built on a host without NVCC.  Rebuild on a machine with the CUDA \
-             toolkit (`/usr/local/cuda/bin/nvcc`) or set the NVCC env var to \
-             the toolkit's nvcc binary.  CPU paths still work; only `--backend \
-             cuda` and CUDA-feature-gated paths require real PTX."
-                .into(),
-        );
-
-        #[cfg(not(ptx_placeholder))]
         Self::init_inner(ordinal)
     }
 
-    /// Real init body — separate so the `cfg(ptx_placeholder)` early-return
-    /// in `init` doesn't get tangled with the success path's borrow scopes.
+    /// [`GpuCtx::init_on`] of a build whose PTX is a placeholder: no device
+    /// is opened, and the error names the build step.
+    #[cfg(ptx_placeholder)]
+    fn init_inner(ordinal: usize) -> Result<Self, Box<dyn std::error::Error>> {
+        Err(format!(
+            "GpuCtx::init: CUDA device {ordinal} cannot be initialised: PTX kernels are \
+             placeholders — the `gpu` crate was built on a host without NVCC.  Rebuild on a \
+             machine with the CUDA toolkit (`/usr/local/cuda/bin/nvcc`) or set the NVCC env \
+             var to the toolkit's nvcc binary.  CPU paths still work; only `--backend cuda` \
+             and CUDA-feature-gated paths require real PTX."
+        )
+        .into())
+    }
+
+    /// [`GpuCtx::init_on`] of a build with compiled PTX.
     #[cfg(not(ptx_placeholder))]
     fn init_inner(ordinal: usize) -> Result<Self, Box<dyn std::error::Error>> {
         if !cuda_diag::driver_library_present() {
