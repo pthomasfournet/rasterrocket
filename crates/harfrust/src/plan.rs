@@ -177,10 +177,31 @@ fn features_equivalent(features_a: &[Feature], features_b: &[Feature]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::ShapePlan;
+    use crate::{Buffer, Direction, Font, Script, ShapeOptions, ShaperFont};
 
     #[test]
     fn test_shape_plan_is_send_and_sync() {
         fn ensure_send_and_sync<T: Send + Sync>() {}
         ensure_send_and_sync::<ShapePlan>();
+    }
+
+    /// A `GPOS` kerning feature the language system requires, and does not
+    /// list as optional, replaces the legacy `kern` table.
+    #[test]
+    fn required_gpos_kerning_replaces_the_legacy_table() {
+        let data: &'static [u8] =
+            include_bytes!("../tests/fonts/in-house/b42e40c6bc3566a90edd9d05a9bf8ed2b23040fb.ttf");
+        let font = Font::new(data, 0).unwrap();
+        let mut buffer = Buffer::new();
+        buffer.push_str("..");
+        buffer.set_script(Some(Script::LATIN));
+        buffer.set_direction(Direction::LeftToRight);
+        crate::shape(&ShaperFont::new(&font), &mut buffer, ShapeOptions::new()).unwrap();
+        let advances: Vec<i32> = buffer
+            .glyph_positions()
+            .iter()
+            .map(|p| p.x_advance)
+            .collect();
+        assert_eq!(advances, [600, 100]);
     }
 }
