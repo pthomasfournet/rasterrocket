@@ -102,15 +102,7 @@ pub fn write_jpeg<P: Pixel<Sample = u8>, W: Write>(
 
     icc::check(icc, layout)?;
     let density = dpi.map(jfif_density).transpose()?;
-    let mut encoder = Encoder::new(&mut out, options.quality.clamp(1, 100));
-    if let Some(density) = density {
-        encoder.set_density(density);
-    }
-    if let Some(icc) = icc {
-        encoder.add_icc_profile(icc.bytes())?;
-    }
-    encoder.set_progressive(options.progressive);
-    encoder.set_optimized_huffman_tables(options.optimize);
+    let encoder = encoder(&mut out, options, density, icc)?;
     if color == ColorType::Luma {
         encoder.encode_image(GrayRows {
             bitmap,
@@ -121,6 +113,51 @@ pub fn write_jpeg<P: Pixel<Sample = u8>, W: Write>(
         encoder.encode(&crate::live_bytes(bitmap), width, height, color)?;
     }
     out.flush()?;
+    Ok(())
+}
+
+/// A JPEG encoder writing to `out`: every JPEG of this crate is made by
+/// one.
+///
+/// The JFIF header holds `density` when given and otherwise the pixel
+/// aspect ratio 1:1 without a unit; `icc` is written as `APP2` segments.
+/// The quality is clamped to `1..=100`.  The chroma of a YCbCr or YCCK
+/// image is halved in both directions below quality 90 and kept whole
+/// from 90.
+fn encoder<W: Write>(
+    out: W,
+    options: JpegOptions,
+    density: Option<PixelDensity>,
+    icc: Option<&IccProfile>,
+) -> Result<Encoder<W>, EncodeError> {
+    let mut encoder = Encoder::new(out, options.quality.clamp(1, 100));
+    if let Some(density) = density {
+        encoder.set_density(density);
+    }
+    if let Some(icc) = icc {
+        encoder.add_icc_profile(icc.bytes())?;
+    }
+    encoder.set_progressive(options.progressive);
+    encoder.set_optimized_huffman_tables(options.optimize);
+    Ok(encoder)
+}
+
+/// Encode `samples`, the unpadded rows of a `width × height` image of
+/// `color`, as a JPEG of `options` into `out`, its header and chroma
+/// those of [`encoder`], without a density or a profile.
+///
+/// # Errors
+///
+/// [`EncodeError::Io`] on a write failure; [`EncodeError::Jpeg`] on
+/// another encoder failure.
+pub(crate) fn encode_samples<W: Write>(
+    samples: &[u8],
+    (width, height): (u16, u16),
+    color: ColorType,
+    options: JpegOptions,
+    out: &mut W,
+) -> Result<(), EncodeError> {
+    encoder(out, options, None, None)?.encode(samples, width, height, color)?;
     Ok(())
 }
 

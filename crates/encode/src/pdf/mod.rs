@@ -1,6 +1,7 @@
-//! Raster pages as a PDF: each page one 8- or 16-bit image,
-//! Flate-compressed, spanning a media box of the image's size at its
-//! resolution.  A file of 16-bit pages is PDF 1.5, the first version
+//! Raster pages as a PDF: each page one 8- or 16-bit image, compressed
+//! with Flate or, at 8 bits, as a baseline JPEG ([`PdfCompression`]; one
+//! file may hold both), spanning a media box of the image's size at its
+//! resolution or of a size given in points ([`PdfPage::with_size_pts`]).  A file of 16-bit pages is PDF 1.5, the first version
 //! whose images take 16 bits per component.  A file tagged with an ICC
 //! profile holds it once, as object 3, and every page image's colour space
 //! is `[/ICCBased 3 0 R]`; the file's version is then at least the one
@@ -30,7 +31,7 @@ mod page;
 mod text;
 
 pub use outline::OutlineEntry;
-pub use page::{PdfPage, PdfPageEncoder};
+pub use page::{PdfCompression, PdfPage, PdfPageEncoder};
 
 use std::io::{self, Write};
 
@@ -195,10 +196,11 @@ impl<W: Write> PdfWriter<W> {
         write!(
             self.out,
             "<</Type/XObject/Subtype/Image/Width {}/Height {}/ColorSpace{space}\
-             /BitsPerComponent {}/Filter/FlateDecode/Length {}>>\nstream\n",
+             /BitsPerComponent {}/Filter/{}/Length {}>>\nstream\n",
             page.width,
             page.height,
             page.depth.bits(),
+            page.filter(),
             page.data.len()
         )?;
         page.data.copy_to(&mut self.out)?;

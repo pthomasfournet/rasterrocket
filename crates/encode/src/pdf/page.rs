@@ -1,5 +1,6 @@
 //! A page of a PDF of raster pages: its image, compressed whole or band by
-//! band, into memory or into a file of its own.
+//! band, into memory or into a file of its own, losslessly (Flate) or as a
+//! baseline JPEG.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
@@ -8,13 +9,36 @@ use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 
+use jpeg_encoder::ColorType;
+
 use super::Counting;
 use crate::EncodeError;
+use crate::jpeg::{JpegOptions, encode_samples};
 use crate::rows::{ByteOrder, RowCount, RowImage, RowLayout};
 use color::SampleDepth;
 
 /// The smallest page side, in points, that four decimals write as nonzero.
 const MIN_PAGE_PTS: f64 = 0.001;
+
+/// How a page image is compressed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PdfCompression {
+    /// Lossless (`FlateDecode`), the default.
+    #[default]
+    Flate,
+    /// Baseline JPEG (`DCTDecode`) of an 8-bit gray or RGB image, at most
+    /// 65 535 pixels a side.
+    ///
+    /// The JPEG has the standard Huffman tables, no ICC segment and a
+    /// JFIF header of density 1:1 without a unit, so its bytes do not
+    /// depend on the page's resolution.  RGB is coded as YCbCr, the chroma
+    /// halved in both directions below quality 90 and kept whole from 90,
+    /// as [`crate::write_jpeg`] codes it.
+    Jpeg {
+        /// Quality, 1 to 100; values outside are clamped.
+        quality: u8,
+    },
+}
 
 /// A page's image, compressed, and its size.
 pub struct PdfPage {
@@ -24,6 +48,8 @@ pub struct PdfPage {
     pub(super) depth: SampleDepth,
     /// The page's width and height in points.
     pub(super) size_pts: (f64, f64),
+    /// How `data` is compressed, a JPEG quality within 1 to 100.
+    pub(super) compression: PdfCompression,
     pub(super) data: PageData,
 }
 
@@ -115,6 +141,19 @@ impl PdfPage {
     ///
     /// As [`PdfPageEncoder::new`].
     pub fn encode(image: RowImage<'_>, dpi: (f64, f64)) -> Result<Self, EncodeError> {
+        Self::encode_with(image, dpi, PdfCompression::Flate)
+    }
+
+    /// As [`Self::encode`], the image compressed as `compression`.
+    ///
+    /// # Errors
+    ///
+    /// As [`PdfPageEncoder::with_compression`].
+    pub fn encode_with(
+        image: RowImage<'_>,
+        dpi: (f64, f64),
+        compression: PdfCompression,
+    ) -> Result<Self, EncodeError> {
         let layout = match image {
             RowImage::Rgb(_) => RowLayout::Rgb,
             RowImage::Gray(_) | RowImage::Bilevel(_) => RowLayout::Gray,
@@ -123,7 +162,8 @@ impl PdfPage {
             RowImage::Cmyk(_) => RowLayout::Cmyk,
             RowImage::Cmyk16(_) => RowLayout::Cmyk16,
         };
-        let mut encoder = PdfPageEncoder::new(image.size(), layout, dpi, None)?;
+        let mut encoder =
+            PdfPageEncoder::with_compression(image.size(), layout, dpi, None, compression)?;
         encoder.push(image)?;
         encoder.finish()
     }
@@ -147,23 +187,107 @@ impl PdfPage {
     }
 
     /// The page's width and height in points: the image's size at its
-    /// resolution.
+    /// resolution, or the size [`Self::with_size_pts`] gave it.
     #[must_use]
     pub const fn size_pts(&self) -> (f64, f64) {
         self.size_pts
     }
 
-    /// The image's rows, decompressed, top row first: per pixel R, G and B
-    /// for an RGB image and one gray sample (0 black) otherwise, a 16-bit
-    /// sample most significant byte first, rows unpadded.  Any number of
-    /// readers of one page may be alive at once.
+    /// How the image is compressed; a JPEG quality is the one used, within
+    /// 1 to 100.
+    #[must_use]
+    pub const fn compression(&self) -> PdfCompression {
+        self.compression
+    }
+
+    /// The page with a media box of `width × height` points in place of
+    /// the image's size at its resolution.  The image is drawn across the
+    /// whole box.
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::InvalidInput`] for a side that is not finite or is
+    /// under 0.001 point.
+    pub fn with_size_pts(mut self, (width, height): (f64, f64)) -> Result<Self, EncodeError> {
+        if !(width.is_finite() && height.is_finite()) {
+            return Err(EncodeError::InvalidInput(
+                "a PDF page's size in points is finite",
+            ));
+        }
+        if width < MIN_PAGE_PTS || height < MIN_PAGE_PTS {
+            return Err(EncodeError::InvalidInput(
+                "a PDF page side is at least 0.001 point",
+            ));
+        }
+        self.size_pts = (width, height);
+        Ok(self)
+    }
+
+    /// The name of the filter that decodes the image's data.
+    pub(super) const fn filter(&self) -> &'static str {
+        match self.compression {
+            PdfCompression::Flate => "FlateDecode",
+            PdfCompression::Jpeg { .. } => "DCTDecode",
+        }
+    }
+
+    /// The rows of a Flate image, decompressed, top row first: per pixel
+    /// R, G and B for an RGB image and one gray sample (0 black)
+    /// otherwise, a 16-bit sample most significant byte first, rows
+    /// unpadded.  Any number of readers of one page may be alive at once.
+    ///
+    /// A JPEG image is not decoded: its reader fails on the first read
+    /// with [`io::ErrorKind::Unsupported`].
     #[must_use]
     pub fn rows(&self) -> impl Read + '_ {
+        if self.compression != PdfCompression::Flate {
+            return Rows::Jpeg;
+        }
         let data: Box<dyn Read + '_> = match &self.data {
             PageData::Memory(data) => Box::new(data.as_slice()),
             PageData::Spilled { file, len } => Box::new(SpillReader::new(file, *len)),
         };
-        ZlibDecoder::new(data)
+        Rows::Flate(ZlibDecoder::new(data))
+    }
+}
+
+/// The reader of a page's rows.
+enum Rows<'a> {
+    /// The rows of a Flate image, inflated.
+    Flate(ZlibDecoder<Box<dyn Read + 'a>>),
+    /// A JPEG image, whose every read fails.
+    Jpeg,
+}
+
+impl Read for Rows<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Flate(rows) => rows.read(buf),
+            Self::Jpeg => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "a JPEG page image is not decoded: its rows cannot be read",
+            )),
+        }
+    }
+}
+
+impl Counting<BufWriter<File>> {
+    /// A buffered sink into `file`, a page's spill file.
+    fn spill(file: File) -> Self {
+        Self {
+            out: BufWriter::with_capacity(crate::PACKED_WRITE_BYTES, file),
+            written: 0,
+        }
+    }
+
+    /// The file, flushed, as the page data written to it.
+    fn into_spilled(self) -> io::Result<PageData> {
+        let len = self.written;
+        let file = self
+            .out
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
+        Ok(PageData::Spilled { file, len })
     }
 }
 
@@ -171,11 +295,24 @@ impl PdfPage {
 enum Compressing {
     Memory(ZlibEncoder<Vec<u8>>),
     Spill(ZlibEncoder<Counting<BufWriter<File>>>),
+    /// The rows pushed so far, to be coded as a JPEG of `quality` into
+    /// `spill` when given, else into memory.
+    Jpeg {
+        samples: Vec<u8>,
+        quality: u8,
+        spill: Option<File>,
+    },
 }
 
-/// A page image compressed as its rows arrive, band by band, into memory
-/// or into a file of its own, so a page in bands is held as compressed
-/// data and one row.
+/// A page image compressed band by band, into memory or into a file of its
+/// own.
+///
+/// Under Flate the rows are compressed as they arrive, so a page in bands
+/// is held as compressed data and one row.  Under JPEG they are not: the
+/// JPEG encoder takes an image whole and asks it for its rows, and cannot
+/// be handed them as they come.  A JPEG page's 8-bit samples are therefore
+/// held until [`Self::finish`], which codes them at once, and a spill file
+/// receives the finished JPEG; the memory held is one page's samples.
 pub struct PdfPageEncoder {
     width: u32,
     height: u32,
@@ -199,10 +336,26 @@ impl PdfPageEncoder {
     /// is not positive and finite, a page side under 0.001 point, or a
     /// layout other than RGB and gray (alpha and bilevel layouts).
     pub fn new(
+        size: (u32, u32),
+        layout: RowLayout,
+        dpi: (f64, f64),
+        spill: Option<File>,
+    ) -> Result<Self, EncodeError> {
+        Self::with_compression(size, layout, dpi, spill, PdfCompression::Flate)
+    }
+
+    /// As [`Self::new`], the image compressed as `compression`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`]; also [`EncodeError::InvalidInput`] for a JPEG of a
+    /// 16-bit layout or of a side over 65 535 pixels.
+    pub fn with_compression(
         (width, height): (u32, u32),
         layout: RowLayout,
         dpi: (f64, f64),
         spill: Option<File>,
+        compression: PdfCompression,
     ) -> Result<Self, EncodeError> {
         let rows = RowCount::new(width, height).map_err(|_| {
             EncodeError::InvalidInput(
@@ -231,18 +384,32 @@ impl PdfPageEncoder {
                 "a PDF page side is at least 0.001 point: lower the resolution",
             ));
         }
-        let sink = spill.map_or_else(
-            || Compressing::Memory(ZlibEncoder::new(Vec::new(), Compression::fast())),
-            |file| {
-                Compressing::Spill(ZlibEncoder::new(
-                    Counting {
-                        out: BufWriter::with_capacity(crate::PACKED_WRITE_BYTES, file),
-                        written: 0,
-                    },
-                    Compression::fast(),
-                ))
-            },
-        );
+        let sink = match compression {
+            PdfCompression::Flate => spill.map_or_else(
+                || Compressing::Memory(ZlibEncoder::new(Vec::new(), Compression::fast())),
+                |file| {
+                    Compressing::Spill(ZlibEncoder::new(Counting::spill(file), Compression::fast()))
+                },
+            ),
+            PdfCompression::Jpeg { quality } => {
+                if layout.bits_per_sample() != 8 {
+                    return Err(EncodeError::InvalidInput(
+                        "a JPEG page image is 8-bit: use Flate for 16-bit pages",
+                    ));
+                }
+                if u16::try_from(width).is_err() || u16::try_from(height).is_err() {
+                    return Err(EncodeError::InvalidInput(
+                        "a JPEG page image is at most 65535 px a side: lower the resolution \
+                         or use Flate",
+                    ));
+                }
+                Compressing::Jpeg {
+                    samples: Vec::new(),
+                    quality: quality.clamp(1, 100),
+                    spill,
+                }
+            }
+        };
         Ok(Self {
             width,
             height,
@@ -265,10 +432,18 @@ impl PdfPageEncoder {
         self.rows.take(&band, self.layout)?;
         for y in 0..band.size().1 {
             self.row.clear();
-            band.row(y, self.layout, ByteOrder::Big, &mut self.row);
             match &mut self.sink {
-                Compressing::Memory(z) => z.write_all(&self.row)?,
-                Compressing::Spill(z) => z.write_all(&self.row)?,
+                Compressing::Memory(z) => {
+                    band.row(y, self.layout, ByteOrder::Big, &mut self.row);
+                    z.write_all(&self.row)?;
+                }
+                Compressing::Spill(z) => {
+                    band.row(y, self.layout, ByteOrder::Big, &mut self.row);
+                    z.write_all(&self.row)?;
+                }
+                Compressing::Jpeg { samples, .. } => {
+                    band.row(y, self.layout, ByteOrder::Big, samples);
+                }
             }
         }
         Ok(())
@@ -282,16 +457,43 @@ impl PdfPageEncoder {
     /// [`EncodeError::Io`] on a write failure.
     pub fn finish(self) -> Result<PdfPage, EncodeError> {
         self.rows.finished()?;
+        let mut compression = PdfCompression::Flate;
         let data = match self.sink {
             Compressing::Memory(z) => PageData::Memory(z.finish()?),
-            Compressing::Spill(z) => {
-                let counting = z.finish()?;
-                let len = counting.written;
-                let file = counting
-                    .out
-                    .into_inner()
-                    .map_err(io::IntoInnerError::into_error)?;
-                PageData::Spilled { file, len }
+            Compressing::Spill(z) => z.finish()?.into_spilled()?,
+            Compressing::Jpeg {
+                samples,
+                quality,
+                spill,
+            } => {
+                compression = PdfCompression::Jpeg { quality };
+                // Both sides fit: `with_compression` refused any that do not.
+                let size = (
+                    u16::try_from(self.width).unwrap_or(u16::MAX),
+                    u16::try_from(self.height).unwrap_or(u16::MAX),
+                );
+                let color = if matches!(self.layout, RowLayout::Rgb) {
+                    ColorType::Rgb
+                } else {
+                    ColorType::Luma
+                };
+                let options = JpegOptions {
+                    quality,
+                    progressive: false,
+                    optimize: false,
+                };
+                match spill {
+                    None => {
+                        let mut jpeg = Vec::new();
+                        encode_samples(&samples, size, color, options, &mut jpeg)?;
+                        PageData::Memory(jpeg)
+                    }
+                    Some(file) => {
+                        let mut out = Counting::spill(file);
+                        encode_samples(&samples, size, color, options, &mut out)?;
+                        out.into_spilled()?
+                    }
+                }
             }
         };
         Ok(PdfPage {
@@ -304,6 +506,7 @@ impl PdfPageEncoder {
                 SampleDepth::Eight
             },
             size_pts: self.size_pts,
+            compression,
             data,
         })
     }
@@ -317,6 +520,7 @@ impl std::fmt::Debug for PdfPage {
             .field("rgb", &self.rgb)
             .field("depth", &self.depth)
             .field("size_pts", &self.size_pts)
+            .field("compression", &self.compression)
             .field("data_bytes", &self.data.len())
             .finish()
     }

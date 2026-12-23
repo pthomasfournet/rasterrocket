@@ -1440,6 +1440,95 @@ crop + split 11 ms; all stages 345 ms (rectify 200 ms, dewarp of both pages
 
 ---
 
+## `rasterrocket-encode` crate — PDF writer
+
+`PdfWriter` writes a PDF of raster pages, one image a page, as the pages
+arrive: a page's objects when it is added, the outline, page tree,
+catalogue, document information and cross-reference table at `finish`.
+
+```rust
+use rasterrocket_encode::{
+    OutlineEntry, PdfCompression, PdfInfo, PdfPage, PdfWriter, RowImage,
+};
+
+let mut writer = PdfWriter::new(out, SampleDepth::Eight, None)?;
+writer.set_info(PdfInfo { title: Some("A title".into()), producer: None });
+for (bitmap, size_pts) in pages {
+    let page = PdfPage::encode_with(
+        RowImage::Gray(&bitmap),
+        (300.0, 300.0),
+        PdfCompression::Jpeg { quality: 75 },
+    )?
+    .with_size_pts(size_pts)?;
+    writer.write_page(&page)?;
+}
+writer.set_outline(vec![OutlineEntry { title: "Chapter 1".into(), page: 0, level: 0 }]);
+let out = writer.finish()?;
+```
+
+**The same input writes the same bytes.** The same build of the library,
+given the same page images, options, outline and information, writes the
+same bytes. A file holds no date, no identifier and no string but those it
+is given: no `/CreationDate`, `/ModDate`, `/ID`, `/Author`, `/Creator` or
+metadata stream. Nothing is promised across builds, whose compressors may
+differ.
+
+### Pages: `PdfPage`, `PdfPageEncoder`, `PdfCompression`
+
+| Item | Meaning |
+|---|---|
+| `PdfPage::encode(image, dpi)` | A Flate page from a `RowImage` (`Rgb`, `Gray`, `Bilevel` as 8-bit gray, `Rgb16`, `Gray16`) at `dpi` (horizontal, vertical). |
+| `PdfPage::encode_with(image, dpi, compression)` | The same, compressed as `compression`. |
+| `PdfPageEncoder::new(size, layout, dpi, spill)` / `with_compression(size, layout, dpi, spill, compression)` | A page fed in bands of rows (`push`, then `finish`), into memory or into the `spill` file given. |
+| `PdfCompression::Flate` | Lossless (`FlateDecode`), the default; 8 or 16 bits. |
+| `PdfCompression::Jpeg { quality }` | Baseline JPEG (`DCTDecode`), quality 1 to 100 (clamped); 8-bit gray or RGB, at most 65 535 px a side. A 16-bit layout or a larger side is `EncodeError::InvalidInput` when the encoder is made. |
+| `PdfPage::compression()` | Which of the two a page holds; a JPEG quality is the clamped one. |
+| `PdfPage::with_size_pts((width, height))` | The page with a media box of that size in points in place of pixels over resolution; the image is drawn across the whole box. A side that is not finite or is under 0.001 pt is `InvalidInput`. |
+| `PdfPage::size()`, `is_rgb()`, `depth()`, `size_pts()` | The image's pixels, colour, depth, and the page's size in points. |
+| `PdfPage::rows()` | The rows of a Flate page, decompressed. A JPEG page is not decoded: the reader fails on its first read with `io::ErrorKind::Unsupported`. |
+
+A JPEG page image has the standard Huffman tables, no ICC segment (the
+PDF's colour space carries the profile) and a fixed JFIF header (density
+1:1, no unit), so its bytes do not depend on the resolution. RGB is coded as
+YCbCr, the chroma halved in both directions below quality 90 and kept whole
+from 90, as `write_jpeg` codes it. One file may hold Flate and JPEG pages.
+
+Under Flate a `PdfPageEncoder` compresses rows as they arrive and holds one
+row. Under JPEG it holds the page's 8-bit samples until `finish` and codes
+them at once; a spill file then receives the finished JPEG.
+
+### Outline: `OutlineEntry`, `PdfWriter::set_outline`
+
+`set_outline(entries)` replaces the document's outline and may be called at
+any time before `finish`. Each `OutlineEntry` is a `title`, the index
+`page` of the page it opens (from 0, in the order pages were written) and a
+`level` (0 the top level), in document order, a parent before its children.
+
+- The first entry is at the top level whatever its level; an entry whose
+  level is more than one past the previous entry's place is placed one
+  below that entry.
+- Top-level entries are shown; entries below them are closed.
+- An entry opens its page at the top left corner, the zoom unchanged.
+- An entry whose `page` is not below the number of pages written fails
+  `finish` with `EncodeError::OutlinePage { entry, page, pages }`, before
+  anything is written after the pages.
+- An empty list writes no outline. Depth, count and title length are
+  bounded by memory only.
+
+### Information: `PdfInfo`, `PdfWriter::set_info`
+
+`set_info(PdfInfo { title, producer })` sets the document information and
+may be called at any time before `finish`. Only the strings that are `Some`
+are written; with neither, the file has no information dictionary. There is
+no default producer.
+
+Titles and information strings are PDF text strings: a string of printable
+ASCII (U+0020 to U+007E) is a literal string with `(`, `)` and `\` escaped;
+any other is UTF-16BE in hexadecimal after a byte order mark, so line breaks
+and characters past U+FFFF read back exactly.
+
+---
+
 ## `rasterrocket-interp` crate — lower-level API
 
 Direct use of `rasterrocket-interp` is not required for most consumers. Use it when building a custom render loop or accessing document metadata without rendering.

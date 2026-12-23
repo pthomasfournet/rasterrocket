@@ -3,7 +3,10 @@
 
 use color::{Gray8, Rgb8, SampleDepth};
 use raster::Bitmap;
-use rasterrocket_encode::{EncodeError, OutlineEntry, PdfInfo, PdfPage, PdfWriter, RowImage};
+use rasterrocket_encode::{
+    EncodeError, OutlineEntry, PdfCompression, PdfInfo, PdfPage, PdfPageEncoder, PdfWriter,
+    RowImage, RowLayout,
+};
 
 /// A `w × h` gray bitmap whose pixel `(x, y)` is `f(x, y)`.
 fn gray(w: u32, h: u32, f: impl Fn(u32, u32) -> u8) -> Bitmap<Gray8> {
@@ -221,7 +224,12 @@ fn nothing_dates_or_identifies_the_file() {
 #[test]
 fn the_same_input_writes_the_same_bytes() {
     let write = || {
-        document(&two_small_pages(), |w| {
+        let [flate, _] = two_small_pages();
+        let jpeg = PdfPage::encode_with(RowImage::Rgb(&smooth_rgb()), (150.0, 150.0), JPEG_80)
+            .unwrap()
+            .with_size_pts((7.5, 7.75))
+            .unwrap();
+        document(&[flate, jpeg], |w| {
             w.set_info(info(Some("Été 𝄞"), Some("p 1")));
             w.set_outline(vec![
                 entry("One", 0, 0),
@@ -426,4 +434,231 @@ fn ten_thousand_nested_levels_do_not_overflow_the_stack() {
         object(&pdf, 7),
         "<</Title(n)/Parent 6 0 R/First 8 0 R/Last 8 0 R/Count -1/Dest[5 0 R/XYZ 0 2 null]>>"
     );
+}
+
+const JPEG_80: PdfCompression = PdfCompression::Jpeg { quality: 80 };
+
+/// A 16×16 gray gradient.
+fn smooth_gray() -> Bitmap<Gray8> {
+    gray(16, 16, |x, y| u8::try_from(x * 9 + y * 6).unwrap())
+}
+
+/// A 16×16 RGB image, each channel a gradient.
+fn smooth_rgb() -> Bitmap<Rgb8> {
+    rgb(16, 16, |x, y| {
+        [x * 8, 200 - y * 8, 40 + (x + y) * 4].map(|v| u8::try_from(v).unwrap())
+    })
+}
+
+/// The dictionary and the stream of stream object `id` of `pdf`, the
+/// stream cut by its `/Length`.
+fn stream(pdf: &[u8], id: usize) -> (String, Vec<u8>) {
+    let at = object_offsets(pdf)[id - 1];
+    let rest = &pdf[at..];
+    let data = rest.windows(8).position(|w| w == b"\nstream\n").unwrap();
+    let dict = String::from_utf8(rest[..data].to_vec()).unwrap();
+    let len: usize = dict
+        .rsplit("/Length ")
+        .next()
+        .unwrap()
+        .trim_end_matches(">>")
+        .parse()
+        .unwrap();
+    let bytes = &rest[data + 8..];
+    assert!(bytes[len..].starts_with(b"\nendstream\nendobj\n"));
+    (dict, bytes[..len].to_vec())
+}
+
+/// The samples of the JPEG `bytes`, decoded as gray when `gray` and as RGB
+/// otherwise, after checking it is 16×16 of one component or of three.
+fn decoded(bytes: &[u8], gray: bool) -> Vec<u8> {
+    use zune_jpeg::zune_core::bytestream::ZCursor;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+    let (stored, out) = if gray {
+        (ColorSpace::Luma, ColorSpace::Luma)
+    } else {
+        (ColorSpace::YCbCr, ColorSpace::RGB)
+    };
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(out);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    let samples = decoder.decode().expect("decodes");
+    assert_eq!(decoder.dimensions(), Some((16, 16)));
+    assert_eq!(decoder.input_colorspace(), Some(stored));
+    samples
+}
+
+/// The live samples of `bmp`'s rows.
+fn samples<P: color::Pixel<Sample = u8>>(bmp: &Bitmap<P>) -> Vec<u8> {
+    let live = bmp.width as usize * P::BYTES;
+    (0..bmp.height)
+        .flat_map(|y| bmp.row_bytes(y)[..live].to_vec())
+        .collect()
+}
+
+#[test]
+fn a_jpeg_page_is_stored_dct() {
+    let (g, c) = (smooth_gray(), smooth_rgb());
+    let pages = [
+        PdfPage::encode_with(RowImage::Gray(&g), (72.0, 72.0), JPEG_80).unwrap(),
+        PdfPage::encode_with(RowImage::Rgb(&c), (72.0, 72.0), JPEG_80).unwrap(),
+    ];
+    assert_eq!(pages[0].compression(), JPEG_80);
+    assert!(!pages[0].is_rgb() && pages[1].is_rgb());
+    let pdf = document(&pages, |_| {});
+    for (id, space, want) in [
+        (3, "/DeviceGray", samples(&g)),
+        (6, "/DeviceRGB", samples(&c)),
+    ] {
+        let (dict, data) = stream(&pdf, id);
+        assert_eq!(
+            dict,
+            format!(
+                "{id} 0 obj\n<</Type/XObject/Subtype/Image/Width 16/Height 16/ColorSpace{space}\
+                 /BitsPerComponent 8/Filter/DCTDecode/Length {}>>",
+                data.len()
+            )
+        );
+        assert_eq!(data[..2], [0xFF, 0xD8]);
+        assert_eq!(data[data.len() - 2..], [0xFF, 0xD9]);
+        // Baseline: a SOF0 frame and no SOF2.
+        assert!(data.windows(2).any(|w| w == [0xFF, 0xC0]));
+        assert!(!data.windows(2).any(|w| w == [0xFF, 0xC2]));
+        let got = decoded(&data, space == "/DeviceGray");
+        assert_eq!(got.len(), want.len());
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!(g.abs_diff(*w) <= 12, "{space} sample {i}: {g} for {w}");
+        }
+    }
+}
+
+#[test]
+fn a_jpeg_has_a_fixed_header_and_no_profile() {
+    let page = PdfPage::encode_with(RowImage::Gray(&smooth_gray()), (300.0, 150.0), JPEG_80);
+    let pdf = document(&[page.unwrap()], |_| {});
+    let (_, data) = stream(&pdf, 3);
+    // SOI, then APP0 "JFIF" 1.2 with no unit and a density of 1:1, no
+    // thumbnail.
+    assert_eq!(
+        data[..20],
+        *b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x02\x00\x00\x01\x00\x01\x00\x00"
+    );
+    assert!(!data.windows(2).any(|w| w == [0xFF, 0xE2]), "no APP2");
+}
+
+#[test]
+fn a_jpeg_quality_is_clamped_and_changes_the_size() {
+    let c = smooth_rgb();
+    let at = |quality| {
+        PdfPage::encode_with(
+            RowImage::Rgb(&c),
+            (72.0, 72.0),
+            PdfCompression::Jpeg { quality },
+        )
+        .unwrap()
+    };
+    assert_eq!(at(0).compression(), PdfCompression::Jpeg { quality: 1 });
+    assert_eq!(at(255).compression(), PdfCompression::Jpeg { quality: 100 });
+    let size = |page: &PdfPage| {
+        stream(&document(std::slice::from_ref(page), |_| {}), 3)
+            .1
+            .len()
+    };
+    assert!(size(&at(10)) < size(&at(95)));
+    assert_eq!(PdfCompression::default(), PdfCompression::Flate);
+    let flate = PdfPage::encode(RowImage::Rgb(&c), (72.0, 72.0)).unwrap();
+    assert_eq!(flate.compression(), PdfCompression::Flate);
+}
+
+#[test]
+fn jpeg_refuses_sixteen_bits_and_oversized_sides() {
+    let jpeg =
+        |size, layout| PdfPageEncoder::with_compression(size, layout, (72.0, 72.0), None, JPEG_80);
+    for refused in [
+        jpeg((16, 16), RowLayout::Gray16),
+        jpeg((16, 16), RowLayout::Rgb16),
+        jpeg((65_536, 1), RowLayout::Gray),
+        jpeg((1, 65_536), RowLayout::Rgb),
+    ] {
+        assert!(matches!(refused, Err(EncodeError::InvalidInput(_))));
+    }
+    // The largest side a JPEG holds is taken.
+    assert!(jpeg((65_535, 1), RowLayout::Gray).is_ok());
+    // Flate takes both.
+    let flate = |size, layout| {
+        PdfPageEncoder::with_compression(size, layout, (72.0, 72.0), None, PdfCompression::Flate)
+    };
+    assert!(flate((16, 16), RowLayout::Gray16).is_ok());
+    assert!(flate((65_536, 1), RowLayout::Gray).is_ok());
+
+    let deep: Bitmap<color::Gray16> = Bitmap::new(4, 4, 1, false);
+    assert!(matches!(
+        PdfPage::encode_with(RowImage::Gray16(&deep), (72.0, 72.0), JPEG_80),
+        Err(EncodeError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn jpeg_bytes_do_not_depend_on_the_resolution() {
+    let c = smooth_rgb();
+    let at = |dpi| {
+        let page = PdfPage::encode_with(RowImage::Rgb(&c), dpi, JPEG_80).unwrap();
+        stream(&document(&[page], |_| {}), 3).1
+    };
+    assert_eq!(at((72.0, 72.0)), at((300.0, 300.0)));
+    assert_eq!(at((72.0, 72.0)), at((299.7, 150.2)));
+}
+
+#[test]
+fn rows_of_a_jpeg_page_fail_loudly() {
+    use std::io::Read;
+    let page = PdfPage::encode_with(RowImage::Gray(&smooth_gray()), (72.0, 72.0), JPEG_80).unwrap();
+    let mut buf = [0; 16];
+    let err = page.rows().read(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+}
+
+#[test]
+fn a_file_mixes_flate_and_jpeg_pages() {
+    let g = smooth_gray();
+    let pages = [
+        PdfPage::encode_with(RowImage::Gray(&g), (72.0, 72.0), PdfCompression::Flate).unwrap(),
+        PdfPage::encode_with(RowImage::Gray(&g), (72.0, 72.0), JPEG_80).unwrap(),
+    ];
+    let pdf = document(&pages, |_| {});
+    assert!(stream(&pdf, 3).0.contains("/Filter/FlateDecode/"));
+    assert!(stream(&pdf, 6).0.contains("/Filter/DCTDecode/"));
+    // The Flate page is the one `encode` makes.
+    let plain = PdfPage::encode(RowImage::Gray(&g), (72.0, 72.0)).unwrap();
+    assert_eq!(stream(&document(&[plain], |_| {}), 3), stream(&pdf, 3));
+}
+
+#[test]
+fn a_page_takes_the_size_it_is_given() {
+    let g = gray(100, 100, |x, y| u8::try_from((x + y) % 256).unwrap());
+    let page = || PdfPage::encode(RowImage::Gray(&g), (72.0, 72.0)).unwrap();
+    assert_eq!(page().size_pts(), (100.0, 100.0));
+    let sized = page().with_size_pts((99.5, 100.25)).unwrap();
+    assert_eq!(sized.size_pts(), (99.5, 100.25));
+    assert_eq!(sized.size(), (100, 100));
+    let pdf = document(&[sized], |w| w.set_outline(vec![entry("Top", 0, 0)]));
+    assert!(holds(&pdf, "/MediaBox[0 0 99.5 100.25]"));
+    assert_eq!(stream(&pdf, 4).1, b"q 99.5 0 0 100.25 0 0 cm /Im0 Do Q");
+    assert!(holds(&pdf, "/Dest[5 0 R/XYZ 0 100.25 null]"));
+    // The image is the one of the page before it was sized.
+    assert_eq!(stream(&pdf, 3), stream(&document(&[page()], |_| {}), 3));
+
+    for bad in [
+        (0.0, 10.0),
+        (f64::NAN, 10.0),
+        (10.0, f64::INFINITY),
+        (10.0, -1.0),
+        (0.0009, 10.0),
+    ] {
+        assert!(
+            matches!(page().with_size_pts(bad), Err(EncodeError::InvalidInput(_))),
+            "{bad:?}"
+        );
+    }
+    assert!(page().with_size_pts((0.001, 14_400.0)).is_ok());
 }
