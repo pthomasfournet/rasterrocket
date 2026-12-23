@@ -4,8 +4,10 @@ use super::{
     AdaptiveTemplatePixel, RegionBitmap, RegionSegmentInfo, Template, parse_region_segment_info,
 };
 use crate::ScratchBuffers;
-use crate::arithmetic_decoder::{ArithmeticDecoder, ArithmeticDecoderContext};
-use crate::bitmap::{Bitmap, WORD_BITS, WORD_BYTES, WORD_SHIFT, Word};
+use crate::arithmetic_decoder::{
+    ArithmeticDecoder, ArithmeticDecoderContext, ArithmeticRegisters, ArithmeticStream,
+};
+use crate::bitmap::{Bitmap, WORD_BITS, WORD_SHIFT, Word};
 use crate::error::{DecodeError, ParseError, RegionError, Result, TemplateError, bail, err};
 use crate::reader::Reader;
 
@@ -414,151 +416,6 @@ macro_rules! decode_loop {
     }};
 }
 
-impl Bitmap {
-    #[inline(always)]
-    fn get_row_byte(&self, row: u32, byte_idx: usize) -> u32 {
-        let word_idx = byte_idx / WORD_BYTES as usize;
-        let shift = (WORD_BYTES as usize - 1 - byte_idx % WORD_BYTES as usize) * u8::BITS as usize;
-        ((self.data[row as usize * self.stride as usize + word_idx] >> shift) & 0xff) as u8 as u32
-    }
-
-    #[inline(always)]
-    fn set_row_byte(&mut self, row: u32, byte_idx: usize, value: u8) {
-        let word_idx = byte_idx / WORD_BYTES as usize;
-        let shift = (WORD_BYTES as usize - 1 - byte_idx % WORD_BYTES as usize) * u8::BITS as usize;
-        let idx = row as usize * self.stride as usize + word_idx;
-        let mask = Word::from(0xff_u8) << shift;
-        self.data[idx] = (self.data[idx] & !mask) | ((value as Word) << shift);
-    }
-}
-
-macro_rules! decode_default_template_fast_loop {
-    (
-        $bitmap:expr,
-        $decoder:expr,
-        $contexts:expr,
-        $tpgdon:expr,
-        $sltp_context:expr,
-        $params:expr
-    ) => {{
-        const BYTE_BITS: u32 = u8::BITS;
-        let stride = $bitmap.stride as usize;
-        let mut ltp = false;
-
-        let full_bytes = (($bitmap.width - 1) / BYTE_BITS) as usize;
-        let last_byte_bits = (($bitmap.width - 1) & (BYTE_BITS - 1)) + 1;
-
-        for y in 0..$bitmap.height {
-            if $decoder.is_exhausted() {
-                break;
-            }
-
-            if $tpgdon {
-                let sltp = $decoder.read_bit(&mut $contexts[$sltp_context as usize]);
-                ltp = ltp != (sltp != 0);
-            }
-
-            if ltp {
-                if y > 0 {
-                    let src = (y as usize - 1) * stride;
-                    $bitmap
-                        .data
-                        .copy_within(src..src + stride, y as usize * stride);
-                }
-
-                continue;
-            }
-
-            let has_prev2 = y >= 2;
-            let has_prev1 = y >= 1;
-            let mut val_prev2 = if has_prev2 {
-                $bitmap.get_row_byte(y - 2, 0) << ($params).prev2_initial_shift
-            } else {
-                0
-            };
-            let mut val_prev1 = if has_prev1 {
-                $bitmap.get_row_byte(y - 1, 0)
-            } else {
-                0
-            };
-            let mut context = (val_prev2 & ($params).prev2_initial_mask)
-                | ((val_prev1 >> ($params).prev1_shift) & ($params).prev1_initial_mask);
-
-            for byte_idx in 0..full_bytes {
-                val_prev2 = if has_prev2 {
-                    (val_prev2 << BYTE_BITS)
-                        | ($bitmap.get_row_byte(y - 2, byte_idx + 1)
-                            << ($params).prev2_initial_shift)
-                } else {
-                    0
-                };
-                val_prev1 = if has_prev1 {
-                    (val_prev1 << BYTE_BITS) | $bitmap.get_row_byte(y - 1, byte_idx + 1)
-                } else {
-                    0
-                };
-
-                // If the context and the pixels the rows above bring in next are all
-                // white (or all black), the context stays the same for all eight
-                // pixels as long as they decode to that same color. If that color is
-                // the context's MPS and the decoder can decode eight MPS without
-                // renormalizing, all eight pixels have that color.
-                let prev2_mask = ($params).prev2_next_mask * 0xff;
-                let prev1_mask = ($params).prev1_next_mask * 0xff;
-                let incoming_prev2 = val_prev2 & prev2_mask;
-                let incoming_prev1 = (val_prev1 >> ($params).prev1_shift) & prev1_mask;
-                let uniform_color = if context == 0 && incoming_prev2 == 0 && incoming_prev1 == 0 {
-                    Some(0)
-                } else if context == ($params).full_context
-                    && incoming_prev2 == prev2_mask
-                    && incoming_prev1 == prev1_mask
-                {
-                    Some(1)
-                } else {
-                    None
-                };
-
-                if let Some(color) = uniform_color {
-                    let state = $contexts[context as usize];
-
-                    if state.mps() == color && $decoder.decode_mps_run(state, BYTE_BITS) {
-                        $bitmap.set_row_byte(y, byte_idx, if color == 1 { 0xff } else { 0 });
-                        continue;
-                    }
-                }
-
-                let mut byte = 0;
-
-                for bit in (0..BYTE_BITS).rev() {
-                    let pixel = $decoder.read_bit(&mut $contexts[context as usize]);
-                    byte |= (pixel as u8) << bit;
-                    context = ((context & ($params).shift_mask) << 1)
-                        | pixel
-                        | ((val_prev2 >> bit) & ($params).prev2_next_mask)
-                        | ((val_prev1 >> (bit + ($params).prev1_shift))
-                            & ($params).prev1_next_mask);
-                }
-
-                $bitmap.set_row_byte(y, byte_idx, byte);
-            }
-
-            val_prev2 <<= BYTE_BITS;
-            val_prev1 <<= BYTE_BITS;
-            let mut byte = 0;
-            for k in 0..last_byte_bits {
-                let pixel = $decoder.read_bit(&mut $contexts[context as usize]);
-                byte |= (pixel as u8) << (u8::BITS - 1 - k);
-                context = ((context & ($params).shift_mask) << 1)
-                    | pixel
-                    | ((val_prev2 >> (u8::BITS - 1 - k)) & ($params).prev2_next_mask)
-                    | ((val_prev1 >> (u8::BITS - 1 + ($params).prev1_shift - k))
-                        & ($params).prev1_next_mask);
-            }
-            $bitmap.set_row_byte(y, full_bytes, byte);
-        }
-    }};
-}
-
 /// Decode a bitmap using arithmetic coding (6.2.5).
 ///
 /// Rows after the decoder is exhausted (see
@@ -579,40 +436,46 @@ pub(crate) fn decode_bitmap_arithmetic_coding(
     let sltp_context = sltp_context(template);
 
     if ctx_gatherer.use_default_at {
+        let (mut regs, stream) = decoder.split();
         match template {
-            Template::Template0 => decode_default_template_fast_loop!(
+            Template::Template0 => decode_default::<65536>(
                 bitmap,
-                decoder,
+                &mut regs,
+                stream,
                 contexts,
                 tpgdon,
                 sltp_context,
-                DEFAULT_TEMPLATE0_FAST_PARAMS
+                TEMPLATE0,
             ),
-            Template::Template1 => decode_default_template_fast_loop!(
+            Template::Template1 => decode_default::<8192>(
                 bitmap,
-                decoder,
+                &mut regs,
+                stream,
                 contexts,
                 tpgdon,
                 sltp_context,
-                DEFAULT_TEMPLATE1_FAST_PARAMS
+                TEMPLATE1,
             ),
-            Template::Template2 => decode_default_template_fast_loop!(
+            Template::Template2 => decode_default::<1024>(
                 bitmap,
-                decoder,
+                &mut regs,
+                stream,
                 contexts,
                 tpgdon,
                 sltp_context,
-                DEFAULT_TEMPLATE2_FAST_PARAMS
+                TEMPLATE2,
             ),
-            Template::Template3 => decode_default_template_fast_loop!(
+            Template::Template3 => decode_default::<1024>(
                 bitmap,
-                decoder,
+                &mut regs,
+                stream,
                 contexts,
                 tpgdon,
                 sltp_context,
-                DEFAULT_TEMPLATE3_FAST_PARAMS
+                TEMPLATE3,
             ),
         }
+        decoder.merge(regs);
     } else {
         match template {
             Template::Template0 => decode_loop!(
@@ -1028,61 +891,267 @@ impl<'a> ContextGatherer<'a> {
     }
 }
 
+/// The context of a template with its default AT pixels, as the windows of
+/// the two rows above and the bits of the current row (Figures 3 to 6).
 #[derive(Clone, Copy)]
-struct DefaultTemplateFastParams {
-    prev2_initial_shift: u32,
-    prev2_initial_mask: u32,
-    prev1_shift: u32,
-    prev1_initial_mask: u32,
-    shift_mask: u32,
-    prev2_next_mask: u32,
-    prev1_next_mask: u32,
-    full_context: u32,
+struct DefaultTemplate {
+    /// Row y - 2.
+    m2: RowWindow,
+    /// Row y - 1.
+    m1: RowWindow,
+    /// The context bits of the pixels to the left in the current row, which
+    /// are its lowest ones.
+    cur_mask: u32,
 }
 
-const DEFAULT_TEMPLATE0_FAST_PARAMS: DefaultTemplateFastParams = DefaultTemplateFastParams {
-    prev2_initial_shift: 6,
-    prev2_initial_mask: 0xf800,
-    prev1_shift: 0,
-    prev1_initial_mask: 0x07f0,
-    shift_mask: 0x7bf7,
-    prev2_next_mask: 0x0800,
-    prev1_next_mask: 0x0010,
-    full_context: 0xffff,
+impl DefaultTemplate {
+    #[inline(always)]
+    fn context(self, m2: u64, m1: u64, cur: Word) -> usize {
+        (self.m2.bits(m2) | self.m1.bits(m1) | (cur & self.cur_mask)) as usize
+    }
+}
+
+const TEMPLATE0: DefaultTemplate = DefaultTemplate {
+    m2: RowWindow::new(0xF800, 13),
+    m1: RowWindow::new(0x07F0, 7),
+    cur_mask: 0x000F,
 };
 
-const DEFAULT_TEMPLATE1_FAST_PARAMS: DefaultTemplateFastParams = DefaultTemplateFastParams {
-    prev2_initial_shift: 4,
-    prev2_initial_mask: 0x1e00,
-    prev1_shift: 1,
-    prev1_initial_mask: 0x01f8,
-    shift_mask: 0x0efb,
-    prev2_next_mask: 0x0200,
-    prev1_next_mask: 0x0008,
-    full_context: 0x1fff,
+const TEMPLATE1: DefaultTemplate = DefaultTemplate {
+    m2: RowWindow::new(0x1E00, 11),
+    m1: RowWindow::new(0x01F8, 6),
+    cur_mask: 0x0007,
 };
 
-const DEFAULT_TEMPLATE2_FAST_PARAMS: DefaultTemplateFastParams = DefaultTemplateFastParams {
-    prev2_initial_shift: 1,
-    prev2_initial_mask: 0x0380,
-    prev1_shift: 3,
-    prev1_initial_mask: 0x007c,
-    shift_mask: 0x01bd,
-    prev2_next_mask: 0x0080,
-    prev1_next_mask: 0x0004,
-    full_context: 0x03ff,
+const TEMPLATE2: DefaultTemplate = DefaultTemplate {
+    m2: RowWindow::new(0x0380, 8),
+    m1: RowWindow::new(0x007C, 4),
+    cur_mask: 0x0003,
 };
 
-const DEFAULT_TEMPLATE3_FAST_PARAMS: DefaultTemplateFastParams = DefaultTemplateFastParams {
-    prev2_initial_shift: 0,
-    prev2_initial_mask: 0x0000,
-    prev1_shift: 1,
-    prev1_initial_mask: 0x03f0,
-    shift_mask: 0x01f7,
-    prev2_next_mask: 0x0000,
-    prev1_next_mask: 0x0010,
-    full_context: 0x03ff,
+const TEMPLATE3: DefaultTemplate = DefaultTemplate {
+    m2: RowWindow::new(0, 0),
+    m1: RowWindow::new(0x03F0, 6),
+    cur_mask: 0x000F,
 };
+
+/// The template pixels of one row above the current one.
+///
+/// A window holds the row's pixels such that those of the template lie at
+/// their context bits in its upper half; shifting it left by one moves the
+/// template one pixel to the right.
+#[derive(Clone, Copy)]
+struct RowWindow {
+    /// The context bits of the row's pixels.
+    mask: u32,
+    /// The context bit of the pixel in the current column.
+    center: u32,
+    /// The window bits that contribute to the contexts of the next 8 pixels.
+    byte_span: u64,
+    /// The window bits that contribute to the contexts of the next 32 pixels.
+    word_span: u64,
+}
+
+impl RowWindow {
+    const fn new(mask: u32, center: u32) -> Self {
+        Self {
+            mask,
+            center,
+            byte_span: Self::span(mask, u8::BITS),
+            word_span: Self::span(mask, WORD_BITS),
+        }
+    }
+
+    const fn span(mask: u32, pixels: u32) -> u64 {
+        let mut span = 0;
+        let mut i = 0;
+
+        while i < pixels {
+            span |= ((mask as u64) << 32) >> i;
+            i += 1;
+        }
+
+        span
+    }
+
+    /// The window for the first pixel of word `w`; pixels outside `row` are 0.
+    #[inline(always)]
+    fn load(self, row: &[Word], w: usize) -> u64 {
+        if self.mask == 0 {
+            return 0;
+        }
+
+        let word = |i: usize| u64::from(row.get(i).copied().unwrap_or(0));
+        let prev = if w > 0 { word(w - 1) } else { 0 };
+        let shift = self.center + 1;
+
+        (prev << (shift + 32)) | (word(w) << shift) | (word(w + 1) >> (32 - shift))
+    }
+
+    #[inline(always)]
+    fn bits(self, window: u64) -> u32 {
+        ((window >> 32) as u32) & self.mask
+    }
+}
+
+/// The decoded pixels around the current one: the windows of the rows above
+/// and the preceding pixels of the current row, the latest in bit 0.
+#[derive(Clone, Copy)]
+struct Neighborhood {
+    m2: u64,
+    m1: u64,
+    cur: Word,
+}
+
+/// Decode the rows of a non-empty bitmap with the default AT pixels
+/// (6.2.5.7). `N` is the number of contexts of the template.
+#[inline(always)]
+fn decode_default<const N: usize>(
+    bitmap: &mut Bitmap,
+    regs: &mut ArithmeticRegisters,
+    stream: &mut ArithmeticStream<'_>,
+    contexts: &mut [ArithmeticDecoderContext],
+    tpgdon: bool,
+    sltp_context: u16,
+    template: DefaultTemplate,
+) {
+    let contexts: &mut [ArithmeticDecoderContext; N] =
+        contexts.first_chunk_mut().expect("a context per label");
+    let stride = bitmap.stride as usize;
+    let full_words = (bitmap.width / WORD_BITS) as usize;
+    let rem_bits = bitmap.width % WORD_BITS;
+    let mut ltp = false;
+
+    for y in 0..bitmap.height as usize {
+        if regs.is_exhausted(stream) {
+            break;
+        }
+
+        if tpgdon {
+            ltp ^= regs.read_bit(stream, &mut contexts[sltp_context as usize]) != 0;
+        }
+
+        if ltp {
+            if y > 0 {
+                let src = (y - 1) * stride;
+                bitmap.data.copy_within(src..src + stride, y * stride);
+            }
+
+            continue;
+        }
+
+        let (above, rest) = bitmap.data.split_at_mut(y * stride);
+        let row = &mut rest[..stride];
+        let row_above = |rows: usize| -> &[Word] {
+            if y >= rows {
+                &above[(y - rows) * stride..][..stride]
+            } else {
+                &[]
+            }
+        };
+        let row_m1 = row_above(1);
+        let row_m2 = row_above(2);
+        let mut word = 0;
+
+        for (w, out) in row.iter_mut().enumerate() {
+            let mut n = Neighborhood {
+                m2: template.m2.load(row_m2, w),
+                m1: template.m1.load(row_m1, w),
+                cur: word,
+            };
+            let pixels = if w < full_words { WORD_BITS } else { rem_bits };
+
+            decode_word(regs, stream, contexts, template, &mut n, pixels);
+            word = n.cur;
+            *out = word << (WORD_BITS - pixels);
+        }
+    }
+}
+
+/// Decode the next `pixels` pixels, at most a word, into `n.cur`.
+#[inline(always)]
+fn decode_word<const N: usize>(
+    regs: &mut ArithmeticRegisters,
+    stream: &mut ArithmeticStream<'_>,
+    contexts: &mut [ArithmeticDecoderContext; N],
+    template: DefaultTemplate,
+    n: &mut Neighborhood,
+    pixels: u32,
+) {
+    let (m2_span, m1_span) = (template.m2.word_span, template.m1.word_span);
+    if let Some(fill) = skip_uniform(regs, contexts, template, *n, m2_span, m1_span, pixels) {
+        n.cur = fill;
+        return;
+    }
+
+    let (m2_span, m1_span) = (template.m2.byte_span, template.m1.byte_span);
+    let mut left = pixels;
+
+    while left >= u8::BITS {
+        if let Some(fill) = skip_uniform(regs, contexts, template, *n, m2_span, m1_span, u8::BITS) {
+            n.cur = (n.cur << 8) | (fill & 0xFF);
+            n.m2 <<= 8;
+            n.m1 <<= 8;
+        } else {
+            for _ in 0..u8::BITS {
+                decode_bit(regs, stream, contexts, template, n);
+            }
+        }
+
+        left -= u8::BITS;
+    }
+
+    for _ in 0..left {
+        decode_bit(regs, stream, contexts, template, n);
+    }
+}
+
+/// Decode `pixels` pixels at once if they all have the same color, which is
+/// returned as a word of such pixels.
+///
+/// If the context and the pixels the rows above bring in for the run (the
+/// bits of `m2_span` and `m1_span`) are all white or all black, the context
+/// stays the same as long as the pixels decode to that color. If it is the
+/// context's MPS and the decoder can decode the run without renormalizing,
+/// all of them do.
+#[inline(always)]
+fn skip_uniform<const N: usize>(
+    regs: &mut ArithmeticRegisters,
+    contexts: &[ArithmeticDecoderContext; N],
+    template: DefaultTemplate,
+    n: Neighborhood,
+    m2_span: u64,
+    m1_span: u64,
+    pixels: u32,
+) -> Option<Word> {
+    let cur = n.cur & template.cur_mask;
+
+    let (context, fill) = if cur == 0 && n.m2 & m2_span == 0 && n.m1 & m1_span == 0 {
+        (0, 0)
+    } else if cur == template.cur_mask && n.m2 & m2_span == m2_span && n.m1 & m1_span == m1_span {
+        (N - 1, Word::MAX)
+    } else {
+        return None;
+    };
+
+    let state = contexts[context];
+    (state.mps() == fill & 1 && regs.decode_mps_run(state, pixels)).then_some(fill)
+}
+
+/// Decode the next pixel.
+#[inline(always)]
+fn decode_bit<const N: usize>(
+    regs: &mut ArithmeticRegisters,
+    stream: &mut ArithmeticStream<'_>,
+    contexts: &mut [ArithmeticDecoderContext; N],
+    template: DefaultTemplate,
+    n: &mut Neighborhood,
+) {
+    let context = template.context(n.m2, n.m1, n.cur);
+    n.m2 <<= 1;
+    n.m1 <<= 1;
+    n.cur = (n.cur << 1) | regs.read_bit(stream, &mut contexts[context]);
+}
 
 #[cfg(test)]
 mod tests {

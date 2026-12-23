@@ -6,7 +6,7 @@ use crate::ScratchBuffers;
 use crate::arithmetic_decoder::{ArithmeticDecoder, ArithmeticDecoderContext};
 use crate::bitmap::{Bitmap, MAX_DIMENSION};
 use crate::budget::Budget;
-use crate::decode::generic::{ContextGatherer, decode_bitmap_mmr};
+use crate::decode::generic::{ContextGatherer, decode_bitmap_arithmetic_coding, decode_bitmap_mmr};
 use crate::decode::{AdaptiveTemplatePixel, Template};
 use crate::error::{OverflowError, Result, bail};
 use crate::simd::{self, Level, Simd, u32x8};
@@ -125,6 +125,20 @@ fn decode_arithmetic(
         1 << template.context_bits(),
         ArithmeticDecoderContext::default(),
     );
+
+    if skip_mask.is_none() {
+        // Table C.4: "GBW = GSW, GBH = GSH, TPGDON = 0"
+        return decode_bitplanes(width, height, bits_per_pixel, &ctx.budget, |_, bitplane| {
+            decode_bitmap_arithmetic_coding(
+                bitplane,
+                &mut decoder,
+                &mut ctx.contexts,
+                template,
+                false,
+                &at_pixels,
+            )
+        });
+    }
 
     macro_rules! gs_decode_loop {
         ($gather:expr) => {

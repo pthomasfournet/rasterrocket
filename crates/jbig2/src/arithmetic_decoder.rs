@@ -97,7 +97,8 @@ static QE_TABLE: [u32; 256] = {
     table
 };
 
-/// The registers of the decoder.
+/// The registers of the decoder, which decode loops keep in local variables
+/// (see [`ArithmeticDecoder::split`]).
 #[derive(Clone, Copy)]
 pub(crate) struct ArithmeticRegisters {
     /// The C register: Chigh in the top 16 bits, followed by `shift_count`
@@ -154,10 +155,17 @@ impl<'a> ArithmeticDecoder<'a> {
         decoder
     }
 
-    /// See [`ArithmeticRegisters::decode_mps_run`].
+    /// A copy of the registers and the stream they read from, for a decode
+    /// loop that returns the registers with [`Self::merge`].
     #[inline(always)]
-    pub(crate) fn decode_mps_run(&mut self, context: ArithmeticDecoderContext, count: u32) -> bool {
-        self.regs.decode_mps_run(context, count)
+    pub(crate) fn split(&mut self) -> (ArithmeticRegisters, &mut ArithmeticStream<'a>) {
+        (self.regs, &mut self.stream)
+    }
+
+    /// Store the registers taken by [`Self::split`].
+    #[inline(always)]
+    pub(crate) fn merge(&mut self, regs: ArithmeticRegisters) {
+        self.regs = regs;
     }
 
     /// See [`ArithmeticRegisters::is_exhausted`].

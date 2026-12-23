@@ -224,6 +224,13 @@ wrote them with their tests. The base in `UPSTREAM.toml` is unchanged;
   `decode::symbol::tests::retained_contexts_are_charged`. User cycles of
   the decoder over 2 339 images from 238 PDFs, one thread, Ryzen 9
   9900X3D: about −12 %.
+- `097ef0e7a` (#2147), adapted: generic regions with the default AT
+  pixels take their contexts from 64-bit windows over the rows above, and
+  skip runs of 32 or 8 uniform pixels at once. Gray-scale images without a
+  skip mask take the same path. This covers `9576a7b6f` (#1921), which
+  added the 32-pixel runs to the loop it replaces. Upstream decodes two
+  pixels per step (`read_bit_pair`); here each is decoded by itself, which
+  took about 2 % fewer cycles on the images above. Output is unchanged.
 
 ## Upstream review (2026-10-30)
 
