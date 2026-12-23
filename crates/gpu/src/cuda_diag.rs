@@ -79,20 +79,29 @@ pub(crate) const NO_DRIVER_LIBRARY: &str = "the CUDA driver library (libcuda) is
      or not on the loader path: install the NVIDIA driver of a CUDA-capable GPU";
 
 /// The message for `err`, returned while creating the context.
+///
+/// Formatting a [`DriverError`] asks the driver library for the error's
+/// text, so this is called only once the library is loaded.
 pub(crate) fn context_failure(err: DriverError, driver: Option<(u32, u32)>) -> String {
-    match err.0 {
+    context_message(err.0, &format!("{err:?}"), driver)
+}
+
+/// [`context_failure`] of the error code `code`, which the driver describes
+/// as `err`; no driver call is made.
+fn context_message(code: CUresult, err: &str, driver: Option<(u32, u32)>) -> String {
+    match code {
         CUresult::CUDA_ERROR_NO_DEVICE => format!(
-            "the NVIDIA driver{} sees no CUDA device ({err:?}): check `nvidia-smi`; an empty or \
+            "the NVIDIA driver{} sees no CUDA device ({err}): check `nvidia-smi`; an empty or \
              wrong CUDA_VISIBLE_DEVICES hides every device",
             driver_suffix(driver)
         ),
         CUresult::CUDA_ERROR_SYSTEM_DRIVER_MISMATCH => format!(
             "the NVIDIA kernel module and the user-space driver{} are different versions \
-             ({err:?}): reboot, or reload the nvidia module, after a driver update",
+             ({err}): reboot, or reload the nvidia module, after a driver update",
             driver_suffix(driver)
         ),
         _ => format!(
-            "CUDA context creation failed ({err:?}){}: check `nvidia-smi`",
+            "CUDA context creation failed ({err}){}: check `nvidia-smi`",
             driver_suffix(driver)
         ),
     }
@@ -146,9 +155,22 @@ pub(crate) fn arch_mismatch(header: &PtxHeader, device: (u32, u32)) -> Option<St
 }
 
 /// The message for `err`, returned while loading a kernel module whose
-/// header is `header` on a device of compute capability `device`.
+/// header is `header` on a device of compute capability `device`; called,
+/// as [`context_failure`], only once the driver library is loaded.
 pub(crate) fn load_failure(
     err: DriverError,
+    header: &PtxHeader,
+    driver: Option<(u32, u32)>,
+    device: Option<(u32, u32)>,
+) -> String {
+    load_message(err.0, &format!("{err:?}"), header, driver, device)
+}
+
+/// [`load_failure`] of the error code `code`, which the driver describes as
+/// `err`; no driver call is made.
+fn load_message(
+    code: CUresult,
+    err: &str,
     header: &PtxHeader,
     driver: Option<(u32, u32)>,
     device: Option<(u32, u32)>,
@@ -159,14 +181,14 @@ pub(crate) fn load_failure(
         (None, Some((im, in_))) => format!("PTX ISA {im}.{in_}"),
         (None, None) => "an unknown toolkit".to_owned(),
     };
-    match err.0 {
+    match code {
         CUresult::CUDA_ERROR_UNSUPPORTED_PTX_VERSION => {
             let needs = header.toolkit.map_or_else(String::new, |(m, n)| {
                 format!(" one that supports CUDA {m}.{n} or later")
             });
             format!(
                 "the CUDA kernels were compiled by {built}, newer than this NVIDIA driver \
-                 supports{} ({err:?}): update the driver to{needs}",
+                 supports{} ({err}): update the driver to{needs}",
                 driver.map_or_else(String::new, |(m, n)| format!(" (up to CUDA {m}.{n})"))
             )
         }
@@ -177,11 +199,11 @@ pub(crate) fn load_failure(
             let gpu = device.map_or_else(String::new, |(m, n)| format!(" (sm_{m}{n})"));
             format!(
                 "the CUDA kernels compiled by {built}{target} could not be built for this GPU{gpu} \
-                 ({err:?}): rebuild with CUDA_ARCH set to the GPU's architecture"
+                 ({err}): rebuild with CUDA_ARCH set to the GPU's architecture"
             )
         }
         _ => format!(
-            "loading the CUDA kernels compiled by {built} failed ({err:?}){}",
+            "loading the CUDA kernels compiled by {built} failed ({err}){}",
             driver_suffix(driver)
         ),
     }
@@ -257,8 +279,9 @@ mod tests {
     #[test]
     fn a_newer_toolkit_than_the_driver_names_both() {
         let h = ptx_header(HEADER);
-        let e = DriverError(CUresult::CUDA_ERROR_UNSUPPORTED_PTX_VERSION);
-        let m = load_failure(e, &h, Some((12, 8)), Some((7, 5)));
+        let code = CUresult::CUDA_ERROR_UNSUPPORTED_PTX_VERSION;
+        let m = load_message(code, "the driver's text", &h, Some((12, 8)), Some((7, 5)));
+        assert!(m.contains("(the driver's text)"), "{m}");
         assert!(m.contains("CUDA 13.3 (PTX ISA 9.3)"), "{m}");
         assert!(m.contains("up to CUDA 12.8"), "{m}");
         assert!(m.contains("CUDA 13.3 or later"), "{m}");
@@ -266,11 +289,15 @@ mod tests {
 
     #[test]
     fn no_device_points_at_visible_devices() {
-        let e = DriverError(CUresult::CUDA_ERROR_NO_DEVICE);
-        let m = context_failure(e, Some((12, 8)));
+        let m = context_message(
+            CUresult::CUDA_ERROR_NO_DEVICE,
+            "the driver's text",
+            Some((12, 8)),
+        );
         assert!(
             m.contains("CUDA_VISIBLE_DEVICES") && m.contains("12.8"),
             "{m}"
         );
+        assert!(m.contains("(the driver's text)"), "{m}");
     }
 }
