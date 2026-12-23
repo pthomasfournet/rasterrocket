@@ -7,6 +7,20 @@ use encode::{PdfCompression, PdfInfo};
 
 use super::{Args, DepthArg, DitherArg};
 
+/// Why `--pdf` refuses a flag or an input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PdfRefusal {
+    /// Another destination of the pages.
+    Exclusive,
+    /// A comic archive, whose pages have no page size.
+    Comic,
+    /// Bilevel pages, which the document does not hold.
+    Bilevel,
+    /// A property of page files, or of pages that are not opaque RGB or
+    /// gray images measured by their resolution.
+    Output,
+}
+
 impl Args {
     /// Whether the pages are written as one PDF of page images: `--pdf`.
     pub(crate) const fn pdf_output(&self) -> bool {
@@ -64,6 +78,37 @@ impl Args {
         PathBuf::from(path)
     }
 
+    /// What `--pdf` refuses, in the order checked: whether each is given,
+    /// its name as the refusal and the help of `--pdf` word it, and the
+    /// refusal it gets.
+    pub(super) fn pdf_refusals(&self) -> [(bool, &'static str, PdfRefusal); 18] {
+        use PdfRefusal::{Bilevel, Comic, Exclusive, Output};
+        [
+            (self.printing(), "--print", Exclusive),
+            (self.faxing(), "--fax", Exclusive),
+            (self.is_comic_input(), "comic input", Comic),
+            (self.mono, "--mono", Bilevel),
+            (self.dither != DitherArg::None, "--dither", Bilevel),
+            (self.png, "--png", Output),
+            (self.jpeg, "--jpeg", Output),
+            (self.jpegcmyk, "--jpegcmyk", Output),
+            (self.tiff, "--tiff", Output),
+            (self.cmyk, "--cmyk", Output),
+            (self.transparent, "--transparent", Output),
+            (self.single_file, "--singlefile", Output),
+            (
+                self.ram || self.ram_path.is_some(),
+                "--ram / --ram-path",
+                Output,
+            ),
+            (self.separator != '-', "--sep", Output),
+            (self.force_num_digits.is_some(), "--forcenum", Output),
+            (self.scale_to.is_some(), "--scale-to", Output),
+            (self.scale_to_x.is_some(), "--scale-to-x", Output),
+            (self.scale_to_y.is_some(), "--scale-to-y", Output),
+        ]
+    }
+
     /// Refuse the flags and input `--pdf` excludes, and the flags that
     /// apply to its file without it.
     pub(super) fn validate_pdf_flags(&self) -> Result<(), String> {
@@ -79,46 +124,28 @@ impl Args {
                 None => Ok(()),
             };
         }
-        if self.printing() {
-            return Err("--pdf and --print are mutually exclusive".to_owned());
-        }
-        if self.faxing() {
-            return Err("--pdf and --fax are mutually exclusive".to_owned());
-        }
-        if self.is_comic_input() {
-            return Err(
-                "--pdf renders PDF input; a comic archive's pages have no page size".to_owned(),
-            );
-        }
-        let bilevel = [
-            (self.mono, "--mono"),
-            (self.dither != DitherArg::None, "--dither"),
-        ];
-        if let Some((_, flag)) = bilevel.iter().find(|(set, _)| *set) {
-            return Err(format!(
-                "--pdf holds colour or gray page images; drop {flag} (--gray writes gray pages)"
-            ));
-        }
-        let excluded = [
-            (self.png, "--png"),
-            (self.jpeg, "--jpeg"),
-            (self.jpegcmyk, "--jpegcmyk"),
-            (self.tiff, "--tiff"),
-            (self.cmyk, "--cmyk"),
-            (self.transparent, "--transparent"),
-            (self.single_file, "--singlefile"),
-            (self.ram || self.ram_path.is_some(), "--ram / --ram-path"),
-            (self.separator != '-', "--sep"),
-            (self.force_num_digits.is_some(), "--forcenum"),
-            (self.scale_to.is_some(), "--scale-to"),
-            (self.scale_to_x.is_some(), "--scale-to-x"),
-            (self.scale_to_y.is_some(), "--scale-to-y"),
-        ];
-        if let Some((_, flag)) = excluded.iter().find(|(set, _)| *set) {
-            return Err(format!(
-                "--pdf writes one file of opaque RGB or gray page images measured by their \
-                 resolution; drop {flag}"
-            ));
+        match self.pdf_refusals().iter().find(|(set, ..)| *set) {
+            Some((_, flag, PdfRefusal::Exclusive)) => {
+                return Err(format!("--pdf and {flag} are mutually exclusive"));
+            }
+            Some((_, _, PdfRefusal::Comic)) => {
+                return Err(
+                    "--pdf renders PDF input; a comic archive's pages have no page size".to_owned(),
+                );
+            }
+            Some((_, flag, PdfRefusal::Bilevel)) => {
+                return Err(format!(
+                    "--pdf holds colour or gray page images; drop {flag} (--gray writes gray \
+                     pages)"
+                ));
+            }
+            Some((_, flag, PdfRefusal::Output)) => {
+                return Err(format!(
+                    "--pdf writes one file of opaque RGB or gray page images measured by their \
+                     resolution; drop {flag}"
+                ));
+            }
+            None => {}
         }
         if self.pdf_jpeg.is_some() && self.depth == DepthArg::Sixteen {
             return Err(
@@ -175,6 +202,30 @@ mod tests {
             let error = refusal(&argv);
             assert!(error.contains(named), "{flags:?}: {error}");
             assert!(error.contains("--pdf"), "{flags:?}: {error}");
+        }
+    }
+
+    /// The help of `--pdf` names everything the validation refuses with
+    /// it, in the order the validation checks.
+    #[test]
+    fn the_help_of_pdf_names_every_refusal_in_order() {
+        use clap::CommandFactory as _;
+
+        let command = Args::command();
+        let help = command
+            .get_arguments()
+            .find(|a| a.get_id() == "pdf")
+            .and_then(|a| a.get_long_help().or_else(|| a.get_help()))
+            .expect("--pdf has a help text")
+            .to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (_, list) = help.split_once("Not with ").expect("the help lists them");
+        let mut from = 0;
+        for (_, named, _) in args_with(&["--pdf"]).pdf_refusals() {
+            let at = list[from..]
+                .find(named)
+                .unwrap_or_else(|| panic!("{named} is missing or out of order in: {list}"));
+            from += at + named.len();
         }
     }
 

@@ -405,9 +405,10 @@ pub(crate) struct Args {
     /// with --gray, of 8 or 16 bits, tagged with --output-profile.  A page
     /// written whole takes the source page's size.  The document's outline
     /// is copied unless --no-outline; nothing else of the source is.  The
-    /// same input and flags write the same bytes.  Not with --png, --jpeg,
-    /// --tiff, --mono, --dither, --fax, --print, --cmyk, --transparent,
-    /// --singlefile, the --scale-to flags or comic input.
+    /// same input and flags write the same bytes.  Not with --print, --fax,
+    /// comic input, --mono, --dither, --png, --jpeg, --jpegcmyk, --tiff,
+    /// --cmyk, --transparent, --singlefile, --ram / --ram-path, --sep,
+    /// --forcenum, --scale-to, --scale-to-x or --scale-to-y.
     #[arg(long)]
     pdf: bool,
 
