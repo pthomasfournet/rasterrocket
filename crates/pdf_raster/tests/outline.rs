@@ -84,7 +84,7 @@ fn titles_decode_from_pdfdoc_and_utf16() {
             "<< /Title (Plain) /Next 8 0 R >>",
             "<< /Title <FEFF00C9007400E9> /Next 9 0 R >>",
             "<< /Title 10 0 R >>",
-            "(caf\\351 \\200)",
+            "(pr\\351 \\200)",
         ],
     );
     assert_eq!(
@@ -92,7 +92,7 @@ fn titles_decode_from_pdfdoc_and_utf16() {
         [
             item("Plain", None, 0),
             item("\u{c9}t\u{e9}", None, 0),
-            item("caf\u{e9} \u{2022}", None, 0),
+            item("pr\u{e9} \u{2022}", None, 0),
         ]
     );
 }
