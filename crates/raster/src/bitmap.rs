@@ -95,13 +95,17 @@ impl<S: Sample> BitmapBuffers<S> {
 }
 
 /// `buf` holding `len` copies of `value`, in its own allocation when its
-/// capacity is at least `len` and in a new one otherwise.
+/// capacity is at least `len` and in a new one otherwise, the old one freed
+/// before the new one is made.
 fn refill<S: Sample>(mut buf: Vec<S>, len: usize, value: S) -> Option<Vec<S>> {
-    buf.clear();
     if buf.capacity() < len {
-        buf = Vec::new();
-        buf.try_reserve_exact(len).ok()?;
+        drop(buf);
+        let mut new = Vec::new();
+        new.try_reserve_exact(len).ok()?;
+        new.resize(len, value);
+        return Some(new);
     }
+    buf.clear();
     buf.resize(len, value);
     Some(buf)
 }

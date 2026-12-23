@@ -361,8 +361,8 @@ impl Layout<'_, '_> {
         // In vertical writing mode the glyph's vertical origin sits at the
         // pen: its horizontal origin is displaced by the position vector
         // −v, in glyph units scaled by the font size (PDF §9.7.4.3).
-        let (tx, ty) = self.vertical.map_or_else(
-            || (centre / 1000.0 * f.font_size * f.horiz_scaling, f.rise),
+        let (tx, ty) = self.vertical.map_or(
+            (centre / 1000.0 * f.font_size * f.horiz_scaling, f.rise),
             |enc| {
                 let v = enc.vertical_metrics_for_cid(d.value);
                 let tx = -f64::from(v.vx) / 1000.0 * f.font_size * f.horiz_scaling;

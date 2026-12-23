@@ -39,13 +39,14 @@ enum PageCursor {
 
 impl PageCursor {
     fn new(opts: &RasterOptions) -> Self {
-        opts.pages.as_ref().map_or_else(
-            || Self::Range(opts.first_page..=opts.last_page),
-            |ps| Self::Set {
-                set: ps.clone(),
-                idx: 0,
-            },
-        )
+        opts.pages
+            .as_ref()
+            .map_or(Self::Range(opts.first_page..=opts.last_page), |ps| {
+                Self::Set {
+                    set: ps.clone(),
+                    idx: 0,
+                }
+            })
     }
 
     fn next_page(&mut self) -> Option<u32> {
