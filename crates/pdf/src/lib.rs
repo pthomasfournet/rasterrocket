@@ -25,6 +25,7 @@ mod page_tree;
 mod proptests;
 mod repair;
 mod stream;
+pub mod text_string;
 mod xref;
 
 pub use budget::BudgetCache;

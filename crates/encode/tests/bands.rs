@@ -7,8 +7,8 @@ use std::io::Cursor;
 use color::{Cmyk8, Cmyk16, Gray8, Gray16, Rgb8, Rgb16, SampleDepth};
 use raster::Bitmap;
 use rasterrocket_encode::{
-    PdfPage, PdfPageEncoder, PdfWriter, PngColor, PngWriter, PnmKind, PnmWriter, RowImage,
-    RowLayout, TiffCompression, TiffStream, write_pbm, write_pgm, write_ppm, write_tiff,
+    PdfCompression, PdfPage, PdfPageEncoder, PdfWriter, PngColor, PngWriter, PnmKind, PnmWriter,
+    RowImage, RowLayout, TiffCompression, TiffStream, write_pbm, write_pgm, write_ppm, write_tiff,
 };
 
 const W: u32 = 37;
@@ -362,6 +362,41 @@ fn a_pdf_page_in_bands_or_spilled_is_the_whole_page() {
             document(&e.finish().unwrap())
         });
     }
+}
+
+#[test]
+fn bands_and_one_image_give_the_same_jpeg() {
+    let jpeg = PdfCompression::Jpeg { quality: 70 };
+    let dpi = (150.0, 150.0);
+    let (c, g) = (rgb(false), gray());
+    let want_rgb = document(&PdfPage::encode_with(RowImage::Rgb(&c), dpi, jpeg).unwrap());
+    let want_gray = document(&PdfPage::encode_with(RowImage::Gray(&g), dpi, jpeg).unwrap());
+    for spill in [false, true] {
+        let encoder = |layout| {
+            let file = spill.then(|| tempfile::tempfile().unwrap());
+            PdfPageEncoder::with_compression((W, H), layout, dpi, file, jpeg).unwrap()
+        };
+        same_for_every_band_height(&c, &want_rgb, &format!("RGB, spilled {spill}"), |b| {
+            let mut e = encoder(RowLayout::Rgb);
+            for band in b {
+                e.push(RowImage::Rgb(band)).unwrap();
+            }
+            document(&e.finish().unwrap())
+        });
+        same_for_every_band_height(&g, &want_gray, &format!("gray, spilled {spill}"), |b| {
+            let mut e = encoder(RowLayout::Gray);
+            for band in b {
+                e.push(RowImage::Gray(band)).unwrap();
+            }
+            document(&e.finish().unwrap())
+        });
+    }
+    assert!(want_rgb.windows(17).any(|w| w == b"/Filter/DCTDecode"));
+    // Missing rows are refused at the end, as under Flate.
+    let mut short =
+        PdfPageEncoder::with_compression((W, H), RowLayout::Gray, dpi, None, jpeg).unwrap();
+    short.push(RowImage::Gray(&band(&g, 0, 5))).unwrap();
+    assert!(short.finish().is_err());
 }
 
 #[test]

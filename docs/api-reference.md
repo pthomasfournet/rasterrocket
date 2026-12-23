@@ -436,6 +436,7 @@ impl RasterSession {
     pub fn page_geometry(&self, page_num: u32) -> Result<PageGeometry, RasterError>
     pub fn page_size_px(&self, page_num: u32, dpi: f32) -> Result<(u32, u32), RasterError>
     pub fn canvas_layout(&self, page_num: u32, params: &RenderParams) -> Result<CanvasLayout, RasterError>
+    pub fn outline(&self) -> Vec<OutlineItem>                        // the document outline, in document order
     #[cfg(feature = "cache")]
     pub const fn image_cache(&self) -> Option<&gpu::cache::ImageCache>  // diagnostics; CUDA, Vulkan or Direct3D 12
     #[cfg(any(feature = "vulkan", all(windows, feature = "d3d12")))]
@@ -449,6 +450,21 @@ An opened, read-only document. `Sync + Send` — safe to share across Rayon thre
 `unsupported_features` lists the document-level features the renderer ignores, found when the session opens: JavaScript attached to the catalog (`OpenAction`, `DocumentActions`), the `/Names /JavaScript` tree (`NameTree`), `/AcroForm /AA` (`FormActions`) or the `/AA` of a field in the `/AcroForm /Fields` tree (`FormFields`), an XFA form, and a portable collection, in that order; see [`UnsupportedFeature`](#unsupportedfeature). A page's own are in `PageDiagnostics::unsupported_features`.
 
 `canvas_layout` is the layout of the canvas a render of the page under `params` paints on, which the byte budget counts: ink (`CanvasSamples::Ink`) for a CMYK page, a page simulating overprint or one whose page group composites in CMYK, 16-bit samples in the wide working space; `RenderParams::canvas_layout` is the layout of a page with neither. `page_geometry` reads a page's size, rotation, `UserUnit` and boxes without parsing its content; see [`PageGeometry`](#pagegeometry). `geometry.size_px(scale_x, scale_y)` is the bitmap size a render at those scales produces, so an embedder can size buffers or plan tiles before rendering. `page_size_px(page_num, dpi)` is that size for a whole-page render at `dpi` (scale `dpi / 72` on both axes, rounded to nearest as the renderer rounds it; deskew keeps it), and it fails with the `InvalidOptions`, `PageDegenerate`, `PageTooLarge` or `PageExceedsCeiling` that render would.
+
+`outline` reads the document's outline (its bookmarks) in document order, each entry after its parent and before its parent's next sibling; it is empty for a document without one.
+
+```rust
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineItem {
+    pub title: String,      // "" when the entry has no title string
+    pub page: Option<u32>,  // the page it opens, from 1; None without a destination in this document
+    pub level: u32,         // 0 for a top-level entry, one more per ancestor
+}
+```
+
+`title` is the entry's text string decoded (PDFDocEncoding, or UTF-16BE or UTF-8 with a byte order mark; the language tags of a UTF-16BE string are left out). `page` comes from the entry's `/Dest`, or without one (or with a null one) from its action when that is a `/GoTo`: an explicit destination (a page reference, or a page index from 0), or a named one looked up in the catalogue's `/Dests` dictionary and then in the `/Names /Dests` name tree, where the value is a destination or a dictionary holding one under `/D`. Other actions (a URI, a destination in another file) and destinations that name no page of the document give `None`. `page` is a page number of the session, the one every render function takes: where a page tree's `/Count` entries disagree with its pages, the session's numbering decides, a destination to a page the session does not number gives `None`, and a page index is valid below `total_pages()`. In an encrypted document opened with `decrypt_authorized`, titles and destination names are read decrypted.
+
+`outline` returns no error: a damaged outline is a shorter one. An entry that is not a dictionary, or one linked a second time (a `/Next` or `/First` cycle), ends its chain of siblings there, and the entries read before it are kept. At most 100 000 entries are read, and at most 16 MiB of title strings, past which titles are empty; a name tree is descended at most 64 levels, each node read once, and a node's `/Limits` are used to skip it only when they are two strings in order. One call scans at most 4 194 304 name-tree pairs and kids, counting an array once for every node that refers to it; a tree that repeats its arrays past that bound ends the lookup, and the names not found by then have no page. A tree of tens of thousands of named destinations is far below it. Each kind of cut is logged once per call at `warn`. Every call reads the outline again; nothing is cached in the session.
 
 ---
 
@@ -1125,6 +1141,7 @@ pub use rasterrocket_interp::{
     ProofIntent, RenderingIntent, WorkingSpace,
 };
 pub use rasterrocket_parser::Password;
+pub use rasterrocket_encode::{OutlineEntry, PdfCompression, PdfInfo};
 // crate-own constants: DEFAULT_VAAPI_DEVICE, GPU_PAGE_OPEN_WAIT, MAX_PX_SIDE,
 // DEFAULT_MAX_PAGE_BYTES, DEFAULT_BAND_BYTES
 ```
@@ -1183,6 +1200,86 @@ pub fn jpeg_gray<P: Pixel>(bitmap: &Bitmap<P>, quality: u8)
 Baseline 8-bit grayscale JPEG (`Gray8`/`Mono8` only; `quality` clamped 1–100). A plain codec with no consumer-specific policy.
 
 The page writers record the resolution: `write_png(bitmap, dpi: Option<(f64, f64)>, out, icc)`, `write_png_bilevel` (bit depth 1, black below 128) and `PngWriter::new(out, size, color, dpi, icc)` write a `pHYs` chunk in whole pixels per metre; `write_jpeg(bitmap, options, dpi, out, icc)` writes the JFIF density in whole dots per inch (1 to 65535). `None` writes no `pHYs` chunk and the 1:1 JFIF aspect ratio; a resolution the format cannot hold is `EncodeError::InvalidInput`. `PngColor::Bilevel` streams a 1-bit PNG from gray bands.
+
+### Image PDF (`pdf_to_image_pdf`)
+
+```rust
+pub fn pdf_to_image_pdf<W: Write>(
+    session: &RasterSession,
+    out: W,
+    options: &ImagePdfOptions,
+) -> Result<(W, ImagePdfReport), ImagePdfError>;
+
+pub fn pdf_file_to_image_pdf<W: Write>(
+    input: &Path,
+    out: W,
+    options: &ImagePdfOptions,
+) -> Result<(W, ImagePdfReport), ImagePdfError>;
+
+#[derive(Clone, Debug)]
+pub struct ImagePdfOptions {
+    pub dpi: f32,
+    pub color: ImagePdfColor,          // Gray (default) | Rgb
+    pub compression: PdfCompression,   // Flate (default) | Jpeg { quality }
+    pub info: PdfInfo,                 // title and producer; default neither
+    pub copy_outline: bool,            // default true
+    pub cancel: Option<CancelToken>,
+    pub window: Option<NonZeroUsize>,  // pages rendered ahead of the writer; default 2 × rayon threads
+}
+impl ImagePdfOptions { pub fn new(dpi: f32) -> Self; }
+
+pub struct ImagePdfReport {
+    pub pages: u32,
+    pub outline_entries: u32,
+    pub outline_dropped: u32,          // source entries with no page, nor any below them with one
+}
+
+pub enum ImagePdfError {
+    Page { page: u32, source: RasterError },  // page (from 1) did not render or encode
+    Cancelled,
+    Write(EncodeError),
+    Empty,                                    // the document has no page
+    Session(&'static str),                    // the session has an output profile
+    Options(&'static str),                    // an unusable option, named in the text (dpi)
+    Open(RasterError),                        // pdf_file_to_image_pdf could not open the input
+}
+```
+
+`pdf_to_image_pdf` writes every page of the session's document, in order, to `out` as a PDF of page images, and returns the sink with a report. `pdf_file_to_image_pdf` does the same for a file, which it opens read-only in a CPU session of the default configuration (`SessionConfig::with_policy(BackendPolicy::CpuOnly)`: the crop box, no added rotation, not strict). `PdfCompression`, `PdfInfo` and `OutlineEntry` are re-exported from `rasterrocket-encode`.
+
+```rust
+use rasterrocket::{ImagePdfOptions, PdfCompression, pdf_file_to_image_pdf};
+
+let mut options = ImagePdfOptions::new(300.0);
+options.compression = PdfCompression::Jpeg { quality: 75 };
+options.info.title = Some("Title".into());
+let out = std::io::BufWriter::new(std::fs::File::create("out.pdf")?);
+let (_out, report) = pdf_file_to_image_pdf("in.pdf".as_ref(), out, &options)?;
+```
+
+**The session decides how pages render; the options decide how they are written.** Page box, added rotation, strict mode, annotations and antialiasing are the session's; a caller that wants the media box or strict mode opens its own session. Pages are 8-bit, rendered as `render_page_gray` (gray) or `render_page_rgb_with` (RGB) render them for that session, without deskew. A session with an output profile is refused with `ImagePdfError::Session` before anything is written: the page images are untagged `DeviceGray` / `DeviceRGB`. A session without one composites in sRGB (the wide working space needs an output profile to open).
+
+What the output holds:
+
+- One page per source page, in order. Each has exactly one image XObject and the content stream `q w 0 0 h 0 0 cm /Im0 Do Q`; its media box is `[0 0 w h]`, the size `RasterSession::page_geometry` reports for the source page (so the session's page box and rotation apply), written to four decimals, whatever the resolution rounds the pixel size to.
+- The outline, when `copy_outline` is set: `RasterSession::outline()` mapped by `outline_entries`. An entry opens the page its source entry opens. An entry without a page (a part heading over chapters) opens the page of the first entry below it, in document order, that has one; with none it is left out and counted in `outline_dropped`. Titles and levels are kept; styles, zoom and the open or closed state are not.
+- The information dictionary, when `options.info` sets a title or a producer. Nothing is read from the source's `/Info` or XMP.
+- Nothing else: no font, text, annotation, link, embedded file, metadata stream, date or file identifier.
+
+**Byte identity.** The same build of the library, given the same document, session configuration and options, writes the same bytes. Neither `window` nor the number of threads enters the output: each page's bytes depend on that page alone, and pages are written in page order.
+
+**Memory.** Pages are taken `window` at a time; the pages of a window render and compress in parallel on the current rayon pool (the global one, or the pool the call is `install`ed in), are written in order and are dropped before the next window starts. The call holds at most `window` compressed pages and one canvas per rayon thread, whatever the page count.
+
+**Errors.** A page whose render or encoding fails ends the call with `ImagePdfError::Page`, naming the lowest-numbered failing page of its window, whatever the order the renders ran in; the pages above it in the window that had not started are not rendered, and no page is replaced by a blank one. The call fails on what the render call fails on for that session: a default session draws a page around a damaged image or content stream and logs it, a strict one fails the page. An encoding failure (a JPEG page with a side over 65 535 px) is reported as `RasterError::InvalidOptions` in `source`. `cancel` is checked before anything is written, before each window and inside each render, and gives `ImagePdfError::Cancelled`; a token raised before the call leaves the sink untouched. A `dpi` that is NaN, infinite, zero or negative gives `ImagePdfError::Options` before anything is written. A failing sink gives `ImagePdfError::Write`. **After `Page`, `Cancelled` or `Write` the sink holds part of a file: discard it.** The source is only read.
+
+```rust
+pub fn outline_entries(
+    items: &[OutlineItem],
+    written: impl Fn(u32) -> Option<usize>,
+) -> (Vec<OutlineEntry>, u32);
+```
+
+`outline_entries` is the outline mapping on its own, for a caller that writes its own document with `PdfWriter` from a subset or a rearrangement of the pages. `written` gives, for a source page number (from 1), the index (from 0) of the first output page made from it, or `None` when none was; the result is the entries for `PdfWriter::set_outline` and the number of items left out. An item whose page was not written follows the rule above.
 
 ---
 
@@ -1437,6 +1534,111 @@ value and the requirement. Variants: `ZeroDimension`, `TooLarge` (a side above
 synthetic 4656 × 3496 spread on a desk, single-threaded. On a Ryzen 9 9900X3D:
 crop + split 11 ms; all stages 345 ms (rectify 200 ms, dewarp of both pages
 137 ms).
+
+---
+
+## `rasterrocket-encode` crate — PDF writer
+
+`PdfWriter` writes a PDF of raster pages, one image a page, as the pages
+arrive: a page's objects when it is added, the outline, page tree,
+catalogue, document information and cross-reference table at `finish`.
+
+```rust
+use rasterrocket_encode::{
+    OutlineEntry, PdfCompression, PdfInfo, PdfPage, PdfWriter, RowImage,
+};
+
+let mut writer = PdfWriter::new(out, SampleDepth::Eight, None)?;
+writer.set_info(PdfInfo { title: Some("A title".into()), producer: None });
+for (bitmap, size_pts) in pages {
+    let page = PdfPage::encode_with(
+        RowImage::Gray(&bitmap),
+        (300.0, 300.0),
+        PdfCompression::Jpeg { quality: 75 },
+    )?
+    .with_size_pts(size_pts)?;
+    writer.write_page(&page)?;
+}
+writer.set_outline(vec![OutlineEntry { title: "Chapter 1".into(), page: 0, level: 0 }]);
+let out = writer.finish()?;
+```
+
+`PdfWriter::new(out, depth, icc)` takes the deepest page image the file
+holds (`SampleDepth::Sixteen` makes it PDF 1.5) and an optional
+`IccProfile`, RGB or gray, that every page image is of and is tagged with;
+a CMYK profile is `EncodeError::InvalidInput`, with nothing written, and so
+is a page of another colour space than the profile's at `write_page`.
+
+**The same input writes the same bytes.** The same build of the library,
+given the same page images, options, outline and information, writes the
+same bytes. A file holds no date, no identifier and no string but those it
+is given: no `/CreationDate`, `/ModDate`, `/ID`, `/Author`, `/Creator` or
+metadata stream. Nothing is promised across builds, whose compressors may
+differ.
+
+### Pages: `PdfPage`, `PdfPageEncoder`, `PdfCompression`
+
+| Item | Meaning |
+|---|---|
+| `PdfPage::encode(image, dpi)` | A Flate page from a `RowImage` (`Rgb`, `Gray`, `Bilevel` as 8-bit gray, `Rgb16`, `Gray16`) at `dpi` (horizontal, vertical). |
+| `PdfPage::encode_with(image, dpi, compression)` | The same, compressed as `compression`. |
+| `PdfPageEncoder::new(size, layout, dpi, spill)` / `with_compression(size, layout, dpi, spill, compression)` | A page fed in bands of rows (`push`, then `finish`), into memory or into the `spill` file given. |
+| `PdfCompression::Flate` | Lossless (`FlateDecode`), the default; 8 or 16 bits. |
+| `PdfCompression::Jpeg { quality }` | Baseline JPEG (`DCTDecode`), quality 1 to 100 (clamped); 8-bit gray or RGB, at most 65 535 px a side. A 16-bit layout or a larger side is `EncodeError::InvalidInput` when the encoder is made. |
+| `PdfPage::compression()` | Which of the two a page holds; a JPEG quality is the clamped one. |
+| `PdfPage::with_size_pts((width, height))` | The page with a media box of that size in points in place of pixels over resolution; the image is drawn across the whole box. A side that is not finite, is under 0.001 pt or is over 1 000 000 pt is `InvalidInput`. |
+| `PdfPage::size()`, `is_rgb()`, `depth()`, `size_pts()` | The image's pixels, colour, depth, and the page's size in points. |
+| `PdfPage::rows()` | The rows of a Flate page, decompressed. A JPEG page is not decoded: the reader fails on its first read with `io::ErrorKind::Unsupported`. |
+
+A JPEG page image has the standard Huffman tables, no ICC segment (the
+PDF's colour space carries the profile) and a fixed JFIF header (density
+1:1, no unit), so its bytes do not depend on the resolution. RGB is coded as
+YCbCr, the chroma halved in both directions below quality 90 and kept whole
+from 90, as `write_jpeg` codes it. One file may hold Flate and JPEG pages.
+
+A page side is from 0.001 to 1 000 000 points, whether it comes from the
+pixels and the resolution or from `with_size_pts`: the writer's limit, far
+above the 14 400 units a side that viewers implement. A size outside it is
+`EncodeError::InvalidInput` when the page or its encoder is made.
+
+Under Flate a `PdfPageEncoder` compresses rows as they arrive and holds one
+row. Under JPEG it holds the page's 8-bit samples until `finish` and codes
+them at once; a spill file then receives the finished JPEG. The samples are
+one allocation of the page's size, made at the first `push`, which is
+`EncodeError::InvalidInput` when memory cannot hold it. `PdfPage::encode_with`
+holds no copy of the image under either compression: a JPEG is coded from
+the bitmap's own rows, and its bytes are those of the same page pushed in
+bands.
+
+### Outline: `OutlineEntry`, `PdfWriter::set_outline`
+
+`set_outline(entries)` replaces the document's outline and may be called at
+any time before `finish`. Each `OutlineEntry` is a `title`, the index
+`page` of the page it opens (from 0, in the order pages were written) and a
+`level` (0 the top level), in document order, a parent before its children.
+
+- The first entry is at the top level whatever its level; an entry whose
+  level is more than one past the previous entry's place is placed one
+  below that entry.
+- Top-level entries are shown; entries below them are closed.
+- An entry opens its page at the top left corner, the zoom unchanged.
+- An entry whose `page` is not below the number of pages written fails
+  `finish` with `EncodeError::OutlinePage { entry, page, pages }`, before
+  anything is written after the pages.
+- An empty list writes no outline. Depth, count and title length are
+  bounded by memory only.
+
+### Information: `PdfInfo`, `PdfWriter::set_info`
+
+`set_info(PdfInfo { title, producer })` sets the document information and
+may be called at any time before `finish`. Only the strings that are `Some`
+are written; with neither, the file has no information dictionary. There is
+no default producer.
+
+Titles and information strings are PDF text strings: a string of printable
+ASCII (U+0020 to U+007E) is a literal string with `(`, `)` and `\` escaped;
+any other is UTF-16BE in hexadecimal after a byte order mark, so line breaks
+and characters past U+FFFF read back exactly.
 
 ---
 

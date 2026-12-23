@@ -20,6 +20,7 @@ mod fax;
 mod interrupt;
 mod naming;
 mod ocr_prep;
+mod pdf_out;
 mod pool;
 mod print;
 mod progress;
@@ -246,14 +247,24 @@ fn main() -> ExitCode {
     } else {
         None
     };
-    let print_pages = print::PageSink::new();
-    let document = match (&fax, &spool) {
-        (Some(fax), _) => render::Document::Fax(fax),
-        (_, Some(spool)) => render::Document::Print(&print_pages, print::Sheet::of(spool)),
-        (None, None) => render::Document::None,
+    // The `--pdf` document: the print spool over a named file.
+    let mut pdf = if config.flags.pdf_output() {
+        match pdf_out::begin(&config) {
+            Ok(pdf) => Some(pdf),
+            Err(e) => return fail(format_args!("no PDF written: {e}")),
+        }
+    } else {
+        None
     };
-    // A fax document or print job is made whole or not at all: once a
-    // page has failed, the pages not yet started are skipped.
+    let spool_pages = print::PageSink::with_compression(config.flags.pdf_compression());
+    let document = match (&fax, &spool, &pdf) {
+        (Some(fax), _, _) => render::Document::Fax(fax),
+        (_, Some(spool), _) => render::Document::Spool(&spool_pages, print::Sheet::of(spool)),
+        (_, _, Some(_)) => render::Document::Spool(&spool_pages, print::Sheet::default()),
+        (None, None, None) => render::Document::None,
+    };
+    // A fax document, print job or PDF is made whole or not at all: once
+    // a page has failed, the pages not yet started are skipped.
     let whole_document = !matches!(document, render::Document::None);
     let document_failed = AtomicBool::new(false);
 
@@ -283,10 +294,14 @@ fn main() -> ExitCode {
         result.err().map(|e| (page_num, e))
     };
 
-    // Printed pages are appended to the spool in page order as they finish
-    // (see `print`); other pages render in one pass.
-    let (errors, spool_error) = spool.as_mut().map_or_else(
-        || {
+    // Pages of a print job or of the PDF are appended to the spool in page
+    // order as they finish (see `print`); other pages render in one pass.
+    let (errors, spool_error) = match (spool.as_mut(), pdf.as_mut()) {
+        (Some(spool), _) => spool.render_job(&spool_pages, &pages, &pool, render_one),
+        (None, Some(pdf)) => pdf
+            .spool()
+            .render_job(&spool_pages, &pages, &pool, render_one),
+        (None, None) => {
             // One page per rayon job: the default splitter hands the first
             // pages to one worker as an unsplit run, so slow pages at the
             // start of a document are not stolen by idle workers.
@@ -298,9 +313,8 @@ fn main() -> ExitCode {
                     .collect()
             });
             (errors, None)
-        },
-        |spool| spool.render_job(&print_pages, &pages, &pool, render_one),
-    );
+        }
+    };
 
     // The workers' GPU state is destroyed while the session, declared after
     // the pool and so dropped before it, still holds the device context.
@@ -326,6 +340,35 @@ fn main() -> ExitCode {
             return fail(format_args!("nothing printed: {e}"));
         }
         return ExitCode::SUCCESS;
+    }
+    if let Some(pdf) = pdf {
+        // Dropped on every return but the last, the document's temporary
+        // file is removed.
+        let pages_failed = !errors.is_empty();
+        let status = diagnostics::report_errors(errors, &config);
+        if interrupt::interrupted() {
+            return fail(format_args!(
+                "no PDF written: {}",
+                pdf_out::interrupted(pdf.path())
+            ));
+        }
+        if let Some(e) = spool_error {
+            return fail(format_args!(
+                "no PDF written: {}",
+                pdf_out::cannot_write(pdf.path(), e)
+            ));
+        }
+        if pages_failed {
+            note!(
+                "rrocket: no PDF written: pages of {} failed to render",
+                pdf.path().display()
+            );
+            return status;
+        }
+        return match pdf.complete(&session, &config) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(format_args!("no PDF written: {e}")),
+        };
     }
     if interrupt::interrupted() {
         let _ = diagnostics::report_errors(errors, &config);

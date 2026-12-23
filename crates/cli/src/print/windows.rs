@@ -1260,7 +1260,7 @@ mod tests {
         let pages: Vec<i32> = (1..=i32::try_from(total).unwrap()).collect();
         let render = |&page: &i32| {
             let number = page.unsigned_abs();
-            let document = Document::Print(&sink, sheet);
+            let document = Document::Spool(&sink, sheet);
             render::render_page(&session, number, total, &config, &spill, document)
                 .err()
                 .map(|e| (page, e))

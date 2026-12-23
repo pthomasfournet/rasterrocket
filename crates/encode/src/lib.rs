@@ -13,7 +13,18 @@
 //! | [`write_jpeg`] | JPEG (baseline or progressive) | `Gray8`, `Rgb8`, `Bgr8`, `Cmyk8` (Adobe YCCK) |
 //! | [`jpeg_gray`] | JPEG (baseline), to a byte vector | `Gray8` |
 //! | [`write_tiff`], [`TiffWriter`], [`TiffStream`] | TIFF (`BigTIFF` past 4 GiB), one or more pages | `Rgb8` and `Rgb16` (RGBA with an alpha plane), `Gray8`, `Gray16`, `Cmyk8`, `Cmyk16`, bilevel from `Gray8` |
-//! | [`PdfWriter`] | PDF of raster pages, one image each | `Rgb8`, `Gray8`, `Rgb16`, `Gray16` |
+//! | [`PdfWriter`] | PDF of raster pages, one image each, Flate or baseline JPEG ([`PdfCompression`]) | `Rgb8`, `Gray8`, `Rgb16`, `Gray16` (JPEG: `Rgb8`, `Gray8`) |
+//!
+//! # PDF documents
+//!
+//! A [`PdfWriter`] takes an outline (a list of [`OutlineEntry`], each a
+//! title, a page and a depth), and a title and a producer ([`PdfInfo`]),
+//! and writes no other information: no date, no identifier, no author.
+//! A page image is Flate-compressed or, at 8 bits, a baseline JPEG
+//! ([`PdfCompression`]), and its page is the image's size at its
+//! resolution or a size given in points ([`PdfPage::with_size_pts`]).  The same
+//! build of the library, given the same page images, options, outline and
+//! information, writes the same bytes.
 //!
 //! # ICC profiles
 //!
@@ -46,7 +57,8 @@
 //! and [`PdfPageEncoder`] take an image as bands of whole rows
 //! ([`RowImage`]), in order, so an image is never held whole: an image
 //! written in bands and the same image written as one band give the same
-//! bytes.
+//! bytes.  A JPEG page of a [`PdfPageEncoder`] is the exception: its 8-bit
+//! samples are held until the page is finished.
 //!
 //! # CMYK handling
 //!
@@ -72,7 +84,7 @@ pub(crate) mod tiff;
 pub use icc::IccProfile;
 pub use jpeg::{JpegOptions, jpeg_gray, write_jpeg};
 pub use pbm::write_pbm;
-pub use pdf::{PdfPage, PdfPageEncoder, PdfWriter};
+pub use pdf::{OutlineEntry, PdfCompression, PdfInfo, PdfPage, PdfPageEncoder, PdfWriter};
 pub use pgm::write_pgm;
 pub use png::{PngColor, PngWriter, write_png, write_png_bilevel};
 pub use pnm::{PnmKind, PnmWriter};
@@ -194,6 +206,16 @@ pub enum EncodeError {
     PngEncoder(::png::EncodingError),
     /// An internal error from the JPEG encoder.
     Jpeg(::jpeg_encoder::EncodingError),
+    /// Entry `entry` (from 0) of a PDF's outline opens page `page` (from
+    /// 0) of a document of `pages` pages.
+    OutlinePage {
+        /// The entry's index in the outline.
+        entry: usize,
+        /// The index of the page it opens.
+        page: usize,
+        /// The number of pages written.
+        pages: usize,
+    },
 }
 
 impl std::fmt::Display for EncodeError {
@@ -204,6 +226,10 @@ impl std::fmt::Display for EncodeError {
             Self::InvalidInput(m) => write!(f, "cannot encode: {m}"),
             Self::PngEncoder(e) => write!(f, "PNG encoder error: {e}"),
             Self::Jpeg(e) => write!(f, "JPEG encoder error: {e}"),
+            Self::OutlinePage { entry, page, pages } => write!(
+                f,
+                "outline entry {entry} opens page {page} of a document of {pages} pages"
+            ),
         }
     }
 }
@@ -214,7 +240,7 @@ impl std::error::Error for EncodeError {
             Self::Io(e) => Some(e),
             Self::PngEncoder(e) => Some(e),
             Self::Jpeg(e) => Some(e),
-            Self::UnsupportedMode(_) | Self::InvalidInput(_) => None,
+            Self::UnsupportedMode(_) | Self::InvalidInput(_) | Self::OutlinePage { .. } => None,
         }
     }
 }

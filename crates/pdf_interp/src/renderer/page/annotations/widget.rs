@@ -21,7 +21,7 @@ use super::content::{
     self, circle, colour_op, n, number, numbers, rectangle, resolve_array, string, text_or_stream,
 };
 use super::rich::{self, Base};
-use super::text::{CHECK_FONT, DefaultAppearance, decode_text_string, plain_text};
+use super::text::{CHECK_FONT, DefaultAppearance, plain_text};
 use super::typeset::{
     AUTO_MULTILINE_SIZE, LEADING, Style, TextBlock, Typesetter, aligned_x, hex, right_to_left,
     show_line, visual_chars, write_block, write_single_line,
@@ -168,9 +168,9 @@ impl Field {
             rich: (kind == Kind::Text)
                 .then(|| text_or_stream(doc, inherited(b"RV").as_ref()))
                 .flatten()
-                .map(|rv| decode_text_string(&rv)),
+                .map(|rv| pdf::text_string::decode(&rv)),
             default_style: text_or_stream(doc, inherited(b"DS").as_ref())
-                .map(|ds| decode_text_string(&ds)),
+                .map(|ds| pdf::text_string::decode(&ds)),
             value,
             da,
             quadding: DictView::new(doc, annot)
@@ -275,7 +275,7 @@ pub(super) fn content(
         }
         Kind::Button if field.flags & PUSH_BUTTON != 0 => {
             if let Some(caption) = &field.caption {
-                let text = decode_text_string(caption);
+                let text = pdf::text_string::decode(caption);
                 single_line(&mut s, field, 1, text_area, &text, ts);
             }
         }
@@ -361,7 +361,7 @@ fn display_text(doc: &Document, field: &Field) -> String {
         .iter()
         .find(|(export, _)| *export == raw)
         .map_or(raw, |(_, display)| display.clone());
-    decode_text_string(&raw)
+    pdf::text_string::decode(&raw)
 }
 
 /// `text` cut to the first `/MaxLen` characters of a text field whose
@@ -526,7 +526,7 @@ fn list(s: &mut String, field: &Field, area: [f64; 4], ts: &mut dyn Typesetter) 
                 n(row)
             );
         }
-        let text = decode_text_string(display);
+        let text = pdf::text_string::decode(display);
         let x = aligned_x(field.quadding, area, ts.width(font, &text) * size);
         show_line(s, ts, &field.da, font, size, (x, top - size), &text);
         top -= row;

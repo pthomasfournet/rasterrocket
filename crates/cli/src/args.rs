@@ -9,6 +9,7 @@ use clap::Parser;
 use pdf_raster::{BackendPolicy, PageBox, RenderPurpose, RenderRegion, Rotation, SessionConfig};
 
 mod config;
+mod pdf_flags;
 
 pub(crate) use config::Config;
 
@@ -81,8 +82,9 @@ pub(crate) struct Args {
     #[arg(required_unless_present = "list_printers")]
     input: Option<PathBuf>,
 
-    /// Output filename prefix (page number and extension are appended).
-    /// Not given with --print, which writes no files.
+    /// Output filename prefix (page number and extension are appended);
+    /// with --pdf, the name of the PDF.  Not given with --print, which
+    /// writes no files.
     #[arg(required_unless_present_any = ["print", "printer", "print_file", "list_printers"])]
     output_prefix: Option<OsString>,
 
@@ -256,7 +258,8 @@ pub(crate) struct Args {
     /// 16-bit pages are rendered at 16 bits per sample (shadings, soft
     /// masks and colour conversions keep their levels) and written as
     /// 16-bit PPM and PGM (maxval 65535), PNG and TIFF, or into the
-    /// --print spool; not with --mono, --dither, --fax or --jpeg.
+    /// --pdf file or the --print spool; not with --mono, --dither, --fax,
+    /// --jpeg or --pdf-jpeg.
     #[arg(long = "depth", value_name = "BITS", value_enum, default_value = "8")]
     pub depth: DepthArg,
 
@@ -265,8 +268,9 @@ pub(crate) struct Args {
     mono: bool,
 
     /// Convert every page to the ICC profile FILE once composited and tag
-    /// the output with it (PNG iCCP, TIFF tag 34675, JPEG APP2, the
-    /// --print spool's page images; PPM and PGM cannot carry it).  An
+    /// the output with it (PNG iCCP, TIFF tag 34675, JPEG APP2, the page
+    /// images of the --pdf file and the --print spool; PPM and PGM cannot
+    /// carry it).  An
     /// RGB, gray or CMYK output, display or colour-space profile; a gray
     /// one writes gray pages, a CMYK one takes --cmyk or --jpegcmyk and
     /// separates the colours that are not CMYK already.  Not with --mono,
@@ -394,6 +398,45 @@ pub(crate) struct Args {
         default_missing_value = "always"
     )]
     invert: Option<InvertWhen>,
+
+    /// Write the pages as one PDF of page images, `OUTPUT_PREFIX` with
+    /// `.pdf` appended unless it ends in it, instead of a file per page:
+    /// each page a single image at the resolution flags, colour, or gray
+    /// with --gray, of 8 or 16 bits, tagged with --output-profile.  A page
+    /// written whole takes the source page's size.  The document's outline
+    /// is copied unless --no-outline; nothing else of the source is.  The
+    /// same input and flags write the same bytes.  Not with --print, --fax,
+    /// comic input, --mono, --dither, --png, --jpeg, --jpegcmyk, --tiff,
+    /// --cmyk, --transparent, --singlefile, --ram / --ram-path, --sep,
+    /// --forcenum, --scale-to, --scale-to-x or --scale-to-y.
+    #[arg(long)]
+    pdf: bool,
+
+    /// With --pdf, store the page images as JPEG of QUALITY (1–100,
+    /// default 75) instead of lossless Flate.  8-bit pages only.
+    #[arg(
+        long = "pdf-jpeg",
+        value_name = "QUALITY",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "75",
+        value_parser = clap::value_parser!(u8).range(1..=100)
+    )]
+    pdf_jpeg: Option<u8>,
+
+    /// With --pdf, the document's title.  Default: none; the source's is
+    /// not copied.
+    #[arg(long = "pdf-title", value_name = "TEXT")]
+    pdf_title: Option<String>,
+
+    /// With --pdf, the name of the producer recorded in the document.
+    /// Default: none.
+    #[arg(long = "pdf-producer", value_name = "TEXT")]
+    pdf_producer: Option<String>,
+
+    /// With --pdf, do not copy the document's outline.
+    #[arg(long = "no-outline")]
+    no_outline: bool,
 
     /// Print the pages through the system's print service, colour, or
     /// gray with --gray and --mono.  On Linux and macOS CUPS's `lp` takes
@@ -581,8 +624,8 @@ pub(crate) struct Args {
     /// The most memory a band of a page holds while it renders, in MiB
     /// (default 64; 1 to 65536).  A page larger than one band renders in
     /// horizontal bands written to the output as each completes, so memory
-    /// holds one band per worker thread, not the page; PPM, PNG, TIFF and
-    /// --print output stream.  JPEG output, --fax, --invert auto, --deskew,
+    /// holds one band per worker thread, not the page; PPM, PNG, TIFF,
+    /// --pdf and --print output stream.  JPEG output, --fax, --invert auto, --deskew,
     /// --clean-borders, --clean-background, --threshold sauvola and the
     /// camera stages need the whole page and render it in one band.  Under
     /// --gpu-pages such a page is offered to the device whole first, and
@@ -1067,6 +1110,7 @@ impl Args {
     /// Returns `Err` with a human-readable message naming the alternative.
     /// Call this once at startup, before any page is rendered.
     pub(crate) fn validate_format_flags(&self) -> Result<(), String> {
+        self.validate_pdf_flags()?;
         self.validate_depth_flags()?;
         self.validate_cmyk_flags()?;
         self.validate_output_profile_flags()?;
@@ -1342,6 +1386,12 @@ impl Args {
                 return Err(format!(
                     "--output-profile {shown} is a CMYK profile and --proof shows the press on a \
                      display: give an RGB or gray display profile, or drop it for sRGB"
+                ));
+            }
+            pdf_raster::OutputSpace::Cmyk if self.pdf_output() => {
+                return Err(format!(
+                    "--output-profile {shown} is a CMYK profile and --pdf holds RGB or gray \
+                     pages: give an RGB or gray output profile, or drop it for sRGB"
                 ));
             }
             pdf_raster::OutputSpace::Cmyk if !self.cmyk() => {

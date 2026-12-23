@@ -176,3 +176,14 @@ fn a_profile_of_another_colour_space_is_refused() {
     let page = PdfPage::encode(RowImage::Rgb(&rgb()), (72.0, 72.0)).unwrap();
     assert!(refused(pdf.write_page(&page)));
 }
+
+#[test]
+fn a_pdf_takes_no_cmyk_profile() {
+    let cmyk = profile(*b"CMYK", (2, 0), 200);
+    let mut out = Vec::new();
+    assert!(matches!(
+        PdfWriter::new(&mut out, SampleDepth::Eight, Some(&cmyk)),
+        Err(EncodeError::InvalidInput(_))
+    ));
+    assert!(out.is_empty(), "nothing is written");
+}

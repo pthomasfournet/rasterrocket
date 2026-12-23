@@ -12,7 +12,7 @@ use pdf::{Dictionary, Document};
 use raster::types::BlendMode;
 
 use super::content::{inset, rectangle, string};
-use super::text::{DefaultAppearance, decode_text_string, markup_text};
+use super::text::{DefaultAppearance, markup_text};
 use super::typeset::{TextBlock, Typesetter};
 use super::{IDENTITY, Synthesized};
 use crate::resources::DictView;
@@ -49,7 +49,7 @@ pub(super) fn appearance(
     let contents = parent.map_or_default(|p| markup_text(doc, p));
     let title = parent
         .and_then(|p| string(doc, p.get(b"T")))
-        .map_or_default(|t| decode_text_string(&t));
+        .map_or_default(|t| pdf::text_string::decode(&t));
     let text = match (title.is_empty(), contents.is_empty()) {
         (false, false) => format!("{title}\n{contents}"),
         (false, true) => title,

@@ -14,10 +14,10 @@ use raster::Bitmap;
 
 use crate::EncodeError;
 use crate::icc::{self, IccProfile};
-use crate::rows::RowLayout;
+use crate::rows::{RowImage, RowLayout};
 
 use jpeg_encoder::{
-    ColorType, Encoder, ImageBuffer, JpegColorType, PixelDensity, PixelDensityUnit,
+    ColorType, Encoder, ImageBuffer, JpegColorType, PixelDensity, PixelDensityUnit, rgb_to_ycbcr,
 };
 
 /// How [`write_jpeg`] encodes.
@@ -102,17 +102,9 @@ pub fn write_jpeg<P: Pixel<Sample = u8>, W: Write>(
 
     icc::check(icc, layout)?;
     let density = dpi.map(jfif_density).transpose()?;
-    let mut encoder = Encoder::new(&mut out, options.quality.clamp(1, 100));
-    if let Some(density) = density {
-        encoder.set_density(density);
-    }
-    if let Some(icc) = icc {
-        encoder.add_icc_profile(icc.bytes())?;
-    }
-    encoder.set_progressive(options.progressive);
-    encoder.set_optimized_huffman_tables(options.optimize);
+    let encoder = encoder(&mut out, options, density, icc)?;
     if color == ColorType::Luma {
-        encoder.encode_image(GrayRows {
+        encoder.encode_image(BitmapRows {
             bitmap,
             width,
             height,
@@ -124,17 +116,107 @@ pub fn write_jpeg<P: Pixel<Sample = u8>, W: Write>(
     Ok(())
 }
 
-/// The rows of a gray bitmap, handed to the encoder a row at a time from
-/// the bitmap itself.
-struct GrayRows<'a, P: Pixel<Sample = u8>> {
+/// A JPEG encoder writing to `out`: every JPEG of this crate is made by
+/// one.
+///
+/// The JFIF header holds `density` when given and otherwise the pixel
+/// aspect ratio 1:1 without a unit; `icc` is written as `APP2` segments.
+/// The quality is clamped to `1..=100`.  The chroma of a YCbCr or YCCK
+/// image is halved in both directions below quality 90 and kept whole
+/// from 90.
+fn encoder<W: Write>(
+    out: W,
+    options: JpegOptions,
+    density: Option<PixelDensity>,
+    icc: Option<&IccProfile>,
+) -> Result<Encoder<W>, EncodeError> {
+    let mut encoder = Encoder::new(out, options.quality.clamp(1, 100));
+    if let Some(density) = density {
+        encoder.set_density(density);
+    }
+    if let Some(icc) = icc {
+        encoder.add_icc_profile(icc.bytes())?;
+    }
+    encoder.set_progressive(options.progressive);
+    encoder.set_optimized_huffman_tables(options.optimize);
+    Ok(encoder)
+}
+
+/// Encode `samples`, the unpadded rows of a `width × height` image of
+/// `color`, as a JPEG of `options` into `out`, its header and chroma
+/// those of [`encoder`], without a density or a profile.
+///
+/// # Errors
+///
+/// [`EncodeError::Io`] on a write failure; [`EncodeError::Jpeg`] on
+/// another encoder failure.
+pub(crate) fn encode_samples<W: Write>(
+    samples: &[u8],
+    (width, height): (u16, u16),
+    color: ColorType,
+    options: JpegOptions,
+    out: W,
+) -> Result<(), EncodeError> {
+    encoder(out, options, None, None)?.encode(samples, width, height, color)?;
+    Ok(())
+}
+
+/// Encode `image`, a whole 8-bit RGB or gray image of `width × height`
+/// pixels, as [`encode_samples`] encodes its unpadded rows, byte for byte,
+/// its rows read from the bitmap itself.
+///
+/// # Errors
+///
+/// As [`encode_samples`]; [`EncodeError::InvalidInput`] for an image of
+/// another kind.
+pub(crate) fn encode_rows<W: Write>(
+    image: RowImage<'_>,
+    (width, height): (u16, u16),
+    options: JpegOptions,
+    out: W,
+) -> Result<(), EncodeError> {
+    let encoder = encoder(out, options, None, None)?;
+    match image {
+        RowImage::Rgb(bitmap) => encoder.encode_image(BitmapRows {
+            bitmap,
+            width,
+            height,
+        })?,
+        RowImage::Gray(bitmap) | RowImage::Bilevel(bitmap) => encoder.encode_image(BitmapRows {
+            bitmap,
+            width,
+            height,
+        })?,
+        RowImage::Rgb16(_) | RowImage::Gray16(_) | RowImage::Cmyk(_) | RowImage::Cmyk16(_) => {
+            return Err(EncodeError::InvalidInput(
+                "a JPEG coded from an image's rows is 8-bit RGB or gray",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The rows of an RGB (`Rgb8`) or gray bitmap, handed to the encoder a row
+/// at a time from the bitmap itself: the live `width` pixels of each row,
+/// an RGB row converted to YCbCr as the encoder converts RGB samples.
+struct BitmapRows<'a, P: Pixel<Sample = u8>> {
     bitmap: &'a Bitmap<P>,
     width: u16,
     height: u16,
 }
 
-impl<P: Pixel<Sample = u8>> ImageBuffer for GrayRows<'_, P> {
+impl<P: Pixel<Sample = u8>> BitmapRows<'_, P> {
+    /// Whether the rows are RGB; else they are gray.
+    const RGB: bool = matches!(P::MODE, PixelMode::Rgb8);
+}
+
+impl<P: Pixel<Sample = u8>> ImageBuffer for BitmapRows<'_, P> {
     fn get_jpeg_color_type(&self) -> JpegColorType {
-        JpegColorType::Luma
+        if Self::RGB {
+            JpegColorType::Ycbcr
+        } else {
+            JpegColorType::Luma
+        }
     }
 
     fn width(&self) -> u16 {
@@ -146,8 +228,24 @@ impl<P: Pixel<Sample = u8>> ImageBuffer for GrayRows<'_, P> {
     }
 
     fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
+        /// Pixels converted at a time, into arrays the compiler vectorises.
+        const CHUNK: usize = 16;
         let row = self.bitmap.row_bytes(u32::from(y));
-        buffers[0].extend_from_slice(&row[..usize::from(self.width)]);
+        let width = usize::from(self.width);
+        if !Self::RGB {
+            buffers[0].extend_from_slice(&row[..width]);
+            return;
+        }
+        let [luma, cb, cr, _] = buffers;
+        for pixels in row[..width * 3].as_chunks::<3>().0.chunks(CHUNK) {
+            let mut converted = [[0u8; CHUNK]; 3];
+            for (i, &[r, g, b]) in pixels.iter().enumerate() {
+                (converted[0][i], converted[1][i], converted[2][i]) = rgb_to_ycbcr(r, g, b);
+            }
+            luma.extend_from_slice(&converted[0][..pixels.len()]);
+            cb.extend_from_slice(&converted[1][..pixels.len()]);
+            cr.extend_from_slice(&converted[2][..pixels.len()]);
+        }
     }
 }
 
@@ -225,6 +323,63 @@ mod tests {
         let mut out = Vec::new();
         write_jpeg(bmp, options, None, &mut out, None).expect("encodes");
         out
+    }
+
+    /// A JPEG coded from a bitmap's rows is, byte for byte, the one coded
+    /// from its unpadded samples: at widths on both sides of the encoder's
+    /// vector widths, with stride padding, with and without halved chroma.
+    #[test]
+    fn rows_and_samples_code_the_same_jpeg() {
+        for (w, h) in [(1, 1), (7, 3), (16, 16), (33, 9), (67, 21)] {
+            let (width, height) = (u16::try_from(w).unwrap(), u16::try_from(h).unwrap());
+            let mut rgb: Bitmap<Rgb8> = Bitmap::new(w, h, 4, false);
+            let mut gray: Bitmap<Gray8> = Bitmap::new(w, h, 4, false);
+            for y in 0..h {
+                for (i, v) in rgb.row_bytes_mut(y).iter_mut().enumerate() {
+                    *v = (i * 37 + y as usize * 101).to_le_bytes()[0];
+                }
+                for (i, v) in gray.row_bytes_mut(y).iter_mut().enumerate() {
+                    *v = (i * 13 + y as usize * 59).to_le_bytes()[0];
+                }
+            }
+            for quality in [60, 95] {
+                let options = JpegOptions {
+                    quality,
+                    ..JpegOptions::default()
+                };
+                let (image, color, samples) =
+                    (RowImage::Rgb(&rgb), ColorType::Rgb, crate::live_bytes(&rgb));
+                let (mut rows, mut flat) = (Vec::new(), Vec::new());
+                encode_rows(image, (width, height), options, &mut rows).unwrap();
+                encode_samples(&samples, (width, height), color, options, &mut flat).unwrap();
+                assert_eq!(rows, flat, "RGB {w}x{h} at quality {quality}");
+
+                let samples = crate::live_bytes(&gray);
+                for image in [RowImage::Gray(&gray), RowImage::Bilevel(&gray)] {
+                    let (mut rows, mut flat) = (Vec::new(), Vec::new());
+                    encode_rows(image, (width, height), options, &mut rows).unwrap();
+                    encode_samples(
+                        &samples,
+                        (width, height),
+                        ColorType::Luma,
+                        options,
+                        &mut flat,
+                    )
+                    .unwrap();
+                    assert_eq!(rows, flat, "gray {w}x{h} at quality {quality}");
+                }
+            }
+        }
+        let cmyk: Bitmap<color::Cmyk8> = Bitmap::new(2, 2, 1, false);
+        assert!(matches!(
+            encode_rows(
+                RowImage::Cmyk(&cmyk),
+                (2, 2),
+                JpegOptions::default(),
+                Vec::new()
+            ),
+            Err(EncodeError::InvalidInput(_))
+        ));
     }
 
     #[test]

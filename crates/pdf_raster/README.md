@@ -57,6 +57,12 @@ for (page_num, result) in raster_pdf(Path::new("scan.pdf"), &opts) {
   with `gray_alpha`, gray and alpha pages (`PixelFormat::GrayAlpha8` /
   `GrayAlpha16`, `render_page_gray_alpha`).
 - `encode_for_gcv`: a size-fitted grayscale JPEG for Google Cloud Vision.
+- `pdf_to_image_pdf` / `pdf_file_to_image_pdf`: a PDF as a PDF of page
+  images, one image per page at the source page's size, gray or RGB, Flate
+  or JPEG, with the source's outline (`RasterSession::outline`,
+  `outline_entries`) and a title and producer of the caller's; nothing else
+  of the source is carried over, the output is byte-identical from run to
+  run at any thread count, and memory is bounded by a window of pages.
 - Encrypted documents are decrypted in process when `decrypt_authorized` is set.
 - `overprint` (off by default) simulates overprint and spot inks on pages
   that set it; see the [API reference](../../docs/api-reference.md#sessionconfig).

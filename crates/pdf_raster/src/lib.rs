@@ -121,8 +121,11 @@ pub(crate) mod gcv;
 pub(crate) mod gpu_init;
 mod gray;
 mod hold;
+mod image_pdf;
 mod open;
 pub mod ordered;
+mod outline;
+mod outline_entries;
 mod output;
 pub(crate) mod page;
 mod page_buffer;
@@ -207,14 +210,21 @@ pub use config::{
 };
 #[cfg(device_pages)]
 pub use device_pages::DevicePageCounts;
+pub use encode::{OutlineEntry, PdfCompression, PdfInfo};
 pub use error::{BudgetExceeded, RasterError};
 pub use gcv::{GcvBudget, GcvError, GcvImage, encode_for_gcv};
 pub use gray::{rgb_into_gray, rgb_to_gray, rgb16_into_gray16, rgb16_to_gray16};
 pub use hold::DeviceHold;
+pub use image_pdf::{
+    ImagePdfColor, ImagePdfError, ImagePdfOptions, ImagePdfReport, pdf_file_to_image_pdf,
+    pdf_to_image_pdf,
+};
 pub use open::{
     RasterSession, open_session, open_session_from_bytes, open_session_from_reader,
     open_session_from_shared, prescan_session,
 };
+pub use outline::OutlineItem;
+pub use outline_entries::outline_entries;
 pub use page::{
     CanvasLayout, DEFAULT_BAND_BYTES, DEFAULT_MAX_PAGE_BYTES, MAX_PX_SIDE,
     gray8_into_rendered_page, gray8_to_rendered_page, gray16_into_rendered_page,

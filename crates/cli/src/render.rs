@@ -90,8 +90,9 @@ pub(crate) enum Document<'a> {
     None,
     /// A page of the fax document.
     Fax(&'a FaxDocument),
-    /// A page of the print job, on the printer's sheet.
-    Print(&'a PageSink, Sheet),
+    /// A page of the spool: of the print job, on the printer's sheet, or
+    /// of the `--pdf` document, on no sheet.
+    Spool(&'a PageSink, Sheet),
 }
 
 /// Render one page and write it to the appropriate output file.
@@ -126,13 +127,13 @@ pub(crate) fn render_page(
     let dims = (geom.width_pts, geom.height_pts);
     let fax_layout = match document {
         Document::Fax(_) => Some(fax::layout(dims, config.y_dpi())),
-        Document::None | Document::Print(..) => None,
+        Document::None | Document::Spool(..) => None,
     };
     // The scales are set once the page's resolution is known, which under
     // `--print` depends on the canvas the other parameters choose.
     let mut params = config.render_params(effective_policy);
     let dpi = match document {
-        Document::Print(_, sheet) if config.print_dpi_per_page() => {
+        Document::Spool(_, sheet) if config.print_dpi_per_page() => {
             config.print_page_dpi(dims, sheet, session.canvas_layout(page_num, &params)?)
         }
         _ => config.dpi(),
@@ -150,6 +151,9 @@ pub(crate) fn render_page(
     let size = params
         .region
         .map_or_else(|| geom.size_px(scale_x, scale_y), |r| (r.width, r.height));
+    // A page of the `--pdf` document that is a whole page of the source
+    // takes its size; any other is measured by its pixels.
+    let size_pts = config.flags.pdf_whole_pages().then_some(dims);
     match (BandOutput::of(config), document) {
         (Some(BandOutput::File(format)), Document::None) => {
             return bands::write_page_banded(
@@ -161,8 +165,16 @@ pub(crate) fn render_page(
                 size,
             );
         }
-        (Some(BandOutput::Print), Document::Print(sink, _)) => {
-            return bands::print_page_banded(session, page_num, config, sink, &params, (size, dpi));
+        (Some(BandOutput::Spool), Document::Spool(sink, _)) => {
+            return bands::spool_page_banded(
+                session,
+                page_num,
+                config,
+                sink,
+                &params,
+                (size, dpi),
+                size_pts,
+            );
         }
         _ => {}
     }
@@ -187,7 +199,11 @@ pub(crate) fn render_page(
             document,
             turn: layout.turn,
         },
-        (Document::Print(pages, _), _) => Sink::Print { pages, dpi },
+        (Document::Spool(pages, _), _) => Sink::Spool {
+            pages,
+            dpi,
+            size_pts,
+        },
         _ => Sink::Files {
             spill,
             format: config.output_format(),
@@ -258,10 +274,13 @@ pub(crate) enum Sink<'a> {
         document: &'a FaxDocument,
         turn: bool,
     },
-    /// A page of the print job, rendered at `dpi`.
-    Print {
+    /// A page of the spool, the print job or the `--pdf` document,
+    /// rendered at `dpi`, of `size_pts` when given and of its pixels at
+    /// `dpi` otherwise.
+    Spool {
         pages: &'a PageSink,
         dpi: (f64, f64),
+        size_pts: Option<(f64, f64)>,
     },
 }
 
@@ -271,7 +290,7 @@ pub(crate) enum Sink<'a> {
 /// [`ocr_prep::prepare`]) and the tone operations (see [`tone::prepare`]),
 /// then hand each resulting page, one or the `a`/`b` halves of a split
 /// spread, to `sink`: a file each (see [`output_path_with_prefix`]), the
-/// fax document or the print job.
+/// fax document or the spool.
 ///
 /// Shared by the PDF render path and the comic-archive path.
 pub(crate) fn write_cleaned(
@@ -296,8 +315,12 @@ pub(crate) fn write_cleaned(
                 document.add(page_num, page, turn)?;
                 continue;
             }
-            Sink::Print { pages, dpi } => {
-                pages.add((page_num, half), &page, dpi)?;
+            Sink::Spool {
+                pages,
+                dpi,
+                size_pts,
+            } => {
+                pages.add((page_num, half), &page, dpi, size_pts)?;
                 continue;
             }
         };
@@ -349,13 +372,14 @@ impl<K: Ord + Copy, P> PageCollector<K, P> {
         Self::in_key_order(std::mem::take(&mut *lock(&self.pages)))
     }
 
-    /// The pages held under keys up to `last` inclusive, in key order,
-    /// leaving the others held.
-    pub(crate) fn take_through(&self, last: K) -> Vec<P> {
-        let taken = lock(&self.pages)
+    /// The pages held under keys up to `last` inclusive, each with its
+    /// key, in key order, leaving the others held.
+    pub(crate) fn take_through(&self, last: K) -> Vec<(K, P)> {
+        let mut taken: Vec<(K, P)> = lock(&self.pages)
             .extract_if(.., |(key, _)| *key <= last)
             .collect();
-        Self::in_key_order(taken)
+        taken.sort_unstable_by_key(|&(key, _)| key);
+        taken
     }
 
     /// How many pages are held.
@@ -376,6 +400,25 @@ impl<K: Ord + Copy, P> PageCollector<K, P> {
 /// writes bypasses the buffer.
 pub(crate) const OUTPUT_BUFFER_BYTES: usize = encode::PACKED_WRITE_BYTES;
 
+/// The message for the output file `path` that could not be created, for
+/// `error`.
+pub(crate) fn cannot_create(path: &Path, error: &std::io::Error) -> String {
+    format!("cannot create {}: {error}", path.display())
+}
+
+/// Check that a file may take the name `path`: no file bears it, or the
+/// one that does can be opened for writing.
+///
+/// # Errors
+///
+/// The error of opening the existing `path` for writing.
+pub(crate) fn check_replaceable(path: &Path) -> std::io::Result<()> {
+    match fs::OpenOptions::new().write(true).open(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Write the output file `out_path`: create `<out_path>.part`, fill it
 /// through an [`OUTPUT_BUFFER_BYTES`] write buffer with `encode`, which
 /// returns the buffer once the file is complete, and rename it to
@@ -394,16 +437,9 @@ pub(crate) fn write_output(
     out_path: &Path,
     encode: impl FnOnce(BufWriter<File>) -> Result<BufWriter<File>, RenderError>,
 ) -> Result<u64, RenderError> {
-    let cannot_create = |e: std::io::Error| {
-        std::io::Error::new(
-            e.kind(),
-            format!("cannot create {}: {e}", out_path.display()),
-        )
-    };
-    match fs::OpenOptions::new().write(true).open(out_path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(cannot_create(e).into()),
-        _ => {}
-    }
+    let cannot_create =
+        |e: std::io::Error| std::io::Error::new(e.kind(), cannot_create(out_path, &e));
+    check_replaceable(out_path).map_err(cannot_create)?;
     let mut part = out_path.as_os_str().to_os_string();
     part.push(".part");
     let part = PathBuf::from(part);
@@ -492,7 +528,33 @@ mod tests {
     use std::io::Write as _;
     use std::path::Path;
 
-    use super::{RenderError, write_output};
+    use super::{RenderError, check_replaceable, write_output};
+
+    /// A name no file bears, or whose file can be written, may be taken;
+    /// a file that cannot be written is left as it was, the refusal
+    /// naming it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_written_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out-1.ppm");
+        assert!(check_replaceable(&path).is_ok(), "no such file");
+        fs::write(&path, b"earlier run").unwrap();
+        assert!(check_replaceable(&path).is_ok(), "a writable file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        if fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            // This user may write any file.
+            return;
+        }
+        assert!(check_replaceable(&path).is_err());
+        let error = write_output(&path, Ok).unwrap_err().to_string();
+        let named = format!("cannot create {}: ", path.display());
+        assert!(error.contains(&named), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), b"earlier run");
+        assert!(!fs::exists(dir.path().join("out-1.ppm.part")).unwrap());
+    }
 
     /// A complete file appears under its name, replacing an earlier one,
     /// and an incomplete one under neither its name nor the `.part` name.

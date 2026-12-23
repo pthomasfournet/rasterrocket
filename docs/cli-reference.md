@@ -2,6 +2,7 @@
 
 ```
 rrocket [OPTIONS] <INPUT> <OUTPUT_PREFIX>
+rrocket --pdf [OPTIONS] <INPUT> <OUTPUT>
 rrocket --print [OPTIONS] <INPUT>
 rrocket --printer NAME [--print-file PATH] [OPTIONS] <INPUT>
 rrocket --list-printers
@@ -23,6 +24,7 @@ the CropBox, not the MediaBox, is rendered by default).
   `--decrypt-owned`, since no terminal is left to prompt on. A path that
   begins with `-` must follow a literal `--` (or be written `./-name.pdf`) so
   it is not read as an option.
+- `<OUTPUT>` — with `--pdf`, the name of the PDF written; see [PDF output](#pdf-output).
 - `<OUTPUT_PREFIX>` — output filename prefix. The page number and extension are appended automatically, the number zero-padded to the width of the document's page count (prefix `out` → `out-1.ppm` … `out-9.ppm` for a 9-page document, `out-01.ppm` … `out-12.ppm` for a 12-page one). A bare prefix such as `out` writes to a temporary directory in RAM, not the current directory; see [Output destination](#output-destination-ram-backed-by-default). The input, the prefix, `--ram-path`, `--output-profile` and `--print-file` are taken as the system gives them, so a name that is not valid UTF-8 is used byte for byte.
 
 **Comic archives:** pages are the archive's image entries, ordered by a
@@ -150,7 +152,7 @@ the run exits with status 1. Raise `--max-page-mib` for a genuinely large page
 horizontal bands of whole rows, each written to the output as it completes,
 so memory holds a band per render thread rather than the page: a 44 × 120 in
 roll at 360 dpi (15 840 × 43 200 px, 2 GB of RGB) prints or writes in well
-under 1 GB. PPM, PNG, TIFF and `--print` output stream this way, and the file
+under 1 GB. PPM, PNG, TIFF, `--pdf` and `--print` output stream this way, and the file
 is byte for byte the one a single band writes. JPEG output, `--fax`,
 `--invert=auto`, the camera stages, `--deskew`, `--clean-borders`,
 `--clean-background` and `--threshold sauvola` need the whole page and render
@@ -205,7 +207,7 @@ demand. None of these bounds fails the page; the rest of the page renders:
 | `--jpegcmyk` | `.jpg` | CMYK JPEG: `--jpeg --cmyk`. |
 | `--cmyk` | | Render CMYK pages (see [CMYK output](#cmyk-output)) and write them as CMYK TIFF (with `--tiff`) or CMYK JPEG (with `--jpeg`). |
 | `--tiff` | `.tif` | Baseline TIFF, one file per page: RGB (RGBA with `--transparent`), gray with `--gray` (gray and alpha, two samples, with `--transparent`), or 1 bit per pixel with `--mono` (`WhiteIsZero`, the fax interpretation). The resolution tags carry `-r` / `--rx` / `--ry`. |
-| `--depth 8\|16` | | Bits per sample of the rendered pages, default `8`. `--depth 16` renders at 16 bits per channel throughout: colour conversions, shadings (evaluated straight to 16 bits), soft masks, transparency groups, blend modes, overprint simulation and images of more than 8 bits keep their levels, so smooth gradients do not band at 256 levels. Written as 16-bit PPM/PGM (maxval 65535, big-endian), PNG (bit depth 16), TIFF (`BitsPerSample` 16) or, with `--print`, a PDF 1.5 spool of `/BitsPerComponent 16` images (refused with `--print` on Windows, whose GDI print bitmaps are 8-bit). Combines with `--gray`, `--transparent`, `--invert`, `--overprint`, `--gpu-pages` (the device composites at 16 bits, byte-identical to the CPU) and the band and size flags; a 16-bit page costs twice the memory (see [Size limits](#size-limits)). Combines with `--cmyk --tiff` for 16-bit CMYK TIFF, with the camera-capture flags (`--crop`, `--rectify`, `--split-spreads`, `--dewarp`; measured on the page's 8-bit levels, resampled at 16 bits) and with comic-archive input, whose images of more than 8 bits a sample keep their levels. Refused at startup with `--mono`, `--dither`, `--fax`, `--jpeg`/`--jpegopt`/`--jpegcmyk` ("--depth 16 is refused with --mono: it writes 1-bit pages; use --gray for 16-bit gray"), exit status 1. GPU decode and conversion paths return the CPU's samples; under `--backend cuda` nvJPEG2000 decodes a JPEG 2000 image, of 8 bits a component or of 9 to 16, only under the reversible 5-3 wavelet, and one under the irreversible 9-7 wavelet decodes on the CPU (logged once). |
+| `--depth 8\|16` | | Bits per sample of the rendered pages, default `8`. `--depth 16` renders at 16 bits per channel throughout: colour conversions, shadings (evaluated straight to 16 bits), soft masks, transparency groups, blend modes, overprint simulation and images of more than 8 bits keep their levels, so smooth gradients do not band at 256 levels. Written as 16-bit PPM/PGM (maxval 65535, big-endian), PNG (bit depth 16), TIFF (`BitsPerSample` 16) or, with `--pdf` or `--print`, a PDF 1.5 file of `/BitsPerComponent 16` images (refused with `--print` on Windows, whose GDI print bitmaps are 8-bit; `--pdf` takes it on every platform). Combines with `--gray`, `--transparent`, `--invert`, `--overprint`, `--gpu-pages` (the device composites at 16 bits, byte-identical to the CPU) and the band and size flags; a 16-bit page costs twice the memory (see [Size limits](#size-limits)). Combines with `--cmyk --tiff` for 16-bit CMYK TIFF, with the camera-capture flags (`--crop`, `--rectify`, `--split-spreads`, `--dewarp`; measured on the page's 8-bit levels, resampled at 16 bits) and with comic-archive input, whose images of more than 8 bits a sample keep their levels. Refused at startup with `--mono`, `--dither`, `--fax`, `--jpeg`/`--jpegopt`/`--jpegcmyk` ("--depth 16 is refused with --mono: it writes 1-bit pages; use --gray for 16-bit gray"), exit status 1. GPU decode and conversion paths return the CPU's samples; under `--backend cuda` nvJPEG2000 decodes a JPEG 2000 image, of 8 bits a component or of 9 to 16, only under the reversible 5-3 wavelet, and one under the irreversible 9-7 wavelet decodes on the CPU (logged once). |
 | `--transparent` (`--transp`) | | Render over a transparent background instead of white paper, RGBA PNG, or a TIFF with a fourth, unassociated-alpha sample (`ExtraSamples` 2); with `--gray`, or under a gray `--output-profile`, a gray and alpha PNG (colour type 4) or a TIFF of a gray and an unassociated-alpha sample, the gray the `--gray` luma of the RGBA page's colour (or the profile's gray), equal to the opaque `--gray` page wherever the alpha is full. Alpha is the page's coverage × opacity and the colour is not premultiplied by it; a pixel nothing paints is `0, 0, 0, 0`. The page is painted as an isolated transparency group (a knockout one when its `/Group` says so), so a blend mode on the page sees only what the page painted. Needs `--png` or `--tiff`: PPM and JPEG carry no alpha and are refused at startup ("--transparent needs an output with an alpha channel: PPM has none; add --png or --tiff"), exit status 1, nothing rendered. Also refused with `--mono`, `--invert`, `--crop`, `--rectify`, `--dewarp`, `--split-spreads`, `--deskew`, `--clean-borders`, `--clean-background`, `--fax`, `--print` and comic-archive input. Works with every `--backend`. |
 | `--tiffcompression METHOD` | | TIFF compression: `none` (default), `packbits`, `lzw`, `deflate`, or, with `--mono`, the CCITT fax codings `g3` (one-dimensional, MH), `g3-2d` (two-dimensional, MR; period 4 at 150 lines per inch or more, else 2) and `g4` (MMR, the most compact for bilevel pages). Fax-coded pages are one strip with byte-aligned end-of-line codes. `jpeg` is refused: use `--jpeg` for JPEG files. Needs `--tiff`. |
 | `--fax` | `.tif` | A fax document: one TIFF Class F file (RFC 2306), `OUTPUT_PREFIX.tif`, holding every selected page. Each page is 1728 pixels across (the ITU-T T.4 scan line) at 204 pixels per inch, laid by its shorter side — a landscape page is turned a quarter counterclockwise, its top edge to the left — at `--fax-resolution` lines per inch, bilevel, one strip, coded `g3` (one-dimensional, the Class F baseline every fax reader takes; the default), `g3-2d` or `g4` by `--tiffcompression`. Pages reversed out of a flat dark ground are inverted (`--invert=auto`) unless `--invert` says otherwise; `--dither halftone` applies. If any page fails to render, no document is written and the pages not yet started are skipped. A page that runs longer than 364 mm on the fax (the T.30 B4 length) is sent as consecutive fax pages of at most 297 mm (the A4 length every receiver accepts); A4, Letter, Legal, A3 and Tabloid stay whole, since only the ratio of a page's sides sets its fax length. A very long, narrow page (a receipt roll) can still exceed the page budget at fax resolution and then fails the document. The document is always written to disk, even for a bare output prefix: `--ram` and `--ram-path` are refused. Fixes the format, geometry and resolution of its pages: refuses `--png`, `--jpeg`, `--gray`, `-r`/`--rx`/`--ry`, the `--scale-to` flags, `-x`/`-y`/`-W`/`-H`, and the camera stages `--crop`, `--rectify`, `--dewarp` and `--split-spreads`. At most 65 535 fax pages, counting the pieces of cut pages. PDF input only. |
@@ -311,7 +313,7 @@ viewer reads the values for what they are.
 
 | Flag | Default | Description |
 |---|---|---|
-| `--output-profile FILE` | | Convert every page to the ICC profile `FILE` and tag the output with it: a PNG `iCCP` chunk, TIFF tag 34675 (`InterColorProfile`), JPEG `APP2` `ICC_PROFILE` segments, and with `--print` an `ICCBased` colour space on every image of the spool (PDF 1.5, 1.6 or 1.7 as the profile's ICC version needs; refused with `--print` on Windows, whose driver takes sRGB bitmaps). PPM and PGM cannot carry a profile: their pixels are still converted, and a warning says so at start-up. The profile is an RGB, gray or CMYK profile of the output (`prtr`), display (`mntr`) or colour-space (`spac`) class, with an XYZ or Lab connection space; table-based (`AToB`/`BToA`) printer profiles, the kind paper profiles are, and matrix/TRC profiles alike. A gray profile writes gray pages (PGM, gray PNG, JPEG or TIFF, gray spool pages), the gray coming from the profile rather than the luma weights of `--gray`. A CMYK profile takes `--cmyk` or `--jpegcmyk` and separates the colours that are not CMYK already (see [CMYK output](#cmyk-output)). Works at both `--depth`s (the conversion runs on 16-bit samples either way) and with `--transparent` (the alpha is unchanged; a gray profile writes gray and alpha). `--invert` complements the converted device values. Refused at start-up, exit status 1, nothing rendered: an unreadable file, a file that is not an ICC profile, a CMYK profile without `--cmyk` / `--jpegcmyk` and an RGB or gray one with them, a device-link, abstract, named-colour or input profile, an RGB profile with `--gray`, and `--mono`, `--dither`, `--fax` and comic-archive input. |
+| `--output-profile FILE` | | Convert every page to the ICC profile `FILE` and tag the output with it: a PNG `iCCP` chunk, TIFF tag 34675 (`InterColorProfile`), JPEG `APP2` `ICC_PROFILE` segments, and with `--pdf` or `--print` an `ICCBased` colour space on every image of the PDF (PDF 1.5, 1.6 or 1.7 as the profile's ICC version needs; refused with `--print` on Windows, whose driver takes sRGB bitmaps). PPM and PGM cannot carry a profile: their pixels are still converted, and a warning says so at start-up. The profile is an RGB, gray or CMYK profile of the output (`prtr`), display (`mntr`) or colour-space (`spac`) class, with an XYZ or Lab connection space; table-based (`AToB`/`BToA`) printer profiles, the kind paper profiles are, and matrix/TRC profiles alike. A gray profile writes gray pages (PGM, gray PNG, JPEG or TIFF, gray spool pages), the gray coming from the profile rather than the luma weights of `--gray`. A CMYK profile takes `--cmyk` or `--jpegcmyk` and separates the colours that are not CMYK already (see [CMYK output](#cmyk-output)). Works at both `--depth`s (the conversion runs on 16-bit samples either way) and with `--transparent` (the alpha is unchanged; a gray profile writes gray and alpha). `--invert` complements the converted device values. Refused at start-up, exit status 1, nothing rendered: an unreadable file, a file that is not an ICC profile, a CMYK profile without `--cmyk` / `--jpegcmyk` and an RGB or gray one with them, a device-link, abstract, named-colour or input profile, an RGB profile with `--gray`, and `--mono`, `--dither`, `--fax` and comic-archive input. |
 | `--intent INTENT` | the content's, else `relative` | The rendering intent of the conversion (of the separation, for a CMYK profile, which by default separates each object under its own intent): `perceptual`, `relative` (relative colorimetric), `saturation` or `absolute` (absolute colorimetric: the source white is reproduced on the paper, its tint simulated). Without it, a page converts under the one intent its content paints with (`ri`, an `ExtGState` `/RI`, an image's `/Intent`; relative colorimetric where it sets none), and a page that mixes intents converts relative colorimetric, with one warning naming the intents seen. With it, the conversion is compiled at start-up, so a profile that cannot convert under it fails before anything renders. Under `--proof`, the intent of the separation to the press (default each object's own). Needs `--output-profile` or `--proof`. |
 | `--bpc` | off | Black-point compensation (ISO 18619): the page's black maps to the profile's darkest neutral, so shadow detail is kept on a paper whose black is lighter than the page's. A perceptual or saturation conversion to an ICC v4 profile always compensates, as the v4 perceptual connection space requires; so does every perceptual or saturation conversion of an `ICCBased` colour into the working space, itself a v4 profile, with or without `--bpc`. To a CMYK profile the black is the one the profile reaches as a conversion source, the round trip of its perceptual black under relative colorimetry. Under `--proof`, compensation of the separation to the press. Needs `--output-profile` or `--proof`; refused with `--intent absolute`. |
 | `--preserve-black[=MODE]` | off | Keep black ink black where `ICCBased` CMYK of another profile converts to the ink of a CMYK `--output-profile` (under `--proof`, of the press). `k-only` (the bare flag): a colour of black ink alone (C = M = Y = 0) prints as black ink alone, its K through the K → K curve that matches the two profiles' blacks by L\*, so K-only text stays K-only; every other colour converts as without the flag. `k-plane`: in addition every other colour takes the curve's K and its C, M and Y are solved so that the press prints its colour, scaled down to the press's total ink limit; a colour that K cannot print within ΔE76 1 converts as without the flag. The `=` is required. Needs `--cmyk` or `--jpegcmyk` with `--output-profile`, or `--proof`; refused with `--intent absolute`. |
@@ -375,6 +377,65 @@ rrocket --depth 16 --tiff --output-profile paper.icc --intent perceptual -r 360 
 
 # Print through the profile, with black-point compensation
 rrocket --print --output-profile paper.icc --bpc art.pdf
+```
+
+---
+
+## PDF output
+
+`rrocket --pdf [OPTIONS] <INPUT> <OUTPUT>` writes one PDF holding each
+selected page as a single image, instead of a file per page.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--pdf` | | Write the selected pages as one PDF of page images, named `OUTPUT`, with `.pdf` appended unless it already ends in `.pdf` (in either case). Each page is one image at `-r` / `--rx` / `--ry` (default 150 dpi), in colour, or gray with `--gray` or a gray `--output-profile`, of 8 bits a sample or 16 with `--depth 16` (PDF 1.5), tagged with `--output-profile` (an RGB or gray profile, an `ICCBased` colour space on every image; a CMYK profile is refused, the PDF holding RGB or gray pages), on every platform. It takes the page range flags, `--box`, `--rotate`, the page area (`-x`/`-y`/`-W`/`-H`), `--invert`, the camera-capture flags, `--deskew`, `--clean-borders` and `--clean-background` as the image outputs do, and pages render for viewing unless `--purpose` says otherwise. The output holds the page images, the outline and the information given, and nothing else of the source: no text, fonts, annotations, links, metadata, dates or identifier. The same input and flags write the same bytes with the same build, whatever the thread count. Pages are begun in page order and appended as they finish, as under `--print`, so a long document is not held in memory. PDF input only. |
+| `--pdf-jpeg[=QUALITY]` | off (Flate) | Store the page images as baseline JPEG (`DCTDecode`) of quality 1 to 100, 75 when no quality is given, instead of lossless Flate. The quality is given with `=` (`--pdf-jpeg=85`). 8-bit pages of at most 65 535 pixels a side; refused with `--depth 16`. Needs `--pdf`. |
+| `--pdf-title TEXT` | none | The document's title. The source's title is not copied. Needs `--pdf`. |
+| `--pdf-producer TEXT` | none | The producer recorded in the document. Needs `--pdf`. |
+| `--no-outline` | off | Do not copy the document's outline. Needs `--pdf`. |
+
+**Page size.** A page written whole takes the source page's size (the
+rendered box, after `--rotate`), also under unequal `--rx` / `--ry`. A page
+that is an area of the source page (`-x`/`-y`/`-W`/`-H`) or that a stage
+reshapes (`--crop`, `--rectify`, `--split-spreads`, `--dewarp`) is its pixels
+over the resolution.
+
+**Outline.** The source's outline is copied by page: titles, nesting and the
+page each entry opens, at its top left corner. Entries count output pages:
+under a page range (`-f`/`-l`, `--odd`, `--even`) an entry opens the page
+written for its source page, and under `--split-spreads` the first of the
+pages made from it. An entry whose page is not written, or that opens no
+page, opens the page of the first entry below it whose page is written; with
+none, it is left out. Entry styles, zoom and the open or closed state are not
+copied: top-level entries are shown, the entries below them closed.
+
+**The file is complete or absent.** The document is written to a temporary
+file beside the output (`OUTPUT.pdf.<random>.part`) that takes the output's
+name once the last page is in it. If a page fails to render (the run then
+exits with status 1 naming the page, the pages not yet started skipped), the
+output cannot be written, or the run is interrupted, the temporary file is
+removed, an earlier file of the output's name is left as it was and the
+message ("no PDF written: …") names the output. Only a process that ends
+without returning leaves a `.part` file: one killed outright, interrupted a
+second time (the second interrupt ends it at once) or aborted. Its name is
+unique to the run, so no later run writes to it or removes it, and a
+leftover `.part` file is safe to delete. The output is always written
+where it is named, also for a bare name such as `out`: RAM output does not
+apply, `--ram` and `--ram-path` are refused and `--no-ram` changes nothing.
+An output that is the input file is refused, and so is one with no file
+name (a name ending in a path separator, `.` or `..`): name the PDF.
+
+**Refused with `--pdf`**, at start-up, exit status 1, nothing written:
+`--png`, `--jpeg` / `--jpegcmyk`, `--tiff`, `--mono`, `--dither`, `--fax`,
+`--print`, `--cmyk`, `--transparent`, `--singlefile`, `--sep`, `--forcenum`,
+the `--scale-to` flags, `--ram` / `--ram-path`, and comic-archive input.
+
+```bash
+# A 300 dpi gray image PDF of a document, its outline kept
+rrocket --pdf --gray -r 300 in.pdf out
+
+# JPEG page images of quality 80, pages 10 to 40, with a title
+rrocket --pdf --pdf-jpeg=80 -f 10 -l 40 --pdf-title "Chapter 2" in.pdf chapter2.pdf
 ```
 
 ---
@@ -618,7 +679,7 @@ By default `rrocket` redirects rendered pages to a freshly-created tmpfs directo
 
 **Interrupting a run.** Ctrl-C (`SIGINT`), and on Linux and macOS also `SIGTERM` and `SIGHUP`; on Windows Ctrl-C, Ctrl-Break, the console closing, the user logging off and the system shutting down. The first interrupt stops the run: no further page is begun, the pages rendering finish, the RAM directory is removed and rrocket exits with status 1 (`rrocket: interrupted: ...`). A second Ctrl-C ends rrocket at once. A signal ignored when rrocket starts (`nohup`) stays ignored. An interrupt before the output is set up (the decryption prompt, a document still arriving on standard input) ends rrocket at once, as before.
 
-**Page files are complete or absent.** Each page file, on disk or in RAM, is written as `<name>.part` and renamed to its name once complete, so a reader that sees `out-07.ppm` sees all of it. A page that fails is removed; only a process killed while writing leaves a `.part` file. An existing page file that rrocket cannot open for writing is left as it was, and the page fails.
+**Page files are complete or absent.** Each page file, on disk or in RAM, is written as `<name>.part` and renamed to its name once complete, so a reader that sees `out-07.ppm` sees all of it. A page that fails is removed. Only a process that ends without returning while a page is being written leaves a `.part` file: one killed outright, interrupted a second time (the second interrupt ends it at once) or aborted. An existing page file that rrocket cannot open for writing is left as it was, and the page fails.
 
 **Bare stem vs path heuristic:** prefixes containing `/` or starting with `.` (e.g. `./out`, `/tmp/p`, `out/dir/p`) are treated as path-like and write to disk literally. Bare stems (e.g. `out`, `p`, `cover`) are redirected to tmpfs. `--ram` overrides the heuristic to redirect anyway; `--no-ram` overrides it to write to disk anyway.
 
@@ -797,6 +858,9 @@ rrocket --purpose print document.pdf ./out
 
 # Print-production file: simulate overprint and spot inks, PNG on disk
 rrocket --overprint -r 300 --png document.pdf ./proof
+
+# One PDF of page images at 300 DPI, gray, the outline kept: out.pdf
+rrocket --pdf --gray -r 300 document.pdf out
 
 # Compare output against a reference renderer (pixel-diff test)
 tests/compare/compare.sh -r 150 -f 1 -l 5 document.pdf
