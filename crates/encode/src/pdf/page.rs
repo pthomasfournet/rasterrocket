@@ -304,8 +304,9 @@ impl Counting<BufWriter<File>> {
 enum Compressing {
     Memory(ZlibEncoder<Vec<u8>>),
     Spill(ZlibEncoder<Counting<BufWriter<File>>>),
-    /// The rows pushed so far, to be coded as a JPEG of `quality` into
-    /// `spill` when given, else into memory.
+    /// The rows pushed so far, in an allocation of the page's samples made
+    /// with the first, to be coded as a JPEG of `quality` into `spill`
+    /// when given, else into memory.
     Jpeg {
         samples: Vec<u8>,
         quality: u8,
@@ -321,7 +322,10 @@ enum Compressing {
 /// JPEG encoder takes an image whole and asks it for its rows, and cannot
 /// be handed them as they come.  A JPEG page's 8-bit samples are therefore
 /// held until [`Self::finish`], which codes them at once, and a spill file
-/// receives the finished JPEG; the memory held is one page's samples.
+/// receives the finished JPEG.  The samples are held in one allocation of
+/// the page's size, made when the first band arrives and refused as
+/// [`EncodeError::InvalidInput`] when memory cannot hold it: the memory
+/// held is one page's samples.
 pub struct PdfPageEncoder {
     width: u32,
     height: u32,
@@ -432,9 +436,22 @@ impl PdfPageEncoder {
     ///
     /// [`EncodeError::InvalidInput`] for a band of another width, of more
     /// rows than the page has left, or of colour for a gray page or the
-    /// reverse; [`EncodeError::Io`] on a write failure.
+    /// reverse, or for a JPEG page whose samples memory cannot hold;
+    /// [`EncodeError::Io`] on a write failure.
     pub fn push(&mut self, band: RowImage<'_>) -> Result<(), EncodeError> {
         self.rows.take(&band, self.layout)?;
+        if let Compressing::Jpeg { samples, .. } = &mut self.sink
+            && samples.capacity() == 0
+        {
+            // Every sample of the page, in one allocation.
+            self.layout
+                .row_bytes(self.width)
+                .checked_mul(self.height as usize)
+                .and_then(|bytes| samples.try_reserve_exact(bytes).ok())
+                .ok_or(EncodeError::InvalidInput(
+                    "a JPEG page image in bands is held whole until it is coded, and this                      one is too large to hold: lower the resolution or use Flate",
+                ))?;
+        }
         for y in 0..band.size().1 {
             self.row.clear();
             match &mut self.sink {
@@ -578,6 +595,34 @@ mod tests {
             let _ = page.rows().read_to_end(&mut rows).unwrap();
             assert_eq!(rows, want);
         }
+    }
+
+    /// A JPEG page in bands holds its samples in one allocation of the
+    /// page's size, made when the first band arrives.
+    #[test]
+    fn a_banded_jpeg_page_reserves_its_samples_once() {
+        let band = gray(7, 1, |x, _| u8::try_from(x).unwrap());
+        let mut encoder = super::PdfPageEncoder::with_compression(
+            (7, 40),
+            crate::RowLayout::Gray,
+            (72.0, 72.0),
+            None,
+            super::PdfCompression::Jpeg { quality: 80 },
+        )
+        .unwrap();
+        let capacity = |encoder: &super::PdfPageEncoder| match &encoder.sink {
+            super::Compressing::Jpeg { samples, .. } => samples.capacity(),
+            _ => panic!("a JPEG page"),
+        };
+        assert_eq!(capacity(&encoder), 0);
+        encoder.push(RowImage::Gray(&band)).unwrap();
+        let reserved = capacity(&encoder);
+        assert!(reserved >= 7 * 40);
+        for _ in 1..40 {
+            encoder.push(RowImage::Gray(&band)).unwrap();
+            assert_eq!(capacity(&encoder), reserved);
+        }
+        assert_eq!(encoder.finish().unwrap().size(), (7, 40));
     }
 
     /// Two readers of one spill file, read in turns a byte at a time, each

@@ -1602,7 +1602,9 @@ above the 14 400 units a side that viewers implement. A size outside it is
 
 Under Flate a `PdfPageEncoder` compresses rows as they arrive and holds one
 row. Under JPEG it holds the page's 8-bit samples until `finish` and codes
-them at once; a spill file then receives the finished JPEG.
+them at once; a spill file then receives the finished JPEG. The samples are
+one allocation of the page's size, made at the first `push`, which is
+`EncodeError::InvalidInput` when memory cannot hold it.
 
 ### Outline: `OutlineEntry`, `PdfWriter::set_outline`
 
