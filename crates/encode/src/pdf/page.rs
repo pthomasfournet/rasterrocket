@@ -20,6 +20,25 @@ use color::SampleDepth;
 /// The smallest page side, in points, that four decimals write as nonzero.
 const MIN_PAGE_PTS: f64 = 0.001;
 
+/// The largest page side, in points, the writer takes: far above the
+/// 14 400 units a side that viewers implement, and short enough that every
+/// size is written in plain decimals.
+const MAX_PAGE_PTS: f64 = 1_000_000.0;
+
+/// `size`, a page's width and height in points, when both are finite and
+/// within [`MIN_PAGE_PTS`] to [`MAX_PAGE_PTS`].
+fn checked_size_pts(size: (f64, f64)) -> Result<(f64, f64), EncodeError> {
+    // A side that is not a number is outside every range.
+    let fits = |side| (MIN_PAGE_PTS..=MAX_PAGE_PTS).contains(&side);
+    if fits(size.0) && fits(size.1) {
+        Ok(size)
+    } else {
+        Err(EncodeError::InvalidInput(
+            "a PDF page side is from 0.001 to 1 000 000 points",
+        ))
+    }
+}
+
 /// How a page image is compressed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PdfCompression {
@@ -206,20 +225,10 @@ impl PdfPage {
     ///
     /// # Errors
     ///
-    /// [`EncodeError::InvalidInput`] for a side that is not finite or is
-    /// under 0.001 point.
-    pub fn with_size_pts(mut self, (width, height): (f64, f64)) -> Result<Self, EncodeError> {
-        if !(width.is_finite() && height.is_finite()) {
-            return Err(EncodeError::InvalidInput(
-                "a PDF page's size in points is finite",
-            ));
-        }
-        if width < MIN_PAGE_PTS || height < MIN_PAGE_PTS {
-            return Err(EncodeError::InvalidInput(
-                "a PDF page side is at least 0.001 point",
-            ));
-        }
-        self.size_pts = (width, height);
+    /// [`EncodeError::InvalidInput`] for a side that is not finite, is
+    /// under 0.001 point or is over 1 000 000 points.
+    pub fn with_size_pts(mut self, size: (f64, f64)) -> Result<Self, EncodeError> {
+        self.size_pts = checked_size_pts(size)?;
         Ok(self)
     }
 
@@ -333,8 +342,9 @@ impl PdfPageEncoder {
     /// # Errors
     ///
     /// [`EncodeError::InvalidInput`] for an empty image, a resolution that
-    /// is not positive and finite, a page side under 0.001 point, or a
-    /// layout other than RGB and gray (alpha and bilevel layouts).
+    /// is not positive and finite, a page side at that resolution under
+    /// 0.001 point or over 1 000 000 points, or a layout other than RGB and
+    /// gray (alpha and bilevel layouts).
     pub fn new(
         size: (u32, u32),
         layout: RowLayout,
@@ -375,15 +385,10 @@ impl PdfPageEncoder {
                 "a PDF page needs a positive resolution",
             ));
         }
-        let size_pts = (
+        let size_pts = checked_size_pts((
             f64::from(width) * 72.0 / dpi.0,
             f64::from(height) * 72.0 / dpi.1,
-        );
-        if size_pts.0 < MIN_PAGE_PTS || size_pts.1 < MIN_PAGE_PTS {
-            return Err(EncodeError::InvalidInput(
-                "a PDF page side is at least 0.001 point: lower the resolution",
-            ));
-        }
+        ))?;
         let sink = match compression {
             PdfCompression::Flate => spill.map_or_else(
                 || Compressing::Memory(ZlibEncoder::new(Vec::new(), Compression::fast())),

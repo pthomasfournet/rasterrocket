@@ -1585,7 +1585,7 @@ differ.
 | `PdfCompression::Flate` | Lossless (`FlateDecode`), the default; 8 or 16 bits. |
 | `PdfCompression::Jpeg { quality }` | Baseline JPEG (`DCTDecode`), quality 1 to 100 (clamped); 8-bit gray or RGB, at most 65 535 px a side. A 16-bit layout or a larger side is `EncodeError::InvalidInput` when the encoder is made. |
 | `PdfPage::compression()` | Which of the two a page holds; a JPEG quality is the clamped one. |
-| `PdfPage::with_size_pts((width, height))` | The page with a media box of that size in points in place of pixels over resolution; the image is drawn across the whole box. A side that is not finite or is under 0.001 pt is `InvalidInput`. |
+| `PdfPage::with_size_pts((width, height))` | The page with a media box of that size in points in place of pixels over resolution; the image is drawn across the whole box. A side that is not finite, is under 0.001 pt or is over 1 000 000 pt is `InvalidInput`. |
 | `PdfPage::size()`, `is_rgb()`, `depth()`, `size_pts()` | The image's pixels, colour, depth, and the page's size in points. |
 | `PdfPage::rows()` | The rows of a Flate page, decompressed. A JPEG page is not decoded: the reader fails on its first read with `io::ErrorKind::Unsupported`. |
 
@@ -1594,6 +1594,11 @@ PDF's colour space carries the profile) and a fixed JFIF header (density
 1:1, no unit), so its bytes do not depend on the resolution. RGB is coded as
 YCbCr, the chroma halved in both directions below quality 90 and kept whole
 from 90, as `write_jpeg` codes it. One file may hold Flate and JPEG pages.
+
+A page side is from 0.001 to 1 000 000 points, whether it comes from the
+pixels and the resolution or from `with_size_pts`: the writer's limit, far
+above the 14 400 units a side that viewers implement. A size outside it is
+`EncodeError::InvalidInput` when the page or its encoder is made.
 
 Under Flate a `PdfPageEncoder` compresses rows as they arrive and holds one
 row. Under JPEG it holds the page's 8-bit samples until `finish` and codes

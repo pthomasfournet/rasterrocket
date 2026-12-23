@@ -654,6 +654,8 @@ fn a_page_takes_the_size_it_is_given() {
         (10.0, f64::INFINITY),
         (10.0, -1.0),
         (0.0009, 10.0),
+        (1e300, 1.0),
+        (10.0, 1_000_000.5),
     ] {
         assert!(
             matches!(page().with_size_pts(bad), Err(EncodeError::InvalidInput(_))),
@@ -661,4 +663,35 @@ fn a_page_takes_the_size_it_is_given() {
         );
     }
     assert!(page().with_size_pts((0.001, 14_400.0)).is_ok());
+    assert!(page().with_size_pts((1_000_000.0, 1_000_000.0)).is_ok());
+}
+
+#[test]
+fn a_page_past_the_largest_size_is_refused() {
+    let g = gray(100, 100, |_, _| 0);
+    let at = |dpi| PdfPage::encode(RowImage::Gray(&g), dpi);
+    // 100 px at 0.0072 dpi are a million points, give or take a rounding.
+    assert_eq!(
+        at((0.008, 0.008)).unwrap().size_pts(),
+        (900_000.0, 900_000.0)
+    );
+    for dpi in [
+        // The width overflows to infinity.
+        (1e-310, 72.0),
+        (72.0, 1e-310),
+        (0.007, 72.0),
+        (72.0, 0.007),
+    ] {
+        assert!(
+            matches!(at(dpi), Err(EncodeError::InvalidInput(_))),
+            "{dpi:?}"
+        );
+        assert!(
+            matches!(
+                PdfPageEncoder::with_compression((100, 100), RowLayout::Gray, dpi, None, JPEG_80),
+                Err(EncodeError::InvalidInput(_))
+            ),
+            "{dpi:?}"
+        );
+    }
 }
