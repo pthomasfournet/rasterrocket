@@ -499,6 +499,7 @@ impl BitPlaneDecodeContext {
         self.height = height;
         self.sub_band_type = sub_band_type;
         self.style = *code_block_style;
+        self.strict = strict;
         self.reset_contexts();
 
         // "The maximum number of bit-planes available for the representation of
