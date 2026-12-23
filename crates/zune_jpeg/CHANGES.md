@@ -25,8 +25,8 @@ unless the entry says otherwise.
   panic on an unusual component count, nor on an oversized DC prediction;
   wrapping multiplication when a coefficient is dequantised. It predates upstream's resumable (incremental) decoding, which this
   project does not use. Upstream history after the base is reviewed up to
-  commit `7fd6c70b` (2026-11-15, after 0.5.16-rc3): "Upstream review" below
-  lists what was brought over and what was left out.
+  commit `d07c56c6` (2026-12-23, 0.5.19): the "Upstream review" sections
+  below list what was brought over and what was left out.
 
 - Kept: `src/`, `tests/`, `README.md`, `Changelog.md`, `Benches.md` and the
   three licence files (upstream's symlinks to its repository root replaced
@@ -491,3 +491,105 @@ The 21 upstream commits to the crate after `7fd6c70b` were read on
   aarch64 and wasm32): the scalar path runs on aarch64 only for BGR/BGRA
   output or with NEON off, neither of which the renderer asks for.
 - `c5023602a`: upstream CI.
+
+## Upstream review (d8a24082..d07c56c6)
+
+Upstream's 65 commits to the crate from 2026-11-30 to 2026-12-23 (0.5.16 to
+0.5.19), each read and compared with this fork.
+
+### Brought over
+
+- **Damaged Huffman-coded sequential scans are decoded as libjpeg does
+  (output changes)** (`eb2ffebd`, `ef03a250`, `5430a170`, written for this
+  fork's bit reader). In a decode that is not strict: an invalid code drops
+  17 bits and is a zero symbol, where it ended the image; blocks without
+  data are mid-gray up to the next restart marker, which resumes the image,
+  where an interval short of its data ended it; bits left at a restart
+  boundary without a restart marker are dropped; a row the decoder fails in
+  is gray from that block on, where it kept samples of the row before; the
+  lines a vertically sampled frame holds back are drawn when the scan ends
+  early; the rows a scan lacks are mid-gray samples, converted like any
+  other and with alpha 255, where the output bytes were set to 128 (or, when
+  another scan or a marker segment followed, left at 0); and a component no
+  scan codes is mid-gray, not 0 (a frame missing its chroma scans was
+  green). Only damaged or incomplete streams change; `intact_rows` still
+  counts the rows before the first damage. Strict mode refuses a scan that
+  stops at a marker too early, also between blocks of a row. Progressive
+  and arithmetic-coded scans end at damage as before. Against
+  `djpeg -dct int` (libjpeg-turbo 2.1.5), 900 damaged copies of a 200 × 160
+  image (five samplings, three restart intervals; bits flipped, bytes
+  removed, cut, cut with an EOI, an EOI in the middle): 411 exact before,
+  872 after. Most of the other 28 have a damaged, missing or misplaced
+  marker, after which this fork does not resynchronise; two decode as
+  before, with samples far out of range. Tests:
+  `huffman_recovery`, `color_output::
+  luma_matches_y_of_ycbcr_for_truncated_vertically_sampled_images`.
+- **A component takes its quantization table when its first scan begins
+  (output changes)** (`8fa2e50c`). The tables were read once, before the
+  first scan, so one redefined or first defined between the scans of a
+  sequential frame was ignored or an error. Only frames with a DQT segment
+  between scans change. A later scan whose table is missing ends the image
+  with the scans before it drawn (an error in strict mode). Tests:
+  `quantization_tables`.
+- **An ICC profile in 255 chunks is kept** (`bfcea93c`); it was dropped.
+  Chunks past 255 are not stored, and extended XMP is kept up to 16 MiB,
+  segment records included (`39938c3b`, as constants: the option is in an
+  unreleased zune-core). Extended XMP was sorted and checked after every
+  marker segment, quadratic in the number of segments; it is assembled once
+  its declared size has arrived, with an unstable sort (`d8c74611`). Tests:
+  `metadata::an_icc_profile_has_up_to_255_chunks`,
+  `metadata::extended_xmp_is_assembled_once_it_is_all_there`.
+- **Any APP14 transform value is accepted** (`9c159d77`): above 2 it was an
+  error, and is now what `resolve_input_colorspace` makes of a value other
+  than 0. Tests: `app14`.
+- **Failed allocations are errors** (`c4a3803f`, `83e2a338`) for the two
+  buffers sized by the frame as a whole: `decode`'s output and the
+  coefficient or sample planes of a multi-scan frame. `vec!` aborted the
+  process. No test: a failure cannot be provoked portably.
+- Two-component frames with an output that has not two channels are an
+  error (`4293797a`); the first gain map segment is kept, not all
+  (`1cb58636`); an unsupported SOF marker is reported by its scheme
+  (`02151be3`). Tests: `color_output::two_components_need_a_two_channel_output`,
+  `metadata::only_the_first_gain_map_segment_is_kept`,
+  `metadata::a_lossless_frame_is_an_unsupported_scheme`.
+
+The 78 frames of corpus-07 and corpus-08 (41 sequential, 37 progressive)
+decode to identical pixels.
+
+### Already here, in this fork's own code
+
+- `685e1c72`, `2f942ced`, `7d19ad53`, `3e0777d1`, `d4ffeb1c`, `3195f532`
+  (recovery of multi-scan sequential frames): the fork ignores a repeated
+  scan of a component and bounds the number of scans.
+- `a5837ed5`, `487450cb` (one Huffman and one quantization table per slot):
+  a segment's table goes straight into its slot here.
+- `35cc00bc` (partial output at an unknown marker): the image already ended
+  there without an error.
+- `71dddc72` (made-up bits at restart boundaries): counted by `fill_bits`.
+- `c5cf7a2c` (no end-of-input poll per byte): the fork polls only in
+  `refill_tail`.
+
+### Left out
+
+- **Performance, to be measured on their own**: `b7d7638c` (a mask of
+  non-zero coefficients for progressive refinement scans), `861b7e54`,
+  `e43fb054` (Huffman fast path), `37c771f6`, `ee46b126`, `d6a20172`,
+  `7da8d276`, `0556d87a` (AVX2 kernels and their tests), `f48d2f96`,
+  `3eeb11e4`, `1ae1d904`, `bf366369`, `f810fe59` (NEON), `140c3ebf`
+  (scalar).
+- **Fixes to code the fork does not have**: `32c79a1e`, `b5e61cb4`,
+  `8a53a761` (the Huffman fast path), `01175563`, `f497155d`, `033173f2`
+  (the kernels above), `0619dc08` (resumable decoding), `dbfccfe6` (a
+  marker check on every progressive read), `d5f15fdd` (a query for
+  callers of the buffered decode), `e12c4539` (other crates' channel mask).
+- `8e90e5c5` (8-bit lossless JPEG, SOF3): a feature of its own; such a frame
+  is reported as unsupported.
+- `6c1911c9`, `e7dc0827` (a frame height given by a DNL segment): the fork
+  needs the height in the header, where the renderer writes it.
+- `6cce4be9` (DC table selectors above 3): strict mode only.
+- `7e72af2e`, `dc6a4928` (smoothing of incomplete progressive frames): the
+  fork has no smoothing.
+- `5f000811`, `1a8c3fa8` (reduced-size output): as in the review before.
+- `da523c07`, `5ad26d09`, `80006b3e`, `8d0dbf29`, `99228f40`, `edc26831`
+  (tidying, build and lint changes) and the releases `9ce957ea`,
+  `582542ec`, `d07c56c6`.
