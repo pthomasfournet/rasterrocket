@@ -12,11 +12,15 @@
 //! and the start of those more than that number past it.  Pages are
 //! appended on the thread that runs [`Spool::render_job`], which on Windows
 //! owns the printer's device context.
+//!
+//! The `--pdf` output ([`crate::pdf_out`]) is the same spool over the
+//! document of [`pdf_doc`] in a named file, on every platform.
 
 #[cfg(not(windows))]
 mod cups;
 #[cfg(any(windows, test))]
 pub(crate) mod gdi;
+pub(crate) mod pdf_doc;
 #[cfg(windows)]
 mod windows;
 
@@ -25,7 +29,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use color::SampleDepth;
-use encode::{PdfPage, PdfPageEncoder, RowImage, RowLayout};
+use encode::{PdfCompression, PdfPage, PdfPageEncoder, RowImage, RowLayout};
 
 use crate::args::Config;
 use crate::cleanup::{Page, SpreadHalf};
@@ -103,34 +107,51 @@ type PageKey = (i32, u8);
 /// The encoded pages not yet appended to the spool, shared by the workers.
 pub(crate) struct PageSink {
     pages: PageCollector<PageKey, PdfPage>,
+    /// How every page image is compressed.
+    compression: PdfCompression,
 }
 
 impl PageSink {
-    /// An empty sink.
+    /// An empty sink of Flate-compressed pages.
+    #[cfg(test)]
     pub(crate) const fn new() -> Self {
+        Self::with_compression(PdfCompression::Flate)
+    }
+
+    /// An empty sink whose page images are compressed as `compression`.
+    pub(crate) const fn with_compression(compression: PdfCompression) -> Self {
         Self {
             pages: PageCollector::new(),
+            compression,
         }
+    }
+
+    /// How the sink's page images are compressed.
+    pub(crate) const fn compression(&self) -> PdfCompression {
+        self.compression
     }
 
     /// Compress `page`, rendered at `dpi`, and hold it as document page
     /// `page_num`, half `half` of a split spread: colour, or gray for a
-    /// luma page, at the page's depth.
+    /// luma page, at the page's depth.  Its size is `size_pts` when given,
+    /// else that of its pixels at `dpi`.
     ///
     /// # Errors
     ///
-    /// The encoder refused the page.
+    /// The encoder refused the page or its size.
     pub(crate) fn add(
         &self,
         (page_num, half): (i32, Option<SpreadHalf>),
         page: &Page,
         dpi: (f64, f64),
+        size_pts: Option<(f64, f64)>,
     ) -> Result<(), RenderError> {
-        let coded = match page {
-            Page::Gray(luma) | Page::Mono(luma) => PdfPage::encode(RowImage::Gray(luma), dpi),
-            page => PdfPage::encode(page.row_image(), dpi),
-        }?;
-        self.push(page_num, half, coded);
+        let image = match page {
+            Page::Gray(luma) | Page::Mono(luma) => RowImage::Gray(luma),
+            page => page.row_image(),
+        };
+        let coded = PdfPage::encode_with(image, dpi, self.compression)?;
+        self.push(page_num, half, sized(coded, size_pts)?);
         Ok(())
     }
 
@@ -145,9 +166,23 @@ impl PageSink {
     }
 }
 
+/// `page` with a size of `size_pts` when given, else as it is: of the size
+/// of its pixels at its resolution.
+///
+/// # Errors
+///
+/// A size that is not finite or under the smallest page side.
+pub(crate) fn sized(page: PdfPage, size_pts: Option<(f64, f64)>) -> Result<PdfPage, RenderError> {
+    Ok(match size_pts {
+        Some(size) => page.with_size_pts(size)?,
+        None => page,
+    })
+}
+
 /// An encoder of a page of `size` pixels at `dpi`, colour when `rgb`
-/// and gray otherwise, of samples of `depth`, its compressed image held in
-/// a file of its own in the spool's directory when `spill`.
+/// and gray otherwise, of samples of `depth`, compressed as `compression`,
+/// its compressed image held in a file of its own in the spool's directory
+/// when `spill`.
 ///
 /// # Errors
 ///
@@ -156,6 +191,7 @@ pub(crate) fn page_encoder(
     (size, dpi): ((u32, u32), (f64, f64)),
     (rgb, depth): (bool, SampleDepth),
     spill: bool,
+    compression: PdfCompression,
 ) -> Result<PdfPageEncoder, RenderError> {
     let file = if spill {
         let dir = spool_dir();
@@ -169,7 +205,13 @@ pub(crate) fn page_encoder(
         None
     };
     let layout = if rgb { RowLayout::Rgb } else { RowLayout::Gray }.at_depth(depth);
-    Ok(PdfPageEncoder::new(size, layout, dpi, file)?)
+    Ok(PdfPageEncoder::with_compression(
+        size,
+        layout,
+        dpi,
+        file,
+        compression,
+    )?)
 }
 
 /// The directory of the spool: `$TMPDIR` when set, else `/var/tmp` where it
@@ -209,26 +251,36 @@ pub(crate) trait PageOut {
     }
 }
 
-/// The print job being written.
+/// The print job, or the `--pdf` document, being written.
 pub(crate) struct Spool<W> {
     out: W,
+    /// The document page number of each page appended, in the order
+    /// appended: a number once for each page made from that page.
+    appended: Vec<i32>,
     /// Whether the run is interrupted: [`crate::interrupt::interrupted`].
     interrupted: fn() -> bool,
 }
 
 impl<W> Spool<W> {
     /// The job written to `out`, abandoned once the run is interrupted.
-    const fn new(out: W) -> Self {
+    pub(crate) const fn new(out: W) -> Self {
         Self {
             out,
+            appended: Vec::new(),
             interrupted: crate::interrupt::interrupted,
         }
+    }
+
+    /// What the pages were sent to, and the document page number of each
+    /// page appended, in the order appended.
+    pub(crate) fn into_parts(self) -> (W, Vec<i32>) {
+        (self.out, self.appended)
     }
 }
 
 /// The print job of this platform's route.
 #[cfg(not(windows))]
-pub(crate) type PrintSpool = Spool<cups::Document>;
+pub(crate) type PrintSpool = Spool<pdf_doc::Document>;
 /// The print job of this platform's route.
 #[cfg(windows)]
 pub(crate) type PrintSpool = Spool<windows::Job>;
@@ -338,8 +390,9 @@ impl<W: PageOut> Spool<W> {
     ///
     /// The page could not be appended.
     pub(crate) fn write_through(&mut self, sink: &PageSink, last: i32) -> Result<(), RenderError> {
-        for page in sink.pages.take_through((last, u8::MAX)) {
+        for ((page_num, _), page) in sink.pages.take_through((last, u8::MAX)) {
             self.out.write_page(&page)?;
+            self.appended.push(page_num);
         }
         Ok(())
     }
@@ -508,7 +561,7 @@ mod tests {
     use std::path::Path;
 
     use color::Gray8;
-    use encode::PdfPage;
+    use encode::{PdfCompression, PdfPage};
     use raster::Bitmap;
 
     use super::{
@@ -625,16 +678,91 @@ mod tests {
     fn pages_spool_in_page_order() {
         let sink = PageSink::new();
         let mut spool = spool(1);
-        sink.add((2, None), &gray(4, 6), (72.0, 72.0)).unwrap();
-        sink.add((1, Some(SpreadHalf::Right)), &gray(3, 5), (72.0, 72.0))
+        sink.add((2, None), &gray(4, 6), (72.0, 72.0), None)
             .unwrap();
-        sink.add((1, Some(SpreadHalf::Left)), &gray(2, 5), (72.0, 72.0))
+        sink.add(
+            (1, Some(SpreadHalf::Right)),
+            &gray(3, 5),
+            (72.0, 72.0),
+            None,
+        )
+        .unwrap();
+        sink.add((1, Some(SpreadHalf::Left)), &gray(2, 5), (72.0, 72.0), None)
             .unwrap();
-        sink.add((3, None), &gray(8, 5), (72.0, 72.0)).unwrap();
+        sink.add((3, None), &gray(8, 5), (72.0, 72.0), None)
+            .unwrap();
         spool.write_through(&sink, 2).unwrap();
         assert_eq!(spool.out.sent, [(2, 5), (3, 5), (4, 6)]);
         spool.write_through(&sink, 3).unwrap();
         assert_eq!(spool.out.sent, [(2, 5), (3, 5), (4, 6), (8, 5)]);
+    }
+
+    /// The spool keeps the document page of each page it appends: a split
+    /// spread's page twice.
+    #[test]
+    fn the_spool_records_the_page_of_each_page_appended() {
+        let sink = PageSink::new();
+        let mut spool = spool(1);
+        sink.add((5, None), &gray(4, 6), (72.0, 72.0), None)
+            .unwrap();
+        sink.add(
+            (3, Some(SpreadHalf::Right)),
+            &gray(3, 5),
+            (72.0, 72.0),
+            None,
+        )
+        .unwrap();
+        sink.add((3, Some(SpreadHalf::Left)), &gray(2, 5), (72.0, 72.0), None)
+            .unwrap();
+        sink.add((2, None), &gray(8, 5), (72.0, 72.0), None)
+            .unwrap();
+        spool.write_through(&sink, 3).unwrap();
+        spool.write_through(&sink, 5).unwrap();
+        let (out, appended) = spool.into_parts();
+        assert_eq!(out.sent, [(8, 5), (2, 5), (3, 5), (4, 6)]);
+        assert_eq!(appended, [2, 3, 3, 5]);
+    }
+
+    /// The compression and size in points of the pages sent, in order.
+    struct Coded(Vec<(PdfCompression, (f64, f64))>);
+
+    impl PageOut for Coded {
+        fn write_page(&mut self, page: &PdfPage) -> Result<(), RenderError> {
+            self.0.push((page.compression(), page.size_pts()));
+            Ok(())
+        }
+    }
+
+    /// A page is compressed as its sink says and takes the size it is
+    /// given, else that of its pixels at its resolution; a size the
+    /// document cannot hold is an error.
+    #[test]
+    fn a_page_takes_the_compression_of_its_sink_and_the_size_it_is_given() {
+        let jpeg = PdfCompression::Jpeg { quality: 60 };
+        for compression in [PdfCompression::Flate, jpeg] {
+            let sink = PageSink::with_compression(compression);
+            assert_eq!(sink.compression(), compression);
+            sink.add((1, None), &gray(144, 72), (144.0, 72.0), None)
+                .unwrap();
+            sink.add(
+                (2, None),
+                &gray(144, 72),
+                (144.0, 72.0),
+                Some((71.5, 72.25)),
+            )
+            .unwrap();
+            assert!(
+                sink.add((3, None), &gray(1, 1), (72.0, 72.0), Some((f64::NAN, 1.0)))
+                    .is_err()
+            );
+            let mut spool = Spool::new(Coded(Vec::new()));
+            spool.write_through(&sink, 3).unwrap();
+            assert_eq!(
+                spool.into_parts().0.0,
+                [(compression, (72.0, 72.0)), (compression, (71.5, 72.25))]
+            );
+        }
+        assert_eq!(PageSink::new().compression(), PdfCompression::Flate);
     }
 
     /// What [`render_pages`] observed.
@@ -679,8 +807,13 @@ mod tests {
                 u64::try_from(n - page).unwrap() * 3,
             ));
             assert_ne!(Some(page), panic, "page {page} panics");
-            sink.add((page, None), &gray(page.unsigned_abs(), 1), (72.0, 72.0))
-                .unwrap();
+            sink.add(
+                (page, None),
+                &gray(page.unsigned_abs(), 1),
+                (72.0, 72.0),
+                None,
+            )
+            .unwrap();
             let _ = peak.fetch_max(sink.pages.len(), Ordering::Relaxed);
             None
         };
@@ -761,8 +894,13 @@ mod tests {
             if page == 3 {
                 FLAG.store(true, Ordering::Relaxed);
             }
-            sink.add((page, None), &gray(page.unsigned_abs(), 1), (72.0, 72.0))
-                .unwrap();
+            sink.add(
+                (page, None),
+                &gray(page.unsigned_abs(), 1),
+                (72.0, 72.0),
+                None,
+            )
+            .unwrap();
             None
         });
         assert!(errors.is_empty());

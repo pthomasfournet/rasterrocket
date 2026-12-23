@@ -437,11 +437,11 @@ fn read_mem_available() -> Option<u64> {
 /// path they asked for.
 fn should_use_ram(config: &Config) -> bool {
     // A fax document is one file written after the last page, which no
-    // reader consumes during the run, and a print job writes no page
-    // files: neither uses RAM (`--ram` with either is refused at
-    // validation).
+    // reader consumes during the run, a print job writes no page files,
+    // and the `--pdf` document is one file completed at the path it is
+    // given: none uses RAM (`--ram` with any is refused at validation).
     !config.flags.faxing()
-        && !config.flags.printing()
+        && !config.flags.spooling()
         && use_ram_for(
             config.flags.no_ram,
             config.flags.ram || config.flags.ram_path.is_some(),

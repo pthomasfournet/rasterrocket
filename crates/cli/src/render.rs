@@ -90,7 +90,8 @@ pub(crate) enum Document<'a> {
     None,
     /// A page of the fax document.
     Fax(&'a FaxDocument),
-    /// A page of the print job, on the printer's sheet.
+    /// A page of the print job, on the printer's sheet, or of the `--pdf`
+    /// document, on no sheet.
     Print(&'a PageSink, Sheet),
 }
 
@@ -150,6 +151,9 @@ pub(crate) fn render_page(
     let size = params
         .region
         .map_or_else(|| geom.size_px(scale_x, scale_y), |r| (r.width, r.height));
+    // A page of the `--pdf` document that is a whole page of the source
+    // takes its size; any other is measured by its pixels.
+    let size_pts = config.flags.pdf_whole_pages().then_some(dims);
     match (BandOutput::of(config), document) {
         (Some(BandOutput::File(format)), Document::None) => {
             return bands::write_page_banded(
@@ -162,7 +166,15 @@ pub(crate) fn render_page(
             );
         }
         (Some(BandOutput::Print), Document::Print(sink, _)) => {
-            return bands::print_page_banded(session, page_num, config, sink, &params, (size, dpi));
+            return bands::print_page_banded(
+                session,
+                page_num,
+                config,
+                sink,
+                &params,
+                (size, dpi),
+                size_pts,
+            );
         }
         _ => {}
     }
@@ -187,7 +199,11 @@ pub(crate) fn render_page(
             document,
             turn: layout.turn,
         },
-        (Document::Print(pages, _), _) => Sink::Print { pages, dpi },
+        (Document::Print(pages, _), _) => Sink::Print {
+            pages,
+            dpi,
+            size_pts,
+        },
         _ => Sink::Files {
             spill,
             format: config.output_format(),
@@ -258,10 +274,13 @@ pub(crate) enum Sink<'a> {
         document: &'a FaxDocument,
         turn: bool,
     },
-    /// A page of the print job, rendered at `dpi`.
+    /// A page of the print job or of the `--pdf` document, rendered at
+    /// `dpi`, of `size_pts` when given and of its pixels at `dpi`
+    /// otherwise.
     Print {
         pages: &'a PageSink,
         dpi: (f64, f64),
+        size_pts: Option<(f64, f64)>,
     },
 }
 
@@ -296,8 +315,12 @@ pub(crate) fn write_cleaned(
                 document.add(page_num, page, turn)?;
                 continue;
             }
-            Sink::Print { pages, dpi } => {
-                pages.add((page_num, half), &page, dpi)?;
+            Sink::Print {
+                pages,
+                dpi,
+                size_pts,
+            } => {
+                pages.add((page_num, half), &page, dpi, size_pts)?;
                 continue;
             }
         };
@@ -349,13 +372,14 @@ impl<K: Ord + Copy, P> PageCollector<K, P> {
         Self::in_key_order(std::mem::take(&mut *lock(&self.pages)))
     }
 
-    /// The pages held under keys up to `last` inclusive, in key order,
-    /// leaving the others held.
-    pub(crate) fn take_through(&self, last: K) -> Vec<P> {
-        let taken = lock(&self.pages)
+    /// The pages held under keys up to `last` inclusive, each with its
+    /// key, in key order, leaving the others held.
+    pub(crate) fn take_through(&self, last: K) -> Vec<(K, P)> {
+        let mut taken: Vec<(K, P)> = lock(&self.pages)
             .extract_if(.., |(key, _)| *key <= last)
             .collect();
-        Self::in_key_order(taken)
+        taken.sort_unstable_by_key(|&(key, _)| key);
+        taken
     }
 
     /// How many pages are held.

@@ -306,7 +306,7 @@ impl Config {
     /// PPM and PGM files, whose pixels are still converted.
     pub(crate) fn untagged_output_warning(&self) -> Option<String> {
         let flags = &self.flags;
-        let netpbm = !(flags.png || flags.jpeg_output() || self.tiff || flags.printing());
+        let netpbm = !(flags.png || flags.jpeg_output() || self.tiff || flags.spooling());
         (flags.output_profile.is_some() && netpbm).then(|| {
             "PPM and PGM files cannot carry an ICC profile: the pages hold --output-profile's \
              device values untagged; add --png or --tiff to embed the profile"

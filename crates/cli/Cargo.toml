@@ -8,7 +8,7 @@ license.workspace    = true
 repository.workspace = true
 readme               = "README.md"
 publish     = false
-description = "The rrocket command: renders PDF pages and comic archives to PPM, PGM, PBM, PNG, JPEG or TIFF files, a fax document or a printer, with flags for resolution, page range, scaling and output format."
+description = "The rrocket command: renders PDF pages and comic archives to PPM, PGM, PBM, PNG, JPEG or TIFF files, a PDF of page images, a fax document or a printer, with flags for resolution, page range, scaling and output format."
 keywords    = ["pdf", "raster", "cli", "rasterizer", "renderer"]
 categories  = ["command-line-utilities", "multimedia::images", "rendering"]
 
@@ -53,7 +53,8 @@ rayon       = "1"
 env_logger  = { workspace = true }
 log         = { workspace = true }
 mimalloc    = { version = "3.7", default-features = false }
-# The --print spool: an anonymous temporary file.
+# The --print spool, an anonymous temporary file, and the temporary
+# sibling of the --pdf output.
 tempfile    = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

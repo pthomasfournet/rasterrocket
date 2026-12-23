@@ -2389,3 +2389,500 @@ fn preserve_black_keeps_black_ink_alone() {
         "k-plane {plane_blue:?} against {blue:?}"
     );
 }
+
+/// Three pages of 200 × 100, 100.4 × 300.7 and 612 × 792 pt, each a line
+/// of text in a standard font.
+fn three_text_pages_pdf() -> Vec<u8> {
+    let page = |size: &str| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {size}] \
+             /Resources << /Font << /F1 6 0 R >> >> /Contents 7 0 R >>"
+        )
+        .into_bytes()
+    };
+    assemble_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_vec(),
+        page("200 100"),
+        page("100.4 300.7"),
+        page("612 792"),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        stream_object("", b"BT /F1 12 Tf 10 50 Td (Page) Tj ET"),
+    ])
+}
+
+/// The size in points of each page of `pdf`.
+fn page_sizes(pdf: Vec<u8>) -> Vec<(f64, f64)> {
+    let session = open_session_from_bytes(pdf, &SessionConfig::with_policy(BackendPolicy::CpuOnly))
+        .expect("the library opens the PDF");
+    (1..=session.total_pages())
+        .map(|page| {
+            let geometry = session.page_geometry(page).expect("page geometry");
+            (geometry.width_pts, geometry.height_pts)
+        })
+        .collect()
+}
+
+/// Whether the sizes `got` equal `want` to the four decimals a media box
+/// is written with.
+fn sizes_match(got: &[(f64, f64)], want: &[(f64, f64)]) -> bool {
+    got.len() == want.len()
+        && got
+            .iter()
+            .zip(want)
+            .all(|(g, w)| (g.0 - w.0).abs() <= 1e-4 && (g.1 - w.1).abs() <= 1e-4)
+}
+
+/// `(title, page)` of each entry of the outline of `pdf`.
+fn outline_of(pdf: Vec<u8>) -> Vec<(String, Option<u32>)> {
+    open_session_from_bytes(pdf, &SessionConfig::with_policy(BackendPolicy::CpuOnly))
+        .expect("the library opens the PDF")
+        .outline()
+        .into_iter()
+        .map(|item| (item.title, item.page))
+        .collect()
+}
+
+/// `--pdf` writes one file, `OUTPUT.pdf`, holding each selected page as an
+/// image and nothing of the source's fonts.
+#[test]
+fn pdf_output_is_one_file_of_page_images() {
+    let source = three_text_pages_pdf();
+    assert!(String::from_utf8_lossy(&source).contains("/Font"));
+    let (dir, input) = workdir(&source);
+    assert_success(&rrocket(dir.path(), &input, &["--pdf", "-r", "50"]));
+    assert_eq!(outputs(dir.path()), ["out.pdf"]);
+    let pdf = std::fs::read(dir.path().join("out.pdf")).expect("read the PDF");
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(!text.contains("/Font"), "the output holds no font");
+    assert_eq!(
+        text.matches("/Subtype/Image").count(),
+        3,
+        "one image a page"
+    );
+    assert_eq!(page_sizes(pdf).len(), 3);
+
+    let (dir, input) = workdir(&source);
+    assert_success(&rrocket(
+        dir.path(),
+        &input,
+        &["--pdf", "-r", "50", "-f", "2", "-l", "3"],
+    ));
+    assert_eq!(outputs(dir.path()), ["out.pdf"]);
+    let pdf = std::fs::read(dir.path().join("out.pdf")).expect("read the PDF");
+    assert!(sizes_match(
+        &page_sizes(pdf),
+        &[(100.4, 300.7), (612.0, 792.0)]
+    ));
+}
+
+/// An output name that ends in `.pdf` is taken as it is.
+#[test]
+fn pdf_output_keeps_the_output_name_that_ends_in_pdf() {
+    let (dir, input) = workdir(&two_page_pdf());
+    for name in ["named.pdf", "UPPER.PDF"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_rrocket"))
+            .args(["--backend", "cpu", "--pdf", "-r", "50"])
+            .arg(&input)
+            .arg(dir.path().join(name))
+            .output()
+            .expect("run rrocket");
+        assert_success(&out);
+    }
+    assert_eq!(outputs(dir.path()), ["UPPER.PDF", "named.pdf"]);
+}
+
+/// A bare output name is a file of the working directory: `--pdf` writes
+/// no RAM directory and announces none.
+#[test]
+fn pdf_output_with_a_bare_name_is_written_where_it_is_named() {
+    let (dir, input) = workdir(&two_page_pdf());
+    let out = Command::new(env!("CARGO_BIN_EXE_rrocket"))
+        .current_dir(dir.path())
+        .args(["--backend", "cpu", "--pdf", "-r", "50"])
+        .arg(&input)
+        .arg("book")
+        .output()
+        .expect("run rrocket");
+    assert_success(&out);
+    assert_eq!(outputs(dir.path()), ["book.pdf"]);
+    assert!(out.stdout.is_empty(), "no RAM directory is announced");
+}
+
+/// The output is not the input: a name that resolves to the input file is
+/// refused, the input left as it was.
+#[test]
+fn pdf_output_over_the_input_is_refused() {
+    let source = two_page_pdf();
+    let (dir, input) = workdir(&source);
+    let out = Command::new(env!("CARGO_BIN_EXE_rrocket"))
+        .args(["--backend", "cpu", "--pdf", "-r", "50"])
+        .arg(&input)
+        .arg(dir.path().join("in"))
+        .output()
+        .expect("run rrocket");
+    assert!(!out.status.success(), "the input was overwritten");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("is the input"), "{stderr}");
+    assert_eq!(std::fs::read(&input).expect("read the input"), source);
+    assert_eq!(outputs(dir.path()), Vec::<String>::new());
+}
+
+/// Two runs, and a run on one thread, write the same bytes, Flate and JPEG
+/// alike.
+#[test]
+fn pdf_output_is_byte_identical_across_runs_and_thread_counts() {
+    let source = three_text_pages_pdf();
+    for flags in [&["--pdf"][..], &["--pdf", "--pdf-jpeg", "--gray"]] {
+        let run = |extra: &[&str]| {
+            let (dir, input) = workdir(&source);
+            let mut args = flags.to_vec();
+            args.extend_from_slice(&["-r", "150", "--pdf-title", "Title"]);
+            args.extend_from_slice(extra);
+            assert_success(&rrocket(dir.path(), &input, &args));
+            std::fs::read(dir.path().join("out.pdf")).expect("read the PDF")
+        };
+        let first = run(&[]);
+        assert_eq!(first, run(&[]), "{flags:?}: a second run");
+        assert_eq!(first, run(&["--threads", "1"]), "{flags:?}: one thread");
+        assert_eq!(first, run(&["--threads", "5"]), "{flags:?}: five threads");
+        // Page 3 is over 1 MiB of samples: rendered in several bands, it
+        // holds the image of the whole page.
+        assert_eq!(first, run(&["--band-mib", "1"]), "{flags:?}: in bands");
+    }
+}
+
+/// A whole page takes the source page's size, also under unequal
+/// resolutions; a page area takes its pixels over the resolution.
+#[test]
+fn pdf_pages_take_the_source_page_size() {
+    let source = three_text_pages_pdf();
+    let want = page_sizes(source.clone());
+    for flags in [&["-r", "150"][..], &["--rx", "150", "--ry", "71"]] {
+        let (dir, input) = workdir(&source);
+        let mut args = vec!["--pdf"];
+        args.extend_from_slice(flags);
+        assert_success(&rrocket(dir.path(), &input, &args));
+        let pdf = std::fs::read(dir.path().join("out.pdf")).expect("read the PDF");
+        let got = page_sizes(pdf);
+        assert!(sizes_match(&got, &want), "{flags:?}: {got:?}");
+    }
+
+    let (dir, input) = workdir(&source);
+    assert_success(&rrocket(
+        dir.path(),
+        &input,
+        &[
+            "--pdf", "-r", "150", "-x", "10", "-y", "10", "-W", "50", "-H", "50",
+        ],
+    ));
+    let pdf = std::fs::read(dir.path().join("out.pdf")).expect("read the PDF");
+    let side = 50.0 * 72.0 / 150.0;
+    let got = page_sizes(pdf);
+    assert!(sizes_match(&got, &[(side, side); 3]), "{got:?}");
+}
+
+/// `--pdf-jpeg` stores each page image as a JPEG; without it the images
+/// are Flate.
+#[test]
+fn pdf_jpeg_pages_are_dct() {
+    let (dir, input) = workdir(&two_page_pdf());
+    assert_success(&rrocket(dir.path(), &input, &["--pdf", "-r", "50"]));
+    let flate = std::fs::read(dir.path().join("out.pdf")).expect("read the PDF");
+    let text = String::from_utf8_lossy(&flate);
+    assert_eq!(text.matches("/Filter/FlateDecode").count(), 2);
+    assert_eq!(text.matches("/Filter/DCTDecode").count(), 0);
+
+    for (flag, gray) in [("--pdf-jpeg", false), ("--pdf-jpeg=40", true)] {
+        let (dir, input) = workdir(&two_page_pdf());
+        let mut args = vec!["--pdf", "-r", "50", flag];
+        if gray {
+            args.push("--gray");
+        }
+        assert_success(&rrocket(dir.path(), &input, &args));
+        let pdf = std::fs::read(dir.path().join("out.pdf")).expect("read the PDF");
+        let text = String::from_utf8_lossy(&pdf);
+        assert_eq!(text.matches("/Filter/DCTDecode").count(), 2, "{flag}");
+        assert_eq!(text.matches("/Filter/FlateDecode").count(), 0, "{flag}");
+        let colour = if gray { "/DeviceGray" } else { "/DeviceRGB" };
+        assert_eq!(text.matches(colour).count(), 2, "{flag}");
+        assert_eq!(page_sizes(pdf).len(), 2);
+    }
+}
+
+/// The information dictionary holds the title and producer given and
+/// nothing else; without either there is none.
+#[test]
+fn pdf_title_and_producer_are_written() {
+    let (dir, input) = workdir(&two_page_pdf());
+    assert_success(&rrocket(
+        dir.path(),
+        &input,
+        &[
+            "--pdf",
+            "-r",
+            "50",
+            "--pdf-title",
+            "A (short) title",
+            "--pdf-producer",
+            "p 1",
+        ],
+    ));
+    let pdf = std::fs::read(dir.path().join("out.pdf")).expect("read the PDF");
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(text.contains(r"/Title(A \(short\) title)"), "{text}");
+    assert!(text.contains("/Producer(p 1)"), "{text}");
+    for absent in ["/CreationDate", "/ModDate", "/ID", "/Author", "/Creator"] {
+        assert!(!text.contains(absent), "{absent}");
+    }
+
+    let (dir, input) = workdir(&two_page_pdf());
+    assert_success(&rrocket(dir.path(), &input, &["--pdf", "-r", "50"]));
+    let pdf = std::fs::read(dir.path().join("out.pdf")).expect("read the PDF");
+    assert!(!String::from_utf8_lossy(&pdf).contains("/Info"));
+}
+
+/// Four one-colour pages with the outline One, Two {Inner}, Three, Four:
+/// each top-level entry opens its page, `Inner` page 3.
+fn outlined_pdf() -> Vec<u8> {
+    use encode::{OutlineEntry, PdfPage, PdfWriter, RowImage};
+
+    let mut writer =
+        PdfWriter::new(Vec::new(), SampleDepth::Eight, None).expect("begin the fixture");
+    for level in [0u8, 80, 160, 240] {
+        let mut gray = raster::Bitmap::<color::Gray8>::new(8, 8, 1, false);
+        gray.data_mut().fill(level);
+        let page = PdfPage::encode(RowImage::Gray(&gray), (72.0, 72.0)).expect("encode a page");
+        writer.write_page(&page).expect("write a page");
+    }
+    let entry = |title: &str, page, level| OutlineEntry {
+        title: title.to_owned(),
+        page,
+        level,
+    };
+    writer.set_outline(vec![
+        entry("One", 0, 0),
+        entry("Two", 1, 0),
+        entry("Inner", 2, 1),
+        entry("Three", 2, 0),
+        entry("Four", 3, 0),
+    ]);
+    writer.finish().expect("finish the fixture")
+}
+
+/// The outline is copied by page: under a page range its entries open the
+/// pages written, counted from the first one written; an entry whose page
+/// is not written opens the page of its first entry below that is, and is
+/// left out with none.  `--no-outline` copies none.
+#[test]
+fn the_outline_follows_the_page_range() {
+    let source = outlined_pdf();
+    let titled = |entries: &[(&str, u32)]| -> Vec<(String, Option<u32>)> {
+        entries
+            .iter()
+            .map(|&(title, page)| (title.to_owned(), Some(page)))
+            .collect()
+    };
+    assert_eq!(
+        outline_of(source.clone()),
+        titled(&[
+            ("One", 1),
+            ("Two", 2),
+            ("Inner", 3),
+            ("Three", 3),
+            ("Four", 4)
+        ])
+    );
+
+    let run = |flags: &[&str]| {
+        let (dir, input) = workdir(&source);
+        let mut args = vec!["--pdf", "-r", "20"];
+        args.extend_from_slice(flags);
+        assert_success(&rrocket(dir.path(), &input, &args));
+        std::fs::read(dir.path().join("out.pdf")).expect("read the PDF")
+    };
+    assert_eq!(
+        outline_of(run(&[])),
+        titled(&[
+            ("One", 1),
+            ("Two", 2),
+            ("Inner", 3),
+            ("Three", 3),
+            ("Four", 4)
+        ])
+    );
+    assert_eq!(
+        outline_of(run(&["-f", "2", "-l", "3"])),
+        titled(&[("Two", 1), ("Inner", 2), ("Three", 2)])
+    );
+    // Page 2 is not written: `Two` opens the page of `Inner`.
+    assert_eq!(
+        outline_of(run(&["-f", "3"])),
+        titled(&[("Two", 1), ("Inner", 1), ("Three", 1), ("Four", 2)])
+    );
+    assert_eq!(
+        outline_of(run(&["--odd"])),
+        titled(&[("One", 1), ("Two", 2), ("Inner", 2), ("Three", 2)])
+    );
+    let bare = run(&["-f", "2", "-l", "3", "--no-outline"]);
+    assert!(!String::from_utf8_lossy(&bare).contains("/Outlines"));
+    assert_eq!(outline_of(bare), Vec::new());
+}
+
+/// Page 1 a black square, page 2 an image whose JPEG data is not a JPEG,
+/// page 3 as page 1.
+fn broken_second_page_pdf() -> Vec<u8> {
+    assemble_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Contents 6 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] \
+           /Resources << /XObject << /Im1 8 0 R >> >> /Contents 7 0 R >>"
+            .to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Contents 6 0 R >>".to_vec(),
+        stream_object("", b"0 g 10 10 20 20 re f"),
+        stream_object("", b"q 40 0 0 40 0 0 cm /Im1 Do Q"),
+        stream_object(
+            "/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray \
+             /BitsPerComponent 8 /Filter /DCTDecode",
+            b"not a jpeg",
+        ),
+    ])
+}
+
+/// A page that fails ends the run with a failure status naming the page;
+/// no file bears the output's name and no temporary file is left beside
+/// it.  An earlier file of that name is left as it was.
+#[test]
+fn a_failed_run_leaves_no_file_under_the_final_name() {
+    let (dir, input) = workdir(&broken_second_page_pdf());
+    assert_success(&rrocket(dir.path(), &input, &["--pdf", "-r", "72"]));
+    assert_eq!(outputs(dir.path()), ["out.pdf"]);
+
+    let (dir, input) = workdir(&broken_second_page_pdf());
+    let out = rrocket(dir.path(), &input, &["--pdf", "-r", "72", "--strict"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("rrocket: page 2:"), "{stderr}");
+    assert!(stderr.contains("no PDF written"), "{stderr}");
+    assert_eq!(outputs(dir.path()), Vec::<String>::new());
+
+    let earlier = dir.path().join("out.pdf");
+    std::fs::write(&earlier, b"earlier run").expect("write the earlier file");
+    let out = rrocket(dir.path(), &input, &["--pdf", "-r", "72", "--strict"]);
+    assert!(!out.status.success());
+    assert_eq!(outputs(dir.path()), ["out.pdf"]);
+    assert_eq!(std::fs::read(&earlier).expect("read it"), b"earlier run");
+}
+
+/// A document that does not open leaves no file either.
+#[test]
+fn pdf_output_of_an_unreadable_input_writes_nothing() {
+    let (dir, input) = workdir(b"not a PDF");
+    let out = rrocket(dir.path(), &input, &["--pdf"]);
+    assert!(!out.status.success());
+    assert_eq!(outputs(dir.path()), Vec::<String>::new());
+}
+
+/// The flags `--pdf` excludes are refused before anything is written, and
+/// its own flags without it.
+#[test]
+fn pdf_refusals_name_the_flag() {
+    let (dir, input) = workdir(&two_page_pdf());
+    for (flags, named) in [
+        (&["--pdf", "--png"][..], "--png"),
+        (&["--pdf", "--mono"], "--mono"),
+        (&["--pdf", "--scale-to", "500"], "--scale-to"),
+        (&["--pdf", "--pdf-jpeg", "--depth", "16"], "--depth 16"),
+        (&["--pdf-jpeg"], "--pdf output only"),
+        (&["--no-outline"], "--pdf output only"),
+    ] {
+        let out = rrocket(dir.path(), &input, flags);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{flags:?}: {stderr}");
+        assert!(stderr.contains(named), "{flags:?}: {stderr}");
+        assert_eq!(outputs(dir.path()), Vec::<String>::new(), "{flags:?}");
+    }
+}
+
+/// 16-bit pages and an output profile are held by the PDF on every
+/// platform: PDF 1.5 or later, the images of 16 bits a component, each
+/// tagged with the profile.
+#[test]
+fn pdf_output_holds_16_bit_pages_tagged_with_the_output_profile() {
+    let (dir, input) = workdir(&two_page_pdf());
+    let profile = icc_fixture("printer-gray-v4.icc");
+    let out = rrocket(
+        dir.path(),
+        &input,
+        &[
+            "--pdf",
+            "-r",
+            "50",
+            "--depth",
+            "16",
+            "--output-profile",
+            profile.to_str().expect("a UTF-8 path"),
+        ],
+    );
+    assert_success(&out);
+    let pdf = std::fs::read(dir.path().join("out.pdf")).expect("read the PDF");
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(text.starts_with("%PDF-1.7"), "a v4.3 profile needs PDF 1.7");
+    assert_eq!(text.matches("/BitsPerComponent 16").count(), 2);
+    assert_eq!(text.matches("/ColorSpace[/ICCBased 3 0 R]").count(), 2);
+}
+
+/// `SIGINT` while the pages render: rrocket begins no further page, exits
+/// with status 1 naming the interrupt, and leaves neither the PDF nor its
+/// temporary file.
+#[cfg(unix)]
+#[test]
+fn an_interrupt_leaves_no_pdf() {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let (dir, input) = workdir(&black_a4_pages(3000));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rrocket"))
+        .args(["--backend", "cpu", "--threads", "1", "--pdf", "-r", "40"])
+        .arg(&input)
+        .arg(dir.path().join("out"))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run rrocket");
+    // The temporary file is made once the document is open, just before
+    // the first page renders.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while outputs(dir.path()).is_empty() {
+        assert!(Instant::now() < deadline, "no temporary file appeared");
+        assert!(
+            child.try_wait().expect("poll rrocket").is_none(),
+            "rrocket ended before it was interrupted"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let part = outputs(dir.path());
+    let unique = |name: &String| {
+        name.strip_prefix("out.pdf.")
+            .and_then(|rest| rest.strip_suffix(".part"))
+            .is_some_and(|infix| !infix.is_empty())
+    };
+    assert!(part.len() == 1 && unique(&part[0]), "{part:?}");
+    let kill = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("run kill");
+    assert!(kill.success());
+    let mut seen = String::new();
+    let _ = child
+        .stderr
+        .take()
+        .expect("piped stderr")
+        .read_to_string(&mut seen)
+        .expect("read stderr");
+    let status = child.wait().expect("wait for rrocket");
+    assert_eq!(status.code(), Some(1), "{seen}");
+    assert!(seen.contains("no PDF written: interrupted"), "{seen}");
+    assert_eq!(outputs(dir.path()), Vec::<String>::new());
+}

@@ -23,7 +23,7 @@ use raster::Bitmap;
 use crate::args::{Config, InvertWhen, OutputFormat, ThresholdArg};
 use crate::cleanup::Page;
 use crate::naming::output_path_with_prefix;
-use crate::print::{PageSink, page_encoder};
+use crate::print::{PageSink, page_encoder, sized};
 use crate::ram::SpillPolicy;
 use crate::render::RenderError;
 use crate::tone;
@@ -33,7 +33,7 @@ use crate::tone;
 pub(crate) enum BandOutput {
     /// A file of its own.
     File(FileFormat),
-    /// The print job.
+    /// The print job or the `--pdf` document.
     Print,
 }
 
@@ -47,7 +47,8 @@ pub(crate) enum FileFormat {
 
 impl BandOutput {
     /// The output of `config` when its pages are written band by band: a
-    /// PPM, PNG or TIFF file or the print spool, under no stage that needs
+    /// PPM, PNG or TIFF file, the print spool or the `--pdf` document,
+    /// under no stage that needs
     /// the whole page (the camera stages, `--deskew`, `--clean-borders`,
     /// `--clean-background`, `--threshold sauvola`, `--invert auto` at 8
     /// bits), outside a fax document.  `None` renders pages whole.
@@ -67,7 +68,7 @@ impl BandOutput {
         {
             return None;
         }
-        if config.flags.printing() {
+        if config.flags.spooling() {
             return Some(Self::Print);
         }
         let format = match config.output_format() {
@@ -371,15 +372,15 @@ pub(crate) fn write_page_banded(
 }
 
 /// Render page `page_num` under `params`, a page of `size` pixels at
-/// `dpi`, in bands, each compressed as it completes into the print job
-/// `sink`'s page.
+/// `dpi`, in bands, each compressed as it completes into the page of the
+/// spool `sink`, a page of `size_pts` when given.
 /// A page of more than one band holds its compressed image in a file of
 /// its own until the spool takes it.
 ///
 /// # Errors
 ///
-/// The render or the encoder failed, or the page's file could not be
-/// created.
+/// The render or the encoder failed, the page's file could not be
+/// created, or the page's size was refused.
 pub(crate) fn print_page_banded(
     session: &RasterSession,
     page_num: u32,
@@ -387,6 +388,7 @@ pub(crate) fn print_page_banded(
     sink: &PageSink,
     params: &RenderParams,
     (size, dpi): ((u32, u32), (f64, f64)),
+    size_pts: Option<(f64, f64)>,
 ) -> Result<(), RenderError> {
     let model = Model::of(config);
     let layout = session.canvas_layout(page_num, params)?;
@@ -396,6 +398,7 @@ pub(crate) fn print_page_banded(
         (size, dpi),
         (rgb, config.flags.depth()),
         page_bytes > config.flags.band_bytes(),
+        sink.compression(),
     )?;
     render_into(session, page_num, params, config, |band| {
         Ok(encoder.push(band)?)
@@ -404,7 +407,7 @@ pub(crate) fn print_page_banded(
         clippy::cast_possible_wrap,
         reason = "page_num ≤ i32::MAX; validated in main before calling this function"
     )]
-    sink.push(page_num as i32, None, encoder.finish()?);
+    sink.push(page_num as i32, None, sized(encoder.finish()?, size_pts)?);
     Ok(())
 }
 

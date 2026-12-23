@@ -6,24 +6,16 @@
 //! process and freed however it ends; `lp` reads it as its standard input.
 
 use std::fs::File;
-use std::io::{BufWriter, Seek};
+use std::io::Seek;
 
 use color::SampleDepth;
-use encode::{IccProfile, PdfPage, PdfWriter};
+use encode::IccProfile;
 
-use super::{Duplex, PageOut, Spool, spool_dir};
+use super::pdf_doc::{self, Document};
+use super::{Duplex, Spool, spool_dir};
 use crate::args::Config;
 use crate::deliver;
-use crate::render::{OUTPUT_BUFFER_BYTES, RenderError};
-
-/// The print document: a PDF in an anonymous temporary file.
-pub(crate) type Document = PdfWriter<BufWriter<File>>;
-
-impl PageOut for Document {
-    fn write_page(&mut self, page: &PdfPage) -> Result<(), RenderError> {
-        Ok(Self::write_page(self, page)?)
-    }
-}
+use crate::render::RenderError;
 
 /// What `lp` is told about the job; an option not given leaves the
 /// queue's default.
@@ -95,22 +87,12 @@ fn create(depth: SampleDepth, icc: Option<&IccProfile>) -> Result<Spool<Document
             format!("cannot create a spool file in {}: {e}", dir.display()),
         )
     })?;
-    let out = PdfWriter::new(
-        BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, file),
-        depth,
-        icc,
-    )?;
-    Ok(Spool::new(out))
+    Ok(Spool::new(pdf_doc::begin(file, depth, icc)?))
 }
 
 /// Complete the document and its file, rewound to its start.
 fn finish(spool: Spool<Document>) -> Result<File, String> {
-    let mut file = spool
-        .out
-        .finish()
-        .map_err(|e| e.to_string())?
-        .into_inner()
-        .map_err(|e| e.error().to_string())?;
+    let mut file = pdf_doc::finish(spool.out).map_err(|e| e.to_string())?;
     file.rewind().map_err(|e| e.to_string())?;
     Ok(file)
 }
@@ -328,10 +310,16 @@ mod tests {
     fn pages_spool_into_the_document_in_page_order() {
         let sink = PageSink::new();
         let mut spool = create(SampleDepth::Eight, None).unwrap();
-        sink.add((2, None), &gray(4, 6), (72.0, 72.0)).unwrap();
-        sink.add((1, Some(SpreadHalf::Right)), &gray(3, 5), (72.0, 72.0))
+        sink.add((2, None), &gray(4, 6), (72.0, 72.0), None)
             .unwrap();
-        sink.add((1, Some(SpreadHalf::Left)), &gray(2, 5), (72.0, 72.0))
+        sink.add(
+            (1, Some(SpreadHalf::Right)),
+            &gray(3, 5),
+            (72.0, 72.0),
+            None,
+        )
+        .unwrap();
+        sink.add((1, Some(SpreadHalf::Left)), &gray(2, 5), (72.0, 72.0), None)
             .unwrap();
         spool.write_through(&sink, 2).unwrap();
         let mut pdf = Vec::new();
@@ -351,8 +339,10 @@ mod tests {
         let icc = encode::IccProfile::new(std::fs::read(path).unwrap()).unwrap();
         let sink = PageSink::new();
         let mut spool = create(SampleDepth::Eight, Some(&icc)).unwrap();
-        sink.add((1, None), &gray(4, 6), (72.0, 72.0)).unwrap();
-        sink.add((2, None), &gray(3, 5), (72.0, 72.0)).unwrap();
+        sink.add((1, None), &gray(4, 6), (72.0, 72.0), None)
+            .unwrap();
+        sink.add((2, None), &gray(3, 5), (72.0, 72.0), None)
+            .unwrap();
         spool.write_through(&sink, 2).unwrap();
         let mut pdf = Vec::new();
         let _ = finish(spool).unwrap().read_to_end(&mut pdf).unwrap();

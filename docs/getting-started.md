@@ -462,4 +462,10 @@ path — the crates.io packages are abandoned at 1.0.1.
 
 The CLI defaults to writing rendered pages into a fresh `/dev/shm/rrocket-<pid>-<nanos>/` tmpfs directory whenever `OUTPUT_PREFIX` looks like a bare stem (e.g. `out`, `p`), and **removes that directory when it exits or is interrupted** (Ctrl-C, `SIGTERM`, `SIGHUP`); the directory is printed on stdout so a consumer running alongside can read the pages. To keep the pages, give a path-like prefix (anything containing `/` or starting with `.`, e.g. `./out`), which writes where you asked, or pass `--no-ram`. `--ram-path <DIR>` overrides the tmpfs location. A built-in spill policy falls through to disk when available memory drops below 1 GiB or the RAM file system's free space below one page per render thread plus 64 MiB. On systems without `/dev/shm` (macOS, the BSDs, Windows) there is no default redirect and a bare stem writes to the working directory; see the [macOS guide](platforms/macos.md#writing-output-to-ram) for RAM disks there.
 
+`--pdf` writes one file instead of a file per page, a PDF holding each page as an image and the document's outline, always where it is named:
+
+```bash
+rrocket --pdf --gray -r 300 in.pdf out
+```
+
 See [cli-reference.md](cli-reference.md) for CLI usage.

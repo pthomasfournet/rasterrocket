@@ -23,7 +23,10 @@ cd rasterrocket && cargo build --release -p rasterrocket-cli
 
 Besides image files (PPM, PGM, PBM, PNG, JPEG, TIFF; 16-bit with `--depth 16`,
 from PDFs and comic archives alike,
-CMYK TIFF and JPEG with `--cmyk`), `rrocket` prints
+CMYK TIFF and JPEG with `--cmyk`), `rrocket` writes the pages as one PDF of
+page images with the document's outline (`--pdf`, Flate or JPEG pages,
+byte-identical from run to run; see the
+[CLI reference](docs/cli-reference.md#pdf-output)), prints
 through the system's print service (`--print`: CUPS on Linux and macOS, GDI
 on Windows) and writes or sends fax
 documents (`--fax`, `--fax-to`); see the [CLI reference](docs/cli-reference.md#printing).
