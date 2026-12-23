@@ -45,8 +45,9 @@ const MAX_TITLE_BYTES: usize = 16 << 20;
 pub struct OutlineItem {
     /// The entry's title; empty when it has none or one that is not a string.
     pub title: String,
-    /// The page it opens, from 1 as every page number of this API; `None` when the entry has no
-    /// destination or one that names no page of this document.
+    /// The page it opens, from 1 and numbered as the session numbers its
+    /// pages; `None` when the entry has no destination or one that names
+    /// no page the session numbers.
     pub page: Option<u32>,
     /// The number of ancestors of the entry: 0 for a top-level entry.
     pub level: u32,
@@ -70,7 +71,7 @@ impl RasterSession {
     /// Each kind of cut is logged once per call at `warn`.
     #[must_use]
     pub fn outline(&self) -> Vec<OutlineItem> {
-        read(&self.doc)
+        read(&self.doc, self.total_pages)
     }
 }
 
@@ -133,25 +134,43 @@ fn entry<'a>(doc: &Document, dict: &'a Dictionary, key: &[u8]) -> Option<Resolve
     doc.resolve(dict.get(key)?).ok()
 }
 
-/// The pages of a document by object number, from 1.
+/// The pages of a session by object number, from 1 and numbered as the
+/// session numbers them: object `o` has page `n` exactly when `n` is the
+/// least page of `1..=count` that [`Document::get_page`] resolves to `o`.
 struct Pages {
     by_object: HashMap<u32, u32>,
+    /// The session's page count.
     count: u32,
 }
 
 impl Pages {
-    fn of(doc: &Document) -> Self {
+    /// The pages of `doc` in a session of `count` pages.
+    ///
+    /// The session numbers pages by descent through the `/Count` entries
+    /// of the page tree, which on a tree whose counts describe it is the
+    /// order of a walk of the tree.  A walk that yields `count` pages
+    /// numbers them; otherwise the counts and the tree disagree, and each
+    /// page is resolved as the session resolves it.
+    fn of(doc: &Document, count: u32) -> Self {
         let mut by_object = HashMap::new();
-        let mut count = 0;
-        for (number, id) in doc.get_pages() {
-            let _ = by_object.entry(id.0).or_insert(number);
-            count = count.max(number);
+        let walked: Vec<u32> = doc.get_pages().map(|(_, id)| id.0).collect();
+        if u32::try_from(walked.len()) == Ok(count) {
+            for (number, object) in (1..=count).zip(walked) {
+                let _ = by_object.entry(object).or_insert(number);
+            }
+        } else {
+            for index in 0..count {
+                if let Ok(id) = doc.get_page(index) {
+                    let _ = by_object.entry(id.0).or_insert(index + 1);
+                }
+            }
         }
         Self { by_object, count }
     }
 
     /// The page an explicit destination array names: its first element is
-    /// a reference to a page object or a page index from 0.
+    /// a reference to a page object or a page index from 0, below the
+    /// session's page count.
     fn of_array(&self, dest: &[Object]) -> Option<u32> {
         match dest.first()? {
             Object::Reference(id) => self.by_object.get(&id.0).copied(),
@@ -262,8 +281,8 @@ fn title(doc: &Document, item: &Dictionary, budget: &mut usize, cuts: &mut Cuts)
     pdf::text_string::decode(title)
 }
 
-/// The outline of `doc`.
-fn read(doc: &Document) -> Vec<OutlineItem> {
+/// The outline of `doc` in a session of `total_pages` pages.
+fn read(doc: &Document, total_pages: u32) -> Vec<OutlineItem> {
     let Ok(catalog) = doc.catalog() else {
         return Vec::new();
     };
@@ -290,7 +309,7 @@ fn read(doc: &Document) -> Vec<OutlineItem> {
         }
     };
 
-    let pages = Pages::of(doc);
+    let pages = Pages::of(doc, total_pages);
     let named = entry(doc, &catalog, b"Dests");
     let named = named.as_ref().and_then(|named| named.as_dict());
 

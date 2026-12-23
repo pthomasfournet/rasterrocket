@@ -260,6 +260,61 @@ fn an_integer_page_index_is_taken_from_zero() {
 }
 
 #[test]
+fn pages_are_numbered_as_the_session_numbers_them() {
+    // The root counts two pages and has two kids, the first an interior
+    // node of three pages: the session's pages are the first page of that
+    // node (object 4) and the root's second kid (object 7).
+    let objects: Vec<Vec<u8>> = [
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 7 0 R] >>",
+        "<< /Type /Pages /Parent 2 0 R /Count 3 /Kids [4 0 R 5 0 R 6 0 R] >>",
+        "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 100 100] >>",
+        "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 100 100] >>",
+        "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 100 100] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+        "<< /First 9 0 R >>",
+        "<< /Title (4) /Dest [4 0 R /Fit] /Next 10 0 R >>",
+        "<< /Title (5) /Dest [5 0 R /Fit] /Next 11 0 R >>",
+        "<< /Title (6) /Dest [6 0 R /Fit] /Next 12 0 R >>",
+        "<< /Title (7) /Dest [7 0 R /Fit] /Next 13 0 R >>",
+        "<< /Title (index 1) /Dest [1 /Fit] /Next 14 0 R >>",
+        "<< /Title (index 2) /Dest [2 /Fit] >>",
+    ]
+    .iter()
+    .map(|body| body.as_bytes().to_vec())
+    .collect();
+    let session = open_session_from_bytes(
+        assemble_pdf(&objects),
+        &SessionConfig::with_policy(BackendPolicy::CpuOnly),
+    )
+    .expect("open");
+    assert_eq!(session.total_pages(), 2);
+    let outline = session.outline();
+    assert_eq!(
+        outline,
+        [
+            item("4", Some(1), 0),
+            item("5", None, 0),
+            item("6", None, 0),
+            item("7", Some(2), 0),
+            item("index 1", Some(2), 0),
+            item("index 2", None, 0),
+        ]
+    );
+    // The entries titled by an object number name that object.
+    for entry in &outline {
+        if let (Some(page), Ok(object)) = (entry.page, entry.title.parse::<u32>()) {
+            assert_eq!(
+                session.resolve_page(page).expect("page").0,
+                object,
+                "{}",
+                entry.title
+            );
+        }
+    }
+}
+
+#[test]
 fn other_actions_and_missing_destinations_have_no_page() {
     let pdf = outlined(
         "",
