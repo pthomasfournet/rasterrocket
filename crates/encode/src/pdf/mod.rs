@@ -1,9 +1,10 @@
 //! Raster pages as a PDF: each page one 8- or 16-bit image, compressed
 //! with Flate or, at 8 bits, as a baseline JPEG ([`PdfCompression`]; one
 //! file may hold both), spanning a media box of the image's size at its
-//! resolution or of a size given in points ([`PdfPage::with_size_pts`]).  A file of 16-bit pages is PDF 1.5, the first version
-//! whose images take 16 bits per component.  A file tagged with an ICC
-//! profile holds it once, as object 3, and every page image's colour space
+//! resolution or of a size given in points ([`PdfPage::with_size_pts`]).
+//! A file of 16-bit pages is PDF 1.5, the first version whose images take
+//! 16 bits per component.  A file tagged with an ICC profile, of RGB or of
+//! gray, holds it once, as object 3, and every page image's colour space
 //! is `[/ICCBased 3 0 R]`; the file's version is then at least the one
 //! that admits the profile's (PDF 1.7, Table 66: ICC 4.0 from PDF 1.5,
 //! 4.1 from 1.6, 4.2 from 1.7).
@@ -70,7 +71,7 @@ pub struct PdfWriter<W: Write> {
     /// The deepest page image the file's version admits.
     depth: SampleDepth,
     /// The colour channels of the profile every page image is tagged
-    /// with, object 3.
+    /// with, object 3: 3 or 1.
     icc_channels: Option<u8>,
     /// The document information.
     info: PdfInfo,
@@ -96,8 +97,15 @@ impl<W: Write> PdfWriter<W> {
     ///
     /// # Errors
     ///
+    /// [`EncodeError::InvalidInput`] for a profile that is neither RGB nor
+    /// gray, as the page images are, with nothing written;
     /// [`EncodeError::Io`] on a write failure.
     pub fn new(out: W, depth: SampleDepth, icc: Option<&IccProfile>) -> Result<Self, EncodeError> {
+        if icc.is_some_and(|icc| !matches!(icc.channels(), 1 | 3)) {
+            return Err(EncodeError::InvalidInput(
+                "a PDF of RGB and gray page images takes an RGB or a gray ICC profile",
+            ));
+        }
         let mut out = Counting { out, written: 0 };
         let minor = match depth {
             SampleDepth::Eight => 4,
@@ -180,9 +188,10 @@ impl<W: Write> PdfWriter<W> {
                 "a 16-bit page image needs a PDF 1.5 file: make the writer for 16-bit pages",
             ));
         }
+        let page_channels = if page.rgb { 3 } else { 1 };
         let space = match self.icc_channels {
             None => format!("/{}", device_space(page.rgb)),
-            Some(channels) if (channels == 3) == page.rgb => "[/ICCBased 3 0 R]".to_owned(),
+            Some(channels) if channels == page_channels => "[/ICCBased 3 0 R]".to_owned(),
             Some(_) => {
                 return Err(EncodeError::InvalidInput(
                     "a page image of another colour space than the PDF's ICC profile",

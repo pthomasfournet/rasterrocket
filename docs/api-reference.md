@@ -1562,6 +1562,12 @@ writer.set_outline(vec![OutlineEntry { title: "Chapter 1".into(), page: 0, level
 let out = writer.finish()?;
 ```
 
+`PdfWriter::new(out, depth, icc)` takes the deepest page image the file
+holds (`SampleDepth::Sixteen` makes it PDF 1.5) and an optional
+`IccProfile`, RGB or gray, that every page image is of and is tagged with;
+a CMYK profile is `EncodeError::InvalidInput`, with nothing written, and so
+is a page of another colour space than the profile's at `write_page`.
+
 **The same input writes the same bytes.** The same build of the library,
 given the same page images, options, outline and information, writes the
 same bytes. A file holds no date, no identifier and no string but those it
