@@ -1239,12 +1239,13 @@ pub enum ImagePdfError {
     Cancelled,
     Write(EncodeError),
     Empty,                                    // the document has no page
-    Session(&'static str),                    // output profile or wide working space
+    Session(&'static str),                    // the session has an output profile
+    Options(&'static str),                    // an unusable option, named in the text (dpi)
     Open(RasterError),                        // pdf_file_to_image_pdf could not open the input
 }
 ```
 
-`pdf_to_image_pdf` writes every page of the session's document, in order, to `out` as a PDF of page images, and returns the sink with a report. `pdf_file_to_image_pdf` does the same for a file, which it opens read-only in a CPU session of the default configuration (`SessionConfig::with_policy(BackendPolicy::CpuOnly)`: the crop box, no added rotation, not strict). `PdfCompression` and `PdfInfo` are re-exported from `rasterrocket-encode`.
+`pdf_to_image_pdf` writes every page of the session's document, in order, to `out` as a PDF of page images, and returns the sink with a report. `pdf_file_to_image_pdf` does the same for a file, which it opens read-only in a CPU session of the default configuration (`SessionConfig::with_policy(BackendPolicy::CpuOnly)`: the crop box, no added rotation, not strict). `PdfCompression`, `PdfInfo` and `OutlineEntry` are re-exported from `rasterrocket-encode`.
 
 ```rust
 use rasterrocket::{ImagePdfOptions, PdfCompression, pdf_file_to_image_pdf};
@@ -1256,7 +1257,7 @@ let out = std::io::BufWriter::new(std::fs::File::create("out.pdf")?);
 let (_out, report) = pdf_file_to_image_pdf("in.pdf".as_ref(), out, &options)?;
 ```
 
-**The session decides how pages render; the options decide how they are written.** Page box, added rotation, strict mode, annotations and antialiasing are the session's; a caller that wants the media box or strict mode opens its own session. Pages are 8-bit, rendered as `render_page_gray` (gray) or `render_page_rgb_with` (RGB) render them for that session, without deskew. A session with an output profile, or with a working space other than sRGB, is refused with `ImagePdfError::Session` before anything is written: the page images are untagged `DeviceGray` / `DeviceRGB`.
+**The session decides how pages render; the options decide how they are written.** Page box, added rotation, strict mode, annotations and antialiasing are the session's; a caller that wants the media box or strict mode opens its own session. Pages are 8-bit, rendered as `render_page_gray` (gray) or `render_page_rgb_with` (RGB) render them for that session, without deskew. A session with an output profile is refused with `ImagePdfError::Session` before anything is written: the page images are untagged `DeviceGray` / `DeviceRGB`. A session without one composites in sRGB (the wide working space needs an output profile to open).
 
 What the output holds:
 
@@ -1269,7 +1270,7 @@ What the output holds:
 
 **Memory.** Pages are taken `window` at a time; the pages of a window render and compress in parallel on the current rayon pool (the global one, or the pool the call is `install`ed in), are written in order and are dropped before the next window starts. The call holds at most `window` compressed pages and one canvas per rayon thread, whatever the page count.
 
-**Errors.** A page whose render or encoding fails ends the call with `ImagePdfError::Page`, naming the lowest-numbered failing page of its window, whatever the order the renders ran in; the pages above it in the window that had not started are not rendered, and no page is replaced by a blank one. The call fails on what the render call fails on for that session: a default session draws a page around a damaged image or content stream and logs it, a strict one fails the page. An encoding failure (a JPEG page with a side over 65 535 px) is reported as `RasterError::InvalidOptions` in `source`. `cancel` is checked before each window and inside each render, and gives `ImagePdfError::Cancelled`. A failing sink gives `ImagePdfError::Write`. **After `Page`, `Cancelled` or `Write` the sink holds part of a file: discard it.** The source is only read.
+**Errors.** A page whose render or encoding fails ends the call with `ImagePdfError::Page`, naming the lowest-numbered failing page of its window, whatever the order the renders ran in; the pages above it in the window that had not started are not rendered, and no page is replaced by a blank one. The call fails on what the render call fails on for that session: a default session draws a page around a damaged image or content stream and logs it, a strict one fails the page. An encoding failure (a JPEG page with a side over 65 535 px) is reported as `RasterError::InvalidOptions` in `source`. `cancel` is checked before anything is written, before each window and inside each render, and gives `ImagePdfError::Cancelled`; a token raised before the call leaves the sink untouched. A `dpi` that is NaN, infinite, zero or negative gives `ImagePdfError::Options` before anything is written. A failing sink gives `ImagePdfError::Write`. **After `Page`, `Cancelled` or `Write` the sink holds part of a file: discard it.** The source is only read.
 
 ```rust
 pub fn outline_entries(

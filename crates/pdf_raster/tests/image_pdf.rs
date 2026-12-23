@@ -15,8 +15,9 @@ use std::sync::Arc;
 use common::{assemble_pdf, stream_object};
 use rasterrocket::{
     BackendPolicy, CancelToken, ImagePdfColor, ImagePdfError, ImagePdfOptions, ImagePdfReport,
-    OutlineItem, OutputProfile, PdfCompression, RasterOptions, RasterSession, SessionConfig,
-    open_session_from_bytes, pdf_file_to_image_pdf, pdf_to_image_pdf, render_page_gray,
+    OutlineEntry, OutlineItem, OutputProfile, PdfCompression, RasterOptions, RasterSession,
+    SessionConfig, open_session_from_bytes, outline_entries, pdf_file_to_image_pdf,
+    pdf_to_image_pdf, render_page_gray,
 };
 
 /// The page sizes of [`source`], in points.
@@ -250,6 +251,12 @@ fn gray_and_rgb_and_jpeg_pages_render_back() {
             "/DeviceGray",
             "/DCTDecode",
         ),
+        (
+            ImagePdfColor::Rgb,
+            PdfCompression::Jpeg { quality: 80 },
+            "/DeviceRGB",
+            "/DCTDecode",
+        ),
     ] {
         let mut options = options();
         options.color = color;
@@ -286,15 +293,114 @@ fn a_failing_page_fails_the_call_and_is_named() {
 }
 
 #[test]
-fn a_cancelled_call_returns_cancelled() {
+fn a_call_cancelled_beforehand_writes_nothing() {
     let token = CancelToken::new();
     token.cancel();
     let mut options = options();
     options.cancel = Some(token);
-    let result = pdf_to_image_pdf(&open(source()), Vec::new(), &options);
+    let mut out = Vec::new();
+    let result = pdf_to_image_pdf(&open(source()), &mut out, &options);
     assert!(
         matches!(result, Err(ImagePdfError::Cancelled)),
-        "{result:?}"
+        "{:?}",
+        result.map(|(_, report)| report)
+    );
+    assert!(out.is_empty(), "{} bytes written", out.len());
+}
+
+/// A sink that raises `token` once it holds more than `after` bytes.
+struct Cancelling {
+    bytes: usize,
+    after: usize,
+    token: CancelToken,
+}
+
+impl Write for Cancelling {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes += buf.len();
+        if self.bytes > self.after {
+            self.token.cancel();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_call_cancelled_between_windows_returns_cancelled() {
+    // More bytes than precede the first page, and fewer than end it.
+    const IN_THE_FIRST_PAGE: usize = 64;
+    let whole = convert(&options()).0.len();
+
+    // The token is raised by the bytes of the first window, one page.
+    let token = CancelToken::new();
+    let mut options = options();
+    options.cancel = Some(token.clone());
+    options.window = NonZeroUsize::new(1);
+    let mut sink = Cancelling {
+        bytes: 0,
+        after: IN_THE_FIRST_PAGE,
+        token,
+    };
+    let result = pdf_to_image_pdf(&open(source()), &mut sink, &options);
+    assert!(
+        matches!(result, Err(ImagePdfError::Cancelled)),
+        "{:?}",
+        result.map(|(_, report)| report)
+    );
+    assert!(
+        sink.bytes > IN_THE_FIRST_PAGE && sink.bytes < whole,
+        "{} of {whole} bytes written",
+        sink.bytes
+    );
+}
+
+#[test]
+fn an_unusable_resolution_is_an_options_error_and_writes_nothing() {
+    for dpi in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -72.0] {
+        for color in [ImagePdfColor::Gray, ImagePdfColor::Rgb] {
+            let mut options = ImagePdfOptions::new(dpi);
+            options.color = color;
+            let mut out = Vec::new();
+            match pdf_to_image_pdf(&open(source()), &mut out, &options) {
+                Err(ImagePdfError::Options(why)) => assert!(why.contains("dpi"), "{why}"),
+                other => panic!("{dpi} dpi {color:?}: {:?}", other.map(|(_, report)| report)),
+            }
+            assert!(out.is_empty(), "{dpi} dpi: {} bytes written", out.len());
+        }
+    }
+}
+
+#[test]
+fn a_document_without_pages_is_empty() {
+    let pdf = assemble_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [] /Count 0 >>".to_vec(),
+    ]);
+    let mut out = Vec::new();
+    let result = pdf_to_image_pdf(&open(pdf), &mut out, &options());
+    assert!(
+        matches!(result, Err(ImagePdfError::Empty)),
+        "{:?}",
+        result.map(|(_, report)| report)
+    );
+    assert!(out.is_empty(), "{} bytes written", out.len());
+}
+
+#[test]
+fn the_outline_mapping_gives_the_writer_s_entries() {
+    let (entries, dropped): (Vec<OutlineEntry>, u32) =
+        outline_entries(&[item("Only", 2, 0)], |page| {
+            usize::try_from(page).ok()?.checked_sub(1)
+        });
+    assert_eq!(dropped, 0);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        (entries[0].title.as_str(), entries[0].page, entries[0].level),
+        ("Only", 1, 0)
     );
 }
 

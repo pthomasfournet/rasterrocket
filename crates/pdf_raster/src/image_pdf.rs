@@ -20,8 +20,7 @@ use rayon::prelude::*;
 
 use crate::{
     BackendPolicy, CancelToken, Pixels, RasterError, RasterOptions, RasterSession, RenderParams,
-    SessionConfig, WorkingSpace, open_session, outline_entries, render_page_gray,
-    render_page_rgb_with,
+    SessionConfig, open_session, outline_entries, render_page_gray, render_page_rgb_with,
 };
 
 /// The colour of the page images of an image PDF.
@@ -37,7 +36,8 @@ pub enum ImagePdfColor {
 /// How [`pdf_to_image_pdf`] renders and writes the pages.
 #[derive(Clone, Debug)]
 pub struct ImagePdfOptions {
-    /// The resolution of the page images, in pixels per inch.
+    /// The resolution of the page images, in pixels per inch: finite and
+    /// greater than zero.
     pub dpi: f32,
     /// The colour of the page images.  Default [`ImagePdfColor::Gray`].
     pub color: ImagePdfColor,
@@ -49,7 +49,8 @@ pub struct ImagePdfOptions {
     pub info: PdfInfo,
     /// Copy the source's outline.  Default `true`.
     pub copy_outline: bool,
-    /// Checked before each window of pages and inside each render.
+    /// Checked before anything is written, before each window of pages
+    /// and inside each render.
     pub cancel: Option<CancelToken>,
     /// The number of pages rendered before any of them is written, and so
     /// the number of compressed pages held at once.  Default `None`: twice
@@ -107,6 +108,9 @@ pub enum ImagePdfError {
     /// The session renders in a way an untagged 8-bit image PDF cannot
     /// hold.
     Session(&'static str),
+    /// An option has a value no file can be written from; the text names
+    /// the option.
+    Options(&'static str),
     /// [`pdf_file_to_image_pdf`] could not open the input.
     Open(RasterError),
 }
@@ -118,7 +122,7 @@ impl std::fmt::Display for ImagePdfError {
             Self::Cancelled => f.write_str("cancelled"),
             Self::Write(e) => write!(f, "cannot write the PDF: {e}"),
             Self::Empty => f.write_str("the document has no page"),
-            Self::Session(why) => f.write_str(why),
+            Self::Session(why) | Self::Options(why) => f.write_str(why),
             Self::Open(e) => write!(f, "cannot open the input: {e}"),
         }
     }
@@ -129,7 +133,7 @@ impl std::error::Error for ImagePdfError {
         match self {
             Self::Page { source, .. } | Self::Open(source) => Some(source),
             Self::Write(e) => Some(e),
-            Self::Cancelled | Self::Empty | Self::Session(_) => None,
+            Self::Cancelled | Self::Empty | Self::Session(_) | Self::Options(_) => None,
         }
     }
 }
@@ -157,27 +161,44 @@ impl std::error::Error for ImagePdfError {
 ///
 /// # Errors
 ///
-/// - [`ImagePdfError::Session`] when `session` has an output profile or a
-///   working space other than sRGB; nothing is written.
+/// - [`ImagePdfError::Options`] when [`ImagePdfOptions::dpi`] is not
+///   finite or not greater than zero; nothing is written.
+/// - [`ImagePdfError::Session`] when `session` has an output profile;
+///   nothing is written.
 /// - [`ImagePdfError::Empty`] for a document without pages; nothing is
 ///   written.
 /// - [`ImagePdfError::Page`] for the lowest-numbered page of its window
 ///   that did not render or encode; the pages above it in the window that
 ///   had not started are not rendered.
-/// - [`ImagePdfError::Cancelled`] when the token is raised.
+/// - [`ImagePdfError::Cancelled`] when the token is raised; nothing is
+///   written when it was raised before the call.
 /// - [`ImagePdfError::Write`] when the sink fails.
 ///
-/// After any of the last three the sink holds part of a file: discard
-/// it.
+/// After any of the last three the sink may hold part of a file:
+/// discard it.
 pub fn pdf_to_image_pdf<W: Write>(
     session: &RasterSession,
     out: W,
     options: &ImagePdfOptions,
 ) -> Result<(W, ImagePdfReport), ImagePdfError> {
+    if !(options.dpi.is_finite() && options.dpi > 0.0) {
+        return Err(ImagePdfError::Options(
+            "dpi must be finite and greater than zero",
+        ));
+    }
     check_session(session)?;
     let total = session.total_pages();
     if total == 0 {
         return Err(ImagePdfError::Empty);
+    }
+    let cancelled = || {
+        options
+            .cancel
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+    };
+    if cancelled() {
+        return Err(ImagePdfError::Cancelled);
     }
     let window = options.window.map_or_else(
         || 2 * rayon::current_num_threads().max(1),
@@ -206,11 +227,7 @@ pub fn pdf_to_image_pdf<W: Write>(
 
     let mut first = 1_u32;
     loop {
-        if options
-            .cancel
-            .as_ref()
-            .is_some_and(CancelToken::is_cancelled)
-        {
+        if cancelled() {
             return Err(ImagePdfError::Cancelled);
         }
         let last = total.min(first.saturating_add(window - 1));
@@ -284,17 +301,14 @@ pub fn pdf_file_to_image_pdf<W: Write>(
 
 /// Refuse a session whose pages are not sRGB: the page images are written
 /// as `DeviceGray` or `DeviceRGB` without a profile.
-fn check_session(session: &RasterSession) -> Result<(), ImagePdfError> {
+///
+/// A session without an output profile composites in sRGB: the wide
+/// working space is refused without a profile when the session opens.
+const fn check_session(session: &RasterSession) -> Result<(), ImagePdfError> {
     if session.output_profile().is_some() {
         return Err(ImagePdfError::Session(
             "the session converts its pages to an output profile, and the page images of an \
              image PDF are untagged: open the session without an output profile",
-        ));
-    }
-    if crate::output::working_space(session, None) != WorkingSpace::Srgb {
-        return Err(ImagePdfError::Session(
-            "the session composites its pages in a wide working space, and the page images of \
-             an image PDF are untagged sRGB: open the session with the sRGB working space",
         ));
     }
     Ok(())

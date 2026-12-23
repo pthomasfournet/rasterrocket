@@ -210,7 +210,7 @@ pub use config::{
 };
 #[cfg(device_pages)]
 pub use device_pages::DevicePageCounts;
-pub use encode::{PdfCompression, PdfInfo};
+pub use encode::{OutlineEntry, PdfCompression, PdfInfo};
 pub use error::{BudgetExceeded, RasterError};
 pub use gcv::{GcvBudget, GcvError, GcvImage, encode_for_gcv};
 pub use gray::{rgb_into_gray, rgb_to_gray, rgb16_into_gray16, rgb16_to_gray16};
