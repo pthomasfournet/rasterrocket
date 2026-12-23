@@ -2764,7 +2764,11 @@ fn a_failed_run_leaves_no_file_under_the_final_name() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("rrocket: page 2:"), "{stderr}");
-    assert!(stderr.contains("no PDF written"), "{stderr}");
+    let named = format!(
+        "no PDF written: pages of {} failed to render",
+        dir.path().join("out.pdf").display()
+    );
+    assert!(stderr.contains(&named), "{stderr}");
     assert_eq!(outputs(dir.path()), Vec::<String>::new());
 
     let earlier = dir.path().join("out.pdf");
@@ -2773,6 +2777,47 @@ fn a_failed_run_leaves_no_file_under_the_final_name() {
     assert!(!out.status.success());
     assert_eq!(outputs(dir.path()), ["out.pdf"]);
     assert_eq!(std::fs::read(&earlier).expect("read it"), b"earlier run");
+}
+
+/// Run `rrocket --pdf` on `input`, writing `<dir>/out.pdf`, in a process
+/// that can write no byte to a file: each write fails as the file being
+/// too large.
+#[cfg(unix)]
+fn rrocket_pdf_unable_to_write(dir: &Path, input: &Path, args: &[&str]) -> Output {
+    // An ignored signal stays ignored in the program the shell becomes,
+    // so a write past the limit fails instead of ending the process.
+    Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$@\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_rrocket"))
+        .args(["--backend", "cpu", "--pdf"])
+        .args(args)
+        .arg(input)
+        .arg(dir.join("out"))
+        .output()
+        .expect("run rrocket under sh")
+}
+
+/// A document whose bytes cannot be written, while pages are appended or
+/// once the last is in, ends the run with status 1 and a message naming
+/// the output, and leaves neither the output nor its temporary file.
+#[cfg(unix)]
+#[test]
+fn a_pdf_that_cannot_be_written_names_the_output() {
+    // Two small pages stay in the write buffer until the document is
+    // completed; six hundred pass through it as they are appended.
+    for (source, resolution) in [(two_page_pdf(), "50"), (black_a4_pages(600), "20")] {
+        let (dir, input) = workdir(&source);
+        let out = rrocket_pdf_unable_to_write(dir.path(), &input, &["-r", resolution]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        let named = format!(
+            "no PDF written: cannot write {}: ",
+            dir.path().join("out.pdf").display()
+        );
+        assert!(stderr.contains(&named), "{stderr}");
+        assert!(stderr.contains("File too large"), "{stderr}");
+        assert_eq!(outputs(dir.path()), Vec::<String>::new());
+    }
 }
 
 /// A document that does not open leaves no file either.
@@ -2883,6 +2928,10 @@ fn an_interrupt_leaves_no_pdf() {
         .expect("read stderr");
     let status = child.wait().expect("wait for rrocket");
     assert_eq!(status.code(), Some(1), "{seen}");
-    assert!(seen.contains("no PDF written: interrupted"), "{seen}");
+    let named = format!(
+        "no PDF written: interrupted before {} was complete",
+        dir.path().join("out.pdf").display()
+    );
+    assert!(seen.contains(&named), "{seen}");
     assert_eq!(outputs(dir.path()), Vec::<String>::new());
 }

@@ -58,7 +58,7 @@ pub(crate) fn begin(config: &Config) -> Result<PdfOut, String> {
         .map_err(cannot_create)?
         .into_parts();
     let document = pdf_doc::begin(file, config.flags.depth(), config.output_icc())
-        .map_err(|e| format!("cannot write {}: {e}", part.display()))?;
+        .map_err(|e| cannot_write(&part, e))?;
     Ok(PdfOut {
         spool: Spool::new(document),
         part,
@@ -116,7 +116,23 @@ fn first_appended(appended: &[i32]) -> impl Fn(u32) -> Option<usize> {
     }
 }
 
+/// The message for the document of `path` whose bytes could not be
+/// written, for `error`.
+pub(crate) fn cannot_write(path: &Path, error: impl std::fmt::Display) -> String {
+    format!("cannot write {}: {error}", path.display())
+}
+
+/// The message for the document of `path` an interrupt left incomplete.
+pub(crate) fn interrupted(path: &Path) -> String {
+    format!("interrupted before {} was complete", path.display())
+}
+
 impl PdfOut {
+    /// The name the complete document takes.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The spool the pages are appended to.
     pub(crate) const fn spool(&mut self) -> &mut Spool<Document> {
         &mut self.spool
@@ -143,9 +159,9 @@ impl PdfOut {
             document.set_outline(entries);
         }
         // The file is closed before it is renamed.
-        drop(pdf_doc::finish(document).map_err(|e| e.to_string())?);
+        drop(pdf_doc::finish(document).map_err(|e| cannot_write(&path, e))?);
         if crate::interrupt::interrupted() {
-            return Err("interrupted".to_owned());
+            return Err(interrupted(&path));
         }
         part.persist(&path).map_err(|e| {
             format!(

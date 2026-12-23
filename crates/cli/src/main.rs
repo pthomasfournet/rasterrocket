@@ -347,13 +347,22 @@ fn main() -> ExitCode {
         let pages_failed = !errors.is_empty();
         let status = diagnostics::report_errors(errors, &config);
         if interrupt::interrupted() {
-            return fail("no PDF written: interrupted");
+            return fail(format_args!(
+                "no PDF written: {}",
+                pdf_out::interrupted(pdf.path())
+            ));
         }
         if let Some(e) = spool_error {
-            return fail(format_args!("no PDF written: {e}"));
+            return fail(format_args!(
+                "no PDF written: {}",
+                pdf_out::cannot_write(pdf.path(), e)
+            ));
         }
         if pages_failed {
-            note!("rrocket: no PDF written: pages failed to render");
+            note!(
+                "rrocket: no PDF written: pages of {} failed to render",
+                pdf.path().display()
+            );
             return status;
         }
         return match pdf.complete(&session, &config) {

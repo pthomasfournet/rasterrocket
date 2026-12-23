@@ -414,7 +414,8 @@ file beside the output (`OUTPUT.pdf.<random>.part`) that takes the output's
 name once the last page is in it. If a page fails to render (the run then
 exits with status 1 naming the page, the pages not yet started skipped), the
 output cannot be written, or the run is interrupted, the temporary file is
-removed and an earlier file of the output's name is left as it was; only a
+removed, an earlier file of the output's name is left as it was and the
+message ("no PDF written: …") names the output; only a
 process killed outright leaves a `.part` file. The output is always written
 where it is named, also for a bare name such as `out`: RAM output does not
 apply, `--ram` and `--ram-path` are refused and `--no-ram` changes nothing.
