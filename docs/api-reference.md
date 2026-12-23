@@ -436,6 +436,7 @@ impl RasterSession {
     pub fn page_geometry(&self, page_num: u32) -> Result<PageGeometry, RasterError>
     pub fn page_size_px(&self, page_num: u32, dpi: f32) -> Result<(u32, u32), RasterError>
     pub fn canvas_layout(&self, page_num: u32, params: &RenderParams) -> Result<CanvasLayout, RasterError>
+    pub fn outline(&self) -> Vec<OutlineItem>                        // the document outline, in document order
     #[cfg(feature = "cache")]
     pub const fn image_cache(&self) -> Option<&gpu::cache::ImageCache>  // diagnostics; CUDA, Vulkan or Direct3D 12
     #[cfg(any(feature = "vulkan", all(windows, feature = "d3d12")))]
@@ -449,6 +450,21 @@ An opened, read-only document. `Sync + Send` — safe to share across Rayon thre
 `unsupported_features` lists the document-level features the renderer ignores, found when the session opens: JavaScript attached to the catalog (`OpenAction`, `DocumentActions`), the `/Names /JavaScript` tree (`NameTree`), `/AcroForm /AA` (`FormActions`) or the `/AA` of a field in the `/AcroForm /Fields` tree (`FormFields`), an XFA form, and a portable collection, in that order; see [`UnsupportedFeature`](#unsupportedfeature). A page's own are in `PageDiagnostics::unsupported_features`.
 
 `canvas_layout` is the layout of the canvas a render of the page under `params` paints on, which the byte budget counts: ink (`CanvasSamples::Ink`) for a CMYK page, a page simulating overprint or one whose page group composites in CMYK, 16-bit samples in the wide working space; `RenderParams::canvas_layout` is the layout of a page with neither. `page_geometry` reads a page's size, rotation, `UserUnit` and boxes without parsing its content; see [`PageGeometry`](#pagegeometry). `geometry.size_px(scale_x, scale_y)` is the bitmap size a render at those scales produces, so an embedder can size buffers or plan tiles before rendering. `page_size_px(page_num, dpi)` is that size for a whole-page render at `dpi` (scale `dpi / 72` on both axes, rounded to nearest as the renderer rounds it; deskew keeps it), and it fails with the `InvalidOptions`, `PageDegenerate`, `PageTooLarge` or `PageExceedsCeiling` that render would.
+
+`outline` reads the document's outline (its bookmarks) in document order, each entry after its parent and before its parent's next sibling; it is empty for a document without one.
+
+```rust
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineItem {
+    pub title: String,      // "" when the entry has no title string
+    pub page: Option<u32>,  // the page it opens, from 1; None without a destination in this document
+    pub level: u32,         // 0 for a top-level entry, one more per ancestor
+}
+```
+
+`title` is the entry's text string decoded (PDFDocEncoding, or UTF-16BE or UTF-8 with a byte order mark). `page` comes from the entry's `/Dest`, or without one from its action when that is a `/GoTo`: an explicit destination (a page reference, or a page index from 0), or a named one looked up in the catalogue's `/Dests` dictionary and then in the `/Names /Dests` name tree, where the value is a destination or a dictionary holding one under `/D`. Other actions (a URI, a destination in another file) and destinations that name no page of the document give `None`. In an encrypted document opened with `decrypt_authorized`, titles and destination names are read decrypted.
+
+`outline` returns no error: a damaged outline is a shorter one. An entry that is not a dictionary, or one linked a second time (a `/Next` or `/First` cycle), ends its chain of siblings there, and the entries read before it are kept. At most 100 000 entries are read, and at most 16 MiB of title strings, past which titles are empty; a name tree is descended at most 64 levels, each node read once, and a node's `/Limits` are used to skip it only when they are two strings in order. Each kind of cut is logged once per call at `warn`. Every call reads the outline again; nothing is cached in the session.
 
 ---
 

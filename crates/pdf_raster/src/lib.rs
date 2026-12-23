@@ -123,6 +123,7 @@ mod gray;
 mod hold;
 mod open;
 pub mod ordered;
+mod outline;
 mod output;
 pub(crate) mod page;
 mod page_buffer;
@@ -215,6 +216,7 @@ pub use open::{
     RasterSession, open_session, open_session_from_bytes, open_session_from_reader,
     open_session_from_shared, prescan_session,
 };
+pub use outline::OutlineItem;
 pub use page::{
     CanvasLayout, DEFAULT_BAND_BYTES, DEFAULT_MAX_PAGE_BYTES, MAX_PX_SIDE,
     gray8_into_rendered_page, gray8_to_rendered_page, gray16_into_rendered_page,
