@@ -199,7 +199,8 @@ impl Pages {
 type Keys = BTreeSet<Arc<[u8]>>;
 
 /// The target of the outline entry `item`: that of its `/Dest`, or
-/// without one of the `/D` of its action when that is a `/GoTo`.
+/// without one of the `/D` of its action when that is a `/GoTo`.  A
+/// `/Dest` that is null, directly or through references, is no `/Dest`.
 fn target(
     doc: &Document,
     pages: &Pages,
@@ -212,10 +213,11 @@ fn target(
             explicit_or_named(doc, pages, named, wanted, &dest)
         })
     };
-    if let Some(dest) = item.get(b"Dest")
-        && !matches!(dest, Object::Null)
-    {
-        return of(doc.resolve(dest).ok());
+    if let Some(dest) = item.get(b"Dest") {
+        match doc.resolve(dest) {
+            Ok(dest) if matches!(*dest, Object::Null) => {}
+            dest => return of(dest.ok()),
+        }
     }
     let Some(action) = entry(doc, item, b"A") else {
         return Target::Page(None);

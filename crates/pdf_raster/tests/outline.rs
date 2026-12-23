@@ -315,6 +315,29 @@ fn pages_are_numbered_as_the_session_numbers_them() {
 }
 
 #[test]
+fn a_null_destination_falls_back_to_the_action() {
+    let pdf = outlined(
+        "",
+        &[
+            "<< /First 7 0 R >>",
+            "<< /Title (direct) /Dest null /A << /S /GoTo /D [4 0 R /Fit] >> /Next 8 0 R >>",
+            "<< /Title (referenced) /Dest 9 0 R /A << /S /GoTo /D [5 0 R /Fit] >> /Next 10 0 R >>",
+            "null",
+            "<< /Title (unreadable) /Dest 99 0 R /A << /S /GoTo /D [3 0 R /Fit] >> >>",
+        ],
+    );
+    assert_eq!(
+        outline_of(pdf),
+        [
+            item("direct", Some(2), 0),
+            item("referenced", Some(3), 0),
+            // A `/Dest` that cannot be read is a destination without a page.
+            item("unreadable", None, 0),
+        ]
+    );
+}
+
+#[test]
 fn other_actions_and_missing_destinations_have_no_page() {
     let pdf = outlined(
         "",
