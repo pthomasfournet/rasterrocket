@@ -46,11 +46,10 @@ jobs:
         with:
           components: llvm-tools-preview
 
-      # nasm assembles the x86 kernels of the AV1 decoder (crates/rav1d).
       # LLVM BOLT is packaged as `bolt-N`; the newest one in the archive is
       # installed, and its llvm-bolt and merge-fdata are passed to the
       # script by path.
-      - name: Install nasm and LLVM BOLT
+      - name: Install LLVM BOLT
         run: |
           sudo apt-get update -qq
           version="$(apt-cache search --names-only '^bolt-[0-9]+$' \
@@ -59,7 +58,7 @@ jobs:
             echo "::error::no bolt-N package in the apt archive"
             exit 1
           fi
-          sudo apt-get install -y --no-install-recommends nasm "bolt-$version"
+          sudo apt-get install -y --no-install-recommends "bolt-$version"
           bin="/usr/lib/llvm-$version/bin"
           for tool in llvm-bolt merge-fdata; do
             [[ -x "$bin/$tool" ]] || { echo "::error::$bin/$tool missing"; exit 1; }
