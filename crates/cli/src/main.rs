@@ -256,11 +256,11 @@ fn main() -> ExitCode {
     } else {
         None
     };
-    let print_pages = print::PageSink::with_compression(config.flags.pdf_compression());
+    let spool_pages = print::PageSink::with_compression(config.flags.pdf_compression());
     let document = match (&fax, &spool, &pdf) {
         (Some(fax), _, _) => render::Document::Fax(fax),
-        (_, Some(spool), _) => render::Document::Print(&print_pages, print::Sheet::of(spool)),
-        (_, _, Some(_)) => render::Document::Print(&print_pages, print::Sheet::default()),
+        (_, Some(spool), _) => render::Document::Spool(&spool_pages, print::Sheet::of(spool)),
+        (_, _, Some(_)) => render::Document::Spool(&spool_pages, print::Sheet::default()),
         (None, None, None) => render::Document::None,
     };
     // A fax document, print job or PDF is made whole or not at all: once
@@ -297,10 +297,10 @@ fn main() -> ExitCode {
     // Pages of a print job or of the PDF are appended to the spool in page
     // order as they finish (see `print`); other pages render in one pass.
     let (errors, spool_error) = match (spool.as_mut(), pdf.as_mut()) {
-        (Some(spool), _) => spool.render_job(&print_pages, &pages, &pool, render_one),
+        (Some(spool), _) => spool.render_job(&spool_pages, &pages, &pool, render_one),
         (None, Some(pdf)) => pdf
             .spool()
-            .render_job(&print_pages, &pages, &pool, render_one),
+            .render_job(&spool_pages, &pages, &pool, render_one),
         (None, None) => {
             // One page per rayon job: the default splitter hands the first
             // pages to one worker as an unsplit run, so slow pages at the

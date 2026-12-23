@@ -90,9 +90,9 @@ pub(crate) enum Document<'a> {
     None,
     /// A page of the fax document.
     Fax(&'a FaxDocument),
-    /// A page of the print job, on the printer's sheet, or of the `--pdf`
-    /// document, on no sheet.
-    Print(&'a PageSink, Sheet),
+    /// A page of the spool: of the print job, on the printer's sheet, or
+    /// of the `--pdf` document, on no sheet.
+    Spool(&'a PageSink, Sheet),
 }
 
 /// Render one page and write it to the appropriate output file.
@@ -127,13 +127,13 @@ pub(crate) fn render_page(
     let dims = (geom.width_pts, geom.height_pts);
     let fax_layout = match document {
         Document::Fax(_) => Some(fax::layout(dims, config.y_dpi())),
-        Document::None | Document::Print(..) => None,
+        Document::None | Document::Spool(..) => None,
     };
     // The scales are set once the page's resolution is known, which under
     // `--print` depends on the canvas the other parameters choose.
     let mut params = config.render_params(effective_policy);
     let dpi = match document {
-        Document::Print(_, sheet) if config.print_dpi_per_page() => {
+        Document::Spool(_, sheet) if config.print_dpi_per_page() => {
             config.print_page_dpi(dims, sheet, session.canvas_layout(page_num, &params)?)
         }
         _ => config.dpi(),
@@ -165,8 +165,8 @@ pub(crate) fn render_page(
                 size,
             );
         }
-        (Some(BandOutput::Print), Document::Print(sink, _)) => {
-            return bands::print_page_banded(
+        (Some(BandOutput::Spool), Document::Spool(sink, _)) => {
+            return bands::spool_page_banded(
                 session,
                 page_num,
                 config,
@@ -199,7 +199,7 @@ pub(crate) fn render_page(
             document,
             turn: layout.turn,
         },
-        (Document::Print(pages, _), _) => Sink::Print {
+        (Document::Spool(pages, _), _) => Sink::Spool {
             pages,
             dpi,
             size_pts,
@@ -274,10 +274,10 @@ pub(crate) enum Sink<'a> {
         document: &'a FaxDocument,
         turn: bool,
     },
-    /// A page of the print job or of the `--pdf` document, rendered at
-    /// `dpi`, of `size_pts` when given and of its pixels at `dpi`
-    /// otherwise.
-    Print {
+    /// A page of the spool, the print job or the `--pdf` document,
+    /// rendered at `dpi`, of `size_pts` when given and of its pixels at
+    /// `dpi` otherwise.
+    Spool {
         pages: &'a PageSink,
         dpi: (f64, f64),
         size_pts: Option<(f64, f64)>,
@@ -290,7 +290,7 @@ pub(crate) enum Sink<'a> {
 /// [`ocr_prep::prepare`]) and the tone operations (see [`tone::prepare`]),
 /// then hand each resulting page, one or the `a`/`b` halves of a split
 /// spread, to `sink`: a file each (see [`output_path_with_prefix`]), the
-/// fax document or the print job.
+/// fax document or the spool.
 ///
 /// Shared by the PDF render path and the comic-archive path.
 pub(crate) fn write_cleaned(
@@ -315,7 +315,7 @@ pub(crate) fn write_cleaned(
                 document.add(page_num, page, turn)?;
                 continue;
             }
-            Sink::Print {
+            Sink::Spool {
                 pages,
                 dpi,
                 size_pts,

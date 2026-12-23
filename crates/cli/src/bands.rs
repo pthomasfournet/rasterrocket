@@ -33,8 +33,8 @@ use crate::tone;
 pub(crate) enum BandOutput {
     /// A file of its own.
     File(FileFormat),
-    /// The print job or the `--pdf` document.
-    Print,
+    /// The spool: the print job or the `--pdf` document.
+    Spool,
 }
 
 /// The format of a page file written band by band.
@@ -69,7 +69,7 @@ impl BandOutput {
             return None;
         }
         if config.flags.spooling() {
-            return Some(Self::Print);
+            return Some(Self::Spool);
         }
         let format = match config.output_format() {
             OutputFormat::Ppm => FileFormat::Ppm,
@@ -381,7 +381,7 @@ pub(crate) fn write_page_banded(
 ///
 /// The render or the encoder failed, the page's file could not be
 /// created, or the page's size was refused.
-pub(crate) fn print_page_banded(
+pub(crate) fn spool_page_banded(
     session: &RasterSession,
     page_num: u32,
     config: &Config,
