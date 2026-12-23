@@ -165,6 +165,11 @@ pub(crate) fn decode(
     let exported = export_symbols(&mut ctx)?;
 
     let retained_contexts = if ctx.header.flags.bitmap_context_retained {
+        // Every dictionary of a file may retain its contexts.
+        let bytes = size_of_val(ctx.a_ctx.generic_region_contexts.as_slice())
+            + size_of_val(ctx.a_ctx.refinement_region_contexts.as_slice());
+        budget.charge_memory(bytes as u64 * 8)?;
+
         Some(RetainedContexts {
             template: ctx.header.flags.template,
             refinement_template: ctx.header.flags.refinement_template,
@@ -951,27 +956,48 @@ mod tests {
         )
     }
 
-    /// The dictionary charges its symbol and width lists, the collective
-    /// bitmap, the symbol cut from it with its shared allocation, and the
-    /// export list, which shares the symbol instead of copying it; one bit
-    /// less than their sum is refused.
-    #[test]
-    fn dictionary_charges_every_allocation() {
-        let data = one_symbol_dictionary(64);
+    /// The bits a dictionary of [`one_symbol_dictionary`]`(64)` is charged: its
+    /// symbol and width lists, the collective bitmap, the symbol cut from it
+    /// with its shared allocation, and the export list, which shares the
+    /// symbol instead of copying it.
+    fn one_symbol_dictionary_bits() -> u64 {
         let bitmap_bits = 64 * 64;
         let list_entry_bits = core::mem::size_of::<Arc<Bitmap>>() as u64 * 8;
         let shared_bits =
             (core::mem::size_of::<Bitmap>() + 2 * core::mem::size_of::<usize>()) as u64 * 8;
-        let total =
-            list_entry_bits + 32 + bitmap_bits + bitmap_bits + shared_bits + list_entry_bits;
 
-        let dictionary = decode_dictionary(&data, &Budget::with_limits(total, 0)).unwrap();
+        list_entry_bits + 32 + bitmap_bits + bitmap_bits + shared_bits + list_entry_bits
+    }
+
+    /// A dictionary decodes within `bits` of memory and is refused one bit
+    /// less.
+    fn assert_charged(data: &[u8], bits: u64) {
+        let dictionary = decode_dictionary(data, &Budget::with_limits(bits, 0)).unwrap();
         assert_eq!(dictionary.exported_symbols.len(), 1);
 
         assert_eq!(
-            decode_dictionary(&data, &Budget::with_limits(total - 1, 0)).err(),
+            decode_dictionary(data, &Budget::with_limits(bits - 1, 0)).err(),
             Some(DecodeError::Overflow(OverflowError::MemoryBudget))
         );
+    }
+
+    #[test]
+    fn dictionary_charges_every_allocation() {
+        assert_charged(&one_symbol_dictionary(64), one_symbol_dictionary_bits());
+    }
+
+    /// The contexts a dictionary retains for later ones (7.4.2.2) are kept
+    /// as long as its symbols and charged like them.
+    #[test]
+    fn retained_contexts_are_charged() {
+        let mut data = one_symbol_dictionary(64);
+        // Bit 9 of the flags: the bitmap coding contexts are retained.
+        data[0] |= 0x02;
+        let contexts = (1 << Template::Template0.context_bits())
+            + (1 << RefinementTemplate::Template0.context_bits());
+        let bits = contexts * core::mem::size_of::<ArithmeticDecoderContext>() as u64 * 8;
+
+        assert_charged(&data, one_symbol_dictionary_bits() + bits);
     }
 
     /// The symbol ID of an aggregate is the plain SBSYMCODELEN-bit number

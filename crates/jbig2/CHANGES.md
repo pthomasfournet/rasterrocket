@@ -208,6 +208,22 @@ wrote them with their tests. The base in `UPSTREAM.toml` is unchanged;
   intermediate one failed the page, an immediate one was dropped or, in
   strict mode, failed the page. Tests: `composite::regions_outside_page`,
   `composite::refinement_region_outside_page`.
+- `b74fa666f` (#2146) with `7d5a38f2f` (#2152), adapted: a context holds
+  its Qe and both next states in one `u32`, the C register reads up to 32
+  bits ahead, and A is kept as its distance to the next renormalization,
+  so a more probable symbol costs one subtraction and one comparison.
+  Decoding is unchanged, for damaged data too: a stuffed byte that borrows
+  from Chigh is read only when a shift needs it (#2152), and
+  `is_exhausted` leaves out the bytes still in the lookahead, so rows stop
+  at the same place as before. Upstream's exhaustion rule (65 536 markers)
+  is not taken. The contexts a symbol dictionary retains, now 288 KiB with
+  template 0, are charged to the memory budget; they were not. The decoder
+  is no longer the same as that of the JPEG 2000 fork. Tests:
+  `arithmetic_decoder::tests::decisions_match_the_flow_charts` (against
+  the flow charts of Annex G on noise full of markers and stuffed bytes),
+  `decode::symbol::tests::retained_contexts_are_charged`. User cycles of
+  the decoder over 2 339 images from 238 PDFs, one thread, Ryzen 9
+  9900X3D: about −12 %.
 
 ## Upstream review (2026-10-30)
 
