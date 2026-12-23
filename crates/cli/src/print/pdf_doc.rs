@@ -2,11 +2,12 @@
 //! resolution (see [`encode::PdfWriter`]), in a file.  The print job of
 //! the CUPS route and the `--pdf` output are both this document.
 
+use std::fmt;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{self, BufWriter};
 
 use color::SampleDepth;
-use encode::{IccProfile, PdfPage, PdfWriter};
+use encode::{EncodeError, IccProfile, PdfPage, PdfWriter};
 
 use super::PageOut;
 use crate::render::{OUTPUT_BUFFER_BYTES, RenderError};
@@ -38,15 +39,35 @@ pub(crate) fn begin(
     )?)
 }
 
+/// Why a document could not be completed, worded as the failure alone:
+/// the caller names the document.
+#[derive(Debug)]
+pub(crate) enum FinishError {
+    /// The writer refused to complete the document.
+    Encode(EncodeError),
+    /// The bytes still buffered could not be written to the file.
+    Io(io::Error),
+}
+
+impl fmt::Display for FinishError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Encode(e) => e.fmt(f),
+            Self::Io(e) => e.fmt(f),
+        }
+    }
+}
+
 /// Complete `document` and return its file, every byte handed to it.
 ///
 /// # Errors
 ///
 /// No page was written, an outline entry opens a page that was not, or
 /// the file could not be written.
-pub(crate) fn finish(document: Document) -> Result<File, RenderError> {
-    Ok(document
-        .finish()?
+pub(crate) fn finish(document: Document) -> Result<File, FinishError> {
+    document
+        .finish()
+        .map_err(FinishError::Encode)?
         .into_inner()
-        .map_err(std::io::IntoInnerError::into_error)?)
+        .map_err(|e| FinishError::Io(e.into_error()))
 }

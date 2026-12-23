@@ -352,8 +352,32 @@ mod tests {
         assert_eq!(text.matches("/ColorSpace[/ICCBased 3 0 R]").count(), 2);
     }
 
+    /// A document that cannot be completed is reported in the encoder's
+    /// own words.
     #[test]
     fn an_empty_document_is_refused() {
-        assert!(finish(create(SampleDepth::Eight, None).unwrap()).is_err());
+        let error = finish(create(SampleDepth::Eight, None).unwrap()).unwrap_err();
+        assert_eq!(error, "cannot encode: a PDF needs at least one page");
+    }
+
+    /// A document whose last bytes cannot be written is reported as the
+    /// system's error alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_document_that_cannot_be_flushed_is_reported_as_the_system_error() {
+        use crate::print::Spool;
+        use crate::print::pdf_doc;
+
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let mut spool = Spool::new(pdf_doc::begin(full, SampleDepth::Eight, None).unwrap());
+        let sink = PageSink::new();
+        sink.add((1, None), &gray(4, 6), (72.0, 72.0), None)
+            .unwrap();
+        spool.write_through(&sink, 1).unwrap();
+        let error = finish(spool).unwrap_err();
+        assert_eq!(error, "No space left on device (os error 28)");
     }
 }
