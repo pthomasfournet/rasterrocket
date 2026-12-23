@@ -98,18 +98,6 @@ impl HuffmanTable {
         Ok(Self::from_dynamic(nodes))
     }
 
-    /// Build a uniform Huffman table where all symbols have the same code length.
-    ///
-    /// This is used for symbol ID encoding (6.5.8.2.3): "For each value of i from
-    /// 0 to SDNUMINSYMS + NSYMSDECODED – 1, set SBSYMCODES[i] to the binary
-    /// representation of i using a SBSYMCODELEN-bit string."
-    pub(crate) fn build_uniform(num_symbols: u32, code_length: u32) -> Result<Self> {
-        let lines: Vec<TableLine> = (0..num_symbols)
-            .map(|i| TableLine::new(i as i32, code_length as u8, 0))
-            .collect();
-        Self::build(&lines)
-    }
-
     /// Insert the code of a table line into the Huffman tree.
     fn insert_code(nodes: &mut Vec<HuffmanNode>, code: &[bool], line: &TableLine) -> Result<()> {
         let mut node_index = 0;
@@ -566,5 +554,30 @@ impl StandardHuffmanTables {
     /// Get Table B.15 (`TABLE_O`).
     pub(crate) fn table_o(&self) -> &HuffmanTable {
         self.table_o.get(|| HuffmanTable::from_inline(TABLE_O))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build(prefix_lengths: &[u8]) -> Result<HuffmanTable> {
+        let lines: Vec<_> = (0..)
+            .zip(prefix_lengths)
+            .map(|(value, &length)| TableLine::new(value, length, 0))
+            .collect();
+
+        HuffmanTable::build(&lines)
+    }
+
+    #[test]
+    fn more_codes_than_a_length_holds() {
+        assert!(build(&[1, 1, 1]).is_err());
+        assert!(build(&[1, 1, 255]).is_err());
+    }
+
+    #[test]
+    fn long_prefixes() {
+        assert!(build(&[1, 255, 255]).is_ok());
     }
 }

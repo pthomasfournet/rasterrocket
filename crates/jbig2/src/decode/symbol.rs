@@ -8,7 +8,7 @@ use crate::bitmap::{Bitmap, WORD_BITS};
 use crate::budget::Budget;
 use crate::decode::generic::{decode_bitmap_mmr, parse_adaptive_template_pixels};
 use crate::decode::text::{
-    DecodeContext, ReferenceCorner, SymbolSet, TextRegionContexts, TextRegionFlags,
+    DecodeContext, ReferenceCorner, SymbolIdCodes, SymbolSet, TextRegionContexts, TextRegionFlags,
     TextRegionHeader, TextRegionHuffmanFlags, decode_with,
 };
 use crate::decode::{
@@ -344,18 +344,8 @@ fn decode_aggregation_bitmap(
 
     let symbol_code_length = 32 - (ctx.total_symbols() - 1).leading_zeros();
 
-    let symbol_id_table = if use_huffman {
-        if ctx.h_ctx.aggregation_symbol_codes.is_none() {
-            ctx.h_ctx.aggregation_symbol_codes = Some(HuffmanTable::build_uniform(
-                ctx.total_symbols(),
-                symbol_code_length.max(1),
-            )?);
-        }
-
-        ctx.h_ctx.aggregation_symbol_codes.clone()
-    } else {
-        None
-    };
+    let symbol_id_codes =
+        use_huffman.then(|| SymbolIdCodes::Uniform(symbol_code_length.max(1) as u8));
 
     let huffman_flags = if use_huffman {
         Some(TextRegionHuffmanFlags {
@@ -394,7 +384,7 @@ fn decode_aggregation_bitmap(
         huffman_flags,
         refinement_at_pixels: ctx.header.refinement_at_pixels.clone(),
         num_instances: aggregation_instance_count,
-        symbol_id_table,
+        symbol_id_codes,
         data: &[], // Data comes from parent decoder context, not the header.
         strict: ctx.header.strict,
     };
@@ -550,9 +540,6 @@ struct HuffmanContext<'a> {
     /// `SDHUFFAGGINST`
     aggregation_instance_count_table: &'a HuffmanTable,
     export_run_length_table: &'a HuffmanTable,
-    /// The symbol ID codes of aggregations (6.5.8.2.3), which are the same
-    /// for all of them.
-    aggregation_symbol_codes: Option<HuffmanTable>,
     reader: Reader<'a>,
 }
 
@@ -611,7 +598,6 @@ impl<'a> HuffmanContext<'a> {
             collective_bitmap_size_table,
             aggregation_instance_count_table,
             export_run_length_table,
-            aggregation_symbol_codes: None,
         })
     }
 }
@@ -986,5 +972,40 @@ mod tests {
             decode_dictionary(&data, &Budget::with_limits(total - 1, 0)).err(),
             Some(DecodeError::Overflow(OverflowError::MemoryBudget))
         );
+    }
+
+    /// The symbol ID of an aggregate is the plain SBSYMCODELEN-bit number
+    /// (6.5.8.2.3). An ID beyond the declared symbols is out of range, and
+    /// its cost does not depend on how many symbols the header declares.
+    #[test]
+    fn aggregate_symbol_ids_are_fixed_length_codes() {
+        let tables = StandardHuffmanTables::new();
+
+        for num_symbols in [3, MAX_SYMBOLS - 1] {
+            let mut bits = huffman_code(tables.table_d(), Some(1));
+            bits.extend(huffman_code(tables.table_b(), Some(1)));
+            // REFAGGNINST, then the initial STRIPT, the strip's delta T and
+            // the first S coordinate.
+            bits.extend(huffman_code(tables.table_a(), Some(2)));
+            bits.extend(huffman_code(tables.table_k(), Some(1)));
+            bits.extend(huffman_code(tables.table_k(), Some(1)));
+            bits.extend(huffman_code(tables.table_f(), Some(0)));
+            // The all-ones symbol ID, equal to `num_symbols`, then R_I = 0.
+            let id_bits = num_symbols.ilog2() + 1;
+            bits.extend(core::iter::repeat_n(true, id_bits as usize));
+            bits.push(false);
+
+            // SDHUFF, SDREFAGG and SDRTEMPLATE 1.
+            let mut data = 0x1003_u16.to_be_bytes().to_vec();
+            data.extend_from_slice(&1_u32.to_be_bytes());
+            data.extend_from_slice(&num_symbols.to_be_bytes());
+            data.extend(pack(&bits));
+
+            assert_eq!(
+                decode_dictionary(&data, &Budget::with_limits(1 << 31, 1 << 20)).err(),
+                Some(DecodeError::Symbol(SymbolError::OutOfRange)),
+                "{num_symbols} symbols"
+            );
+        }
     }
 }

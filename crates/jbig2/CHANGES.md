@@ -192,6 +192,15 @@ wrote them with their tests. The base in `UPSTREAM.toml` is unchanged;
 - `113b8f105` (#1894) `integration::register_decoding_hook` registers once
   under a `std::sync::Once` and reports `false` when `image` already holds
   a `jbig2` hook.
+- `a49faaed4` (#2037) The symbol IDs of an aggregate in a Huffman-coded
+  symbol dictionary (6.5.8.2.3) are read as fixed-length bit strings. They
+  were decoded with a Huffman table over every input and declared new
+  symbol, a tree of up to 2^22 nodes that a few header bytes could request
+  outside the memory budget. Valid streams decode the same. An ID beyond the
+  declared symbols, which failed the dictionary, is now treated as any other
+  undefined symbol: skipped in lenient mode, `SymbolError::OutOfRange` in
+  strict mode. Test:
+  `decode::symbol::tests::aggregate_symbol_ids_are_fixed_length_codes`.
 
 ## Upstream review (2026-10-30)
 

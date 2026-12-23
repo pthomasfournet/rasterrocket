@@ -325,7 +325,7 @@ pub(crate) enum DecodeContext<'a, 'b> {
     Huffman {
         reader: &'a mut Reader<'b>,
         tables: TextRegionHuffmanTables<'a>,
-        symbol_codes: &'a HuffmanTable,
+        symbol_codes: &'a SymbolIdCodes,
         gr_contexts: &'a mut [ArithmeticDecoderContext],
     },
     Arithmetic {
@@ -359,7 +359,7 @@ impl<'a, 'b> DecodeContext<'a, 'b> {
             .ok_or(HuffmanError::InvalidSelection)?;
         let tables = select_huffman_tables(huffman_flags, referred_tables, standard_tables)?;
         let symbol_codes = header
-            .symbol_id_table
+            .symbol_id_codes
             .as_ref()
             .ok_or(HuffmanError::MissingTables)?;
 
@@ -455,7 +455,13 @@ impl<'a, 'b> DecodeContext<'a, 'b> {
                 reader,
                 symbol_codes,
                 ..
-            } => symbol_codes.decode_no_oob(reader).map(|v| v as usize),
+            } => match symbol_codes {
+                SymbolIdCodes::Table(table) => table.decode_no_oob(reader).map(|v| v as usize),
+                SymbolIdCodes::Uniform(length) => reader
+                    .read_bits(*length)
+                    .map(|v| v as usize)
+                    .ok_or(ParseError::UnexpectedEof.into()),
+            },
             DecodeContext::Arithmetic {
                 decoder, contexts, ..
             } => Ok(contexts.iaid.decode(decoder) as usize),
@@ -873,9 +879,19 @@ pub(crate) struct TextRegionHeader<'a> {
     pub(crate) huffman_flags: Option<TextRegionHuffmanFlags>,
     pub(crate) refinement_at_pixels: Vec<AdaptiveTemplatePixel>,
     pub(crate) num_instances: u32,
-    pub(crate) symbol_id_table: Option<HuffmanTable>,
+    pub(crate) symbol_id_codes: Option<SymbolIdCodes>,
     pub(crate) data: &'a [u8],
     pub(crate) strict: bool,
+}
+
+/// The codes of the symbol IDs of a Huffman-coded text region (`SBSYMCODES`).
+#[derive(Debug, Clone)]
+pub(crate) enum SymbolIdCodes {
+    /// The table a text region segment carries (7.4.3.1.7).
+    Table(HuffmanTable),
+    /// The code of an ID is its binary representation in this many bits, as
+    /// in the aggregates of a symbol dictionary (6.5.8.2.3).
+    Uniform(u8),
 }
 
 impl TextRegionHeader<'_> {
@@ -965,8 +981,11 @@ pub(crate) fn parse<'a>(
 
     let num_instances = reader.read_u32().ok_or(ParseError::UnexpectedEof)?;
 
-    let symbol_id_table = if flags.use_huffman {
-        Some(decode_symbol_id_huffman_table(reader, num_symbols)?)
+    let symbol_id_codes = if flags.use_huffman {
+        Some(SymbolIdCodes::Table(decode_symbol_id_huffman_table(
+            reader,
+            num_symbols,
+        )?))
     } else {
         None
     };
@@ -979,7 +998,7 @@ pub(crate) fn parse<'a>(
         huffman_flags,
         refinement_at_pixels,
         num_instances,
-        symbol_id_table,
+        symbol_id_codes,
         data,
         strict,
     })
