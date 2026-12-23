@@ -700,22 +700,26 @@ fn postprocess_glyphs_arabic(_: &ShapePlan, font: &ShaperFont<'_, '_>, buffer: &
     apply_stch(font, buffer);
 }
 
-// http://www.unicode.org/reports/tr53/
+// https://www.unicode.org/reports/tr53/
+// Unicode Modifier_Combining_Mark property (PropList.txt).
 static MODIFIER_COMBINING_MARKS: &[u32] = &[
-    0x0654, // ARABIC HAMZA ABOVE
-    0x0655, // ARABIC HAMZA BELOW
-    0x0658, // ARABIC MARK NOON GHUNNA
-    0x06DC, // ARABIC SMALL HIGH SEEN
-    0x06E3, // ARABIC SMALL LOW SEEN
-    0x06E7, // ARABIC SMALL HIGH YEH
-    0x06E8, // ARABIC SMALL HIGH NOON
-    0x08CA, // ARABIC SMALL HIGH FARSI YEH
-    0x08CB, // ARABIC SMALL HIGH YEH BARREE WITH TWO DOTS BELOW
-    0x08CD, // ARABIC SMALL HIGH ZAH
-    0x08CE, // ARABIC LARGE ROUND DOT ABOVE
-    0x08CF, // ARABIC LARGE ROUND DOT BELOW
-    0x08D3, // ARABIC SMALL LOW WAW
-    0x08F3, // ARABIC SMALL HIGH WAW
+    0x0654,  // ARABIC HAMZA ABOVE
+    0x0655,  // ARABIC HAMZA BELOW
+    0x0658,  // ARABIC MARK NOON GHUNNA
+    0x06DC,  // ARABIC SMALL HIGH SEEN
+    0x06E3,  // ARABIC SMALL LOW SEEN
+    0x06E7,  // ARABIC SMALL HIGH YEH
+    0x06E8,  // ARABIC SMALL HIGH NOON
+    0x08CA,  // ARABIC SMALL HIGH FARSI YEH
+    0x08CB,  // ARABIC SMALL HIGH YEH BARREE WITH TWO DOTS BELOW
+    0x08CD,  // ARABIC SMALL HIGH ZAH
+    0x08CE,  // ARABIC LARGE ROUND DOT ABOVE
+    0x08CF,  // ARABIC LARGE ROUND DOT BELOW
+    0x08D3,  // ARABIC SMALL LOW WAW
+    0x08F3,  // ARABIC SMALL HIGH WAW
+    0x10EF4, // ARABIC SMALL LOW NOON WITH FATHA
+    0x10EF6, // ARABIC SMALL LOW NOON WITH DAMMA
+    0x10EF9, // ARABIC MARK CROWN
 ];
 
 fn reorder_marks_arabic(_: &ShapePlan, buffer: &mut Buffer, start: usize, end: usize) {
@@ -805,3 +809,32 @@ pub const ARABIC_SHAPER: OtShaper = OtShaper {
     zero_width_marks: ZeroWidthMarks::ByGdefLate,
     fallback_position: true,
 };
+
+#[cfg(test)]
+mod tests {
+    use crate::{Buffer, ClusterLevel, Direction, Font, ShapeOptions, ShaperFont};
+
+    /// Modifier combining marks are drawn before the vowel marks they
+    /// follow in the text.
+    #[test]
+    fn modifier_marks_precede_vowel_marks() {
+        let data: &'static [u8] =
+            include_bytes!("../../../tests/fonts/in-house/TradArabicTest.ttf");
+        let font = Font::new(data, 0).unwrap();
+        for mark in ['\u{0654}', '\u{10EF4}', '\u{10EF6}', '\u{10EF9}'] {
+            let mut buffer = Buffer::new();
+            buffer.push_str(&alloc::format!("\u{0628}\u{064E}{mark}"));
+            buffer.set_cluster_level(ClusterLevel::Characters);
+            buffer.set_direction(Direction::RightToLeft);
+            buffer.guess_segment_properties();
+            crate::shape(&ShaperFont::new(&font), &mut buffer, ShapeOptions::new()).unwrap();
+            let clusters: alloc::vec::Vec<u32> = buffer
+                .glyph_infos()
+                .iter()
+                .map(|info| info.cluster)
+                .collect();
+            // Byte offsets, in visual order: vowel, modifier mark, letter.
+            assert_eq!(clusters, [2, 4, 0], "U+{:04X}", mark as u32);
+        }
+    }
+}
