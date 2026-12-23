@@ -33,7 +33,7 @@ use crate::headers::{
 use crate::huffman::HuffmanTable;
 use crate::idct::{choose_idct_1x1_func, choose_idct_4x4_func, choose_idct_func};
 use crate::marker::Marker;
-use crate::misc::SOFMarkers;
+use crate::misc::{try_filled, SOFMarkers};
 use crate::upsampler::{
     choose_horizontal_samp_function, choose_hv_samp_function, choose_v_samp_function,
     generic_sampler, upsample_no_op,
@@ -289,7 +289,7 @@ where
     pub fn decode(&mut self) -> Result<Vec<u8>, DecodeErrors> {
         self.decode_headers()?;
         let size = self.output_buffer_size().unwrap();
-        let mut out = vec![0; size];
+        let mut out = try_filled(0, size)?;
         self.decode_into(&mut out)?;
         Ok(out)
     }
@@ -505,7 +505,11 @@ where
                 self.max_coefficient_bytes
             )));
         }
-        Ok(lens.map(|len| vec![value; len]))
+        let mut planes = [const { Vec::new() }; MAX_COMPONENTS];
+        for (plane, len) in planes.iter_mut().zip(lens) {
+            *plane = try_filled(value, len)?;
+        }
+        Ok(planes)
     }
     /// Assembles the extended XMP segments once they hold as many bytes as
     /// they declare.  They are examined then and dropped, complete or not,

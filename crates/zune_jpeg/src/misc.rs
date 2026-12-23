@@ -9,6 +9,8 @@
 //!Miscellaneous stuff
 #![allow(dead_code)]
 
+use alloc::vec;
+use alloc::vec::Vec;
 use core::cmp::max;
 use core::fmt;
 
@@ -167,6 +169,18 @@ impl fmt::Debug for SOFMarkers {
             Self::LosslessArithmetic => write!(f, "Lossless (sequential) arithmetic coding"),
         }
     }
+}
+
+/// A vector of `len` times `value`, or an error when the memory cannot be
+/// had (`vec!` aborts the process).
+///
+/// The reservation is a trial: `vec!` then gets zeroed pages from the
+/// allocator without writing them, which filling a reserved vector would.
+pub(crate) fn try_filled<V: Clone>(value: V, len: usize) -> Result<Vec<V>, DecodeErrors> {
+    Vec::<V>::new()
+        .try_reserve_exact(len)
+        .map_err(|_| DecodeErrors::FormatStatic("Not enough memory for the image"))?;
+    Ok(vec![value; len])
 }
 
 /// Set up component parameters.
