@@ -51,7 +51,7 @@ jobs:
     env:
       SECONDS_PER_TARGET: ${{ inputs.seconds || '600' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install nightly toolchain
         uses: dtolnay/rust-toolchain@nightly
@@ -65,7 +65,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qpdf
 
       - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry

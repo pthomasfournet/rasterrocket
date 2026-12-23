@@ -36,7 +36,7 @@ jobs:
       # panic backtraces readable at half the size of full debug info.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # The classification logic of the reference-comparison harnesses; the
       # harnesses themselves need reference renderers the runner lacks.
@@ -56,7 +56,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qpdf nasm liblcms2-utils
 
       - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -144,7 +144,7 @@ jobs:
     name: aarch64 cross-check (NEON)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install stable toolchain + aarch64 target
         uses: dtolnay/rust-toolchain@stable
@@ -152,7 +152,7 @@ jobs:
           targets: aarch64-unknown-linux-gnu
 
       - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -209,7 +209,7 @@ jobs:
         if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
 
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -217,7 +217,7 @@ jobs:
           components: clippy
 
       - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -359,7 +359,7 @@ jobs:
     name: Fuzz targets (build)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install nightly toolchain
         uses: dtolnay/rust-toolchain@nightly
@@ -370,7 +370,7 @@ jobs:
           tool: cargo-fuzz
 
       - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -400,12 +400,12 @@ jobs:
     name: Minimum toolchain (Rust 1.100)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100
       - name: Install nasm
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends nasm
       - name: Cache Cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -434,7 +434,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -455,7 +455,7 @@ jobs:
           if (-not (Test-Path "$env:WINDIR\System32\d3d12SDKLayers.dll")) { throw 'the D3D12 debug layer is not installed' }
 
       - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -551,7 +551,7 @@ jobs:
     name: Formatting and spelling
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
