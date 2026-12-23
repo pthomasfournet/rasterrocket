@@ -422,7 +422,8 @@ unique to the run, so no later run writes to it or removes it, and a
 leftover `.part` file is safe to delete. The output is always written
 where it is named, also for a bare name such as `out`: RAM output does not
 apply, `--ram` and `--ram-path` are refused and `--no-ram` changes nothing.
-An output that is the input file is refused.
+An output that is the input file is refused, and so is one with no file
+name (a name ending in a path separator, `.` or `..`): name the PDF.
 
 **Refused with `--pdf`**, at start-up, exit status 1, nothing written:
 `--png`, `--jpeg` / `--jpegcmyk`, `--tiff`, `--mono`, `--dither`, `--fax`,

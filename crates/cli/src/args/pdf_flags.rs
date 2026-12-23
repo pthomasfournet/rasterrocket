@@ -78,6 +78,19 @@ impl Args {
         PathBuf::from(path)
     }
 
+    /// Whether the output name ends in a file name: not in a path
+    /// separator, nor in `.` or `..`.
+    fn pdf_output_names_a_file(&self) -> bool {
+        let bytes = self.prefix().as_encoded_bytes();
+        // A separator is an ASCII byte, and no byte of a longer character
+        // equals one.
+        let last = bytes
+            .rsplit(|&b| std::path::is_separator(char::from(b)))
+            .next()
+            .unwrap_or_default();
+        !matches!(last, b"" | b"." | b"..")
+    }
+
     /// What `--pdf` refuses, in the order checked: whether each is given,
     /// its name as the refusal and the help of `--pdf` word it, and the
     /// refusal it gets.
@@ -146,6 +159,13 @@ impl Args {
                 ));
             }
             None => {}
+        }
+        if !self.pdf_output_names_a_file() {
+            return Err(format!(
+                "--pdf needs a file name: the output {} names a directory; add the name of the \
+                 PDF to it",
+                Path::new(self.prefix()).display()
+            ));
         }
         if self.pdf_jpeg.is_some() && self.depth == DepthArg::Sixteen {
             return Err(
@@ -226,6 +246,29 @@ mod tests {
                 .find(named)
                 .unwrap_or_else(|| panic!("{named} is missing or out of order in: {list}"));
             from += at + named.len();
+        }
+    }
+
+    /// An output that names no file, a directory or a name ending in a
+    /// separator, is refused: the PDF would be a hidden `.pdf` in it.
+    #[test]
+    fn pdf_refuses_an_output_without_a_file_name() {
+        for output in ["outdir/", "outdir//", ".", "..", "dir/.", "dir/..", "/"] {
+            let error = Args::parse_from(["rrocket", "--pdf", "in.pdf", output])
+                .validate_format_flags()
+                .expect_err("an output with no file name");
+            assert!(
+                error.contains("--pdf") && error.contains("file name") && error.contains(output),
+                "{output}: {error}"
+            );
+        }
+        for output in ["out", "outdir/out", "./out", "../out", ".hidden", "a.b/c"] {
+            assert!(
+                Args::parse_from(["rrocket", "--pdf", "in.pdf", output])
+                    .validate_format_flags()
+                    .is_ok(),
+                "{output}"
+            );
         }
     }
 
