@@ -19,7 +19,7 @@ use core::iter;
 pub(crate) struct ProgressionData {
     pub(crate) layer_num: u8,
     pub(crate) resolution: u8,
-    pub(crate) component: u8,
+    pub(crate) component: u16,
     pub(crate) precinct: u64,
 }
 
@@ -27,7 +27,7 @@ pub(crate) struct IteratorInput<'a> {
     layers: (u8, u8),
     tile: &'a Tile<'a>,
     resolutions: (u8, u8),
-    components: (u8, u8),
+    components: (u16, u16),
 }
 
 impl<'a> IteratorInput<'a> {
@@ -37,7 +37,7 @@ impl<'a> IteratorInput<'a> {
             // Will be clamped automatically.
             (0, u8::MAX),
             (0, u8::MAX),
-            (0, u8::MAX),
+            (0, u16::MAX),
         )
     }
 
@@ -45,7 +45,7 @@ impl<'a> IteratorInput<'a> {
         tile: &'a Tile<'a>,
         mut resolutions: (u8, u8),
         mut layers: (u8, u8),
-        mut components: (u8, u8),
+        mut components: (u16, u16),
     ) -> Self {
         let max_resolution = tile
             .component_infos
@@ -54,7 +54,7 @@ impl<'a> IteratorInput<'a> {
             .max()
             .unwrap_or(0);
         let max_layer = tile.num_layers;
-        let max_component = tile.component_infos.len() as u8;
+        let max_component = tile.component_infos.len() as u16;
 
         // Make sure we don't exceed what's actually possible
         resolutions.1 = resolutions.1.min(max_resolution);
@@ -85,7 +85,7 @@ impl<'a> IteratorInput<'a> {
         self.resolutions.1
     }
 
-    fn max_resolution(&self, component_idx: u8) -> u8 {
+    fn max_resolution(&self, component_idx: u16) -> u8 {
         self.total_max_resolution()
             // It's possible that the different component tiles have different resolution levels
             // (self.resolutions.1 stores the maximum across all component tiles), so
@@ -93,11 +93,11 @@ impl<'a> IteratorInput<'a> {
             .min(self.tile.component_infos[component_idx as usize].num_resolution_levels())
     }
 
-    fn min_comp(&self) -> u8 {
+    fn min_comp(&self) -> u16 {
         self.components.0
     }
 
-    fn max_comp(&self) -> u8 {
+    fn max_comp(&self) -> u16 {
         self.components.1
     }
 
@@ -120,7 +120,7 @@ impl<'a> IteratorInput<'a> {
     fn num_precincts(
         &self,
         component_tiles: &[ComponentTile<'a>],
-        component_idx: u8,
+        component_idx: u16,
         resolution: u8,
     ) -> u64 {
         if component_idx >= self.max_comp() || resolution >= self.max_resolution(component_idx) {
@@ -147,16 +147,14 @@ pub(crate) fn progression_iterator<'a>(
         return progression_order_iterator(IteratorInput::new(tile), tile.progression_order);
     }
 
-    let clamp = |value: u16| u8::try_from(value).unwrap_or(u8::MAX);
-
     let iterators = progression_changes
         .iter()
         .map(|change| {
             let input = IteratorInput::new_with_custom_bounds(
                 tile,
                 (change.resolution_start, change.resolution_end),
-                (0, clamp(change.layer_end)),
-                (clamp(change.component_start), clamp(change.component_end)),
+                (0, u8::try_from(change.layer_end).unwrap_or(u8::MAX)),
+                (change.component_start, change.component_end),
             );
 
             progression_order_iterator(input, change.progression_order)
@@ -314,7 +312,7 @@ struct PrecinctStore {
     resolution: u8,
     precinct_y: u32,
     precinct_x: u32,
-    component_idx: u8,
+    component_idx: u16,
     precinct_idx: u64,
 }
 

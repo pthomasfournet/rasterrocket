@@ -57,7 +57,7 @@ fn unresolved() {
 
 /// `palette_basic` with the contents of its `name` box (a child of `jp2h`)
 /// replaced by `contents`.
-fn palette_basic_with_box(name: &[u8; 4], contents: &[u8]) -> Vec<u8> {
+pub(crate) fn palette_basic_with_box(name: &[u8; 4], contents: &[u8]) -> Vec<u8> {
     let mut data = read_stream("palette_basic");
     let find = |data: &[u8], name: &[u8]| data.windows(4).position(|w| w == name).unwrap() - 4;
     let box_len = |data: &[u8], at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap());

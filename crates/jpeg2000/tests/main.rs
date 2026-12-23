@@ -127,6 +127,10 @@ fn read_stream(stream: &str) -> Vec<u8> {
 fn decode(stream: &str, settings: &DecodeSettings) -> Result<Decoded, String> {
     let data = read_stream(stream);
     let image = Image::new(&data, settings).map_err(|e| e.to_string())?;
+    decode_image(&image)
+}
+
+fn decode_image<'a>(image: &'a Image<'a>) -> Result<Decoded, String> {
     let (width, height) = (image.width(), image.height());
     let mut ctx = DecoderContext::default();
     let decoded = image.decode(&mut ctx).map_err(|e| e.to_string())?;
@@ -199,6 +203,32 @@ fn check_with(stream: &str, settings: DecodeSettings, expected: Reference) {
 fn check_components(stream: &str, expected: Reference) {
     let actual = decode(stream, &DecodeSettings::default())
         .unwrap_or_else(|e| panic!("{stream}: decoding failed: {e}"));
+    compare_components(stream, &actual, expected);
+}
+
+/// The components of the raw codestream `stream`, of any number, as the JP2
+/// file whose component mapping passes each through: [`Image::new`] refuses a
+/// raw codestream of more than 255 colour channels.
+fn check_mapped_components(stream: &str, count: u16, expected: Reference) {
+    let cmap: Vec<u8> = (0..count)
+        .flat_map(|c| [c.to_be_bytes(), [0, 0]].concat())
+        .collect();
+    let mut data = palette::palette_basic_with_box(b"cmap", &cmap);
+    let codestream = read_stream(stream);
+    let at = data.windows(4).position(|w| w == b"jp2c").unwrap() - 4;
+    data.truncate(at);
+    data.extend((codestream.len() as u32 + 8).to_be_bytes());
+    data.extend(b"jp2c");
+    data.extend(codestream);
+
+    let actual = Image::new(&data, &DecodeSettings::default())
+        .map_err(|e| e.to_string())
+        .and_then(|image| decode_image(&image))
+        .unwrap_or_else(|e| panic!("{stream}: decoding failed: {e}"));
+    compare_components(stream, &actual, expected);
+}
+
+fn compare_components(stream: &str, actual: &Decoded, expected: Reference) {
     let (width, channels) = (actual.width as usize, actual.channels);
     let samples = actual
         .samples
