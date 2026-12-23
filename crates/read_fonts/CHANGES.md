@@ -132,6 +132,34 @@ release). It is not published and changes are not sent upstream.
   previous lookup before a binary search. The set's contents are
   unchanged.
 
+- `6f44ed87` (#2484): a CFF `FontMatrix` is read from the operands pushed
+  since the previous operator. After an operator the parser skips, or an
+  earlier `FontMatrix`, it was read from that operator's operands, or
+  dropped. Changes the scale of CFF fonts whose Top or Font DICT has such an
+  operator before the matrix. Test: `font_matrix_after_skipped_operands`.
+- `d75eacc1`: looking a string identifier up in a format 1 or 2 CFF charset
+  stops at the glyph count; a missing identifier walked the rest of the CFF
+  table as ranges. Output is unchanged. Test:
+  `glyph_id_from_ranges_stops_at_num_glyphs`.
+- `335b059b`: a `GSUB` or `GPOS` Extension lookup whose subtables name
+  different lookup types is malformed; every subtable was read as the first
+  one's type. Changes vertical forms and shaping only for fonts with such a
+  lookup, which is now ignored. The glyph-closure and subsetter halves are
+  not carried. Tests: `mixed_extension_lookup_types_are_rejected` (one per
+  table).
+- `8bd5aa14` (#2539): `Charmap::codes` stops at U+10FFFF, so a format 13
+  group cannot make one step scan 2^32 codes. The renderer iterates `cmap`
+  subtables under limits of its own; output is unchanged. Test:
+  `codes_limits_format13_to_unicode_max`.
+- `6a780665` (#2479): an `avar` table of a major version other than 1 or 2
+  is ignored. The renderer draws variable fonts at their default location;
+  output is unchanged. Test:
+  `user_to_normalized_ignores_unknown_avar_version`.
+- `d23c143c`: the sizes and offsets of item variation data and delta-set
+  index maps saturate. They could wrap only where `usize` is 32 bits wide.
+  Tests: `delta_set_index_map_size_and_offset_do_not_wrap`,
+  `item_variation_data_size_and_offset_do_not_wrap`.
+
 Upstream history through `73fab6938` (2026-11-10, read-fonts 0.47.0) was
 reviewed on 2026-11-14. Left out:
 
@@ -167,6 +195,30 @@ reviewed on 2026-12-02. Left out:
 - `2bdcb5189` (`ClipList::clip`, the COLRv1 clip lookup split out of
   `Colr::v1_clip_box` for skera): not applicable; the renderer reads no
   colour glyphs, and the lookup is unchanged.
+
+Upstream history through `cf0a9e077` (2026-12-22, on read-fonts 0.47.0) was
+reviewed on 2026-12-23. The changes brought over are listed above. Left out:
+
+- `cdce8248`, `646458c0`, `58f5234a`, `f8916e63`, `5b029b82`, `c07d318f`,
+  `e4129b3a` (`Coverage` and `ClassDef` set intersections by page, ending at
+  overlapping or reversed ranges), `265c79ce`, `d6425d8a` (COLR closures),
+  `8e11f00e`, `52868e6f`, `8a8b8af7`, `35f9ac9f`, `fe09bbea`, `88b15734`,
+  `da018614`, `4abdd7b2`, `1a81d6e9`, `6c64c28a`, `bb8c32d3`, `6edb38d8`,
+  `a0f0f474` (GSUB, GPOS and lookup closure bounds) and `16a8e8b1` (cmap
+  variation-sequence closure): not applicable; closure and the set
+  intersections serve subsetting, which no crate of the workspace calls.
+- `10705c4f` (`U32Set::remove_range` drops emptied pages) and `ef872d8d`
+  (#2509, cursor range queries and symmetric difference on `IntSet`): not
+  applicable; nothing here removes ranges from a set or uses the new
+  queries. The harfrust release after 0.16.2 needs #2509.
+- `40e09df0`, `98862c74`, `d75d5c10` (#2521, #2523, #2524, branchless
+  `BitPage` predicates): not brought over. Only `intersects_set` is reached,
+  once per AAT subtable of a shaped run, for under a nanosecond a page.
+- `23b374d5` (#2438, unquantized region scalars for COLRv1 clip boxes): not
+  applicable; the renderer reads no colour glyphs.
+- `baa35e0e` (#2437, the `JSTF` table): not applicable; nothing reads it.
+- `bb60a812` (#2436): documentation comments only on this side.
+- `9f6d85be`, `5e6797c1`, `735f666b`: merges of commits listed here.
 
 ## Rebase history
 
