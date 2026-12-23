@@ -3,9 +3,16 @@
 //!
 //! Every structure read here is the document's and may be malformed or
 //! cyclic.  No function recurses on it; each loop is bounded by a set of
-//! the objects already visited, by [`MAX_OUTLINE_ITEMS`] or by
-//! [`MAX_NAME_TREE_DEPTH`], and what a call allocates is bounded by
-//! [`MAX_OUTLINE_ITEMS`], [`MAX_TITLE_BYTES`] and the size of the document.
+//! the objects already visited, by [`MAX_OUTLINE_ITEMS`], by
+//! [`MAX_NAME_TREE_DEPTH`] or by [`MAX_NAME_TREE_WORK`], and what a call
+//! allocates is bounded by [`MAX_OUTLINE_ITEMS`], [`MAX_TITLE_BYTES`] and
+//! the size of the document.
+//!
+//! The set of visited name-tree nodes holds the nodes, not the `/Names`
+//! and `/Kids` arrays they refer to, and one array may be the value of
+//! many nodes; the walk of the name tree therefore scans at most
+//! [`MAX_NAME_TREE_WORK`] pairs and kids, 4 194 304, whatever the tree
+//! holds.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
@@ -21,6 +28,12 @@ const MAX_OUTLINE_ITEMS: usize = 100_000;
 /// The greatest number of `/Kids` levels descended below the root of a
 /// name tree.
 const MAX_NAME_TREE_DEPTH: usize = 64;
+
+/// The greatest number of `/Names` pairs plus `/Kids` entries one walk of
+/// a name tree scans.  An array referenced from several nodes is scanned
+/// once per node, so a tree of nodes sharing one array describes a
+/// product of pairs in linear space; the walk ends at this bound instead.
+const MAX_NAME_TREE_WORK: usize = 1 << 22;
 
 /// The greatest number of title bytes, as the document holds them, that
 /// one call decodes.  A title string shared by many entries counts once
@@ -52,8 +65,9 @@ impl RasterSession {
     /// is not a dictionary, or one reached a second time, ends its chain
     /// of siblings there; at most 100 000 entries are read, and at most
     /// 16 MiB of title strings, past which titles are empty; a name tree
-    /// is descended at most 64 levels.  Each kind of cut is logged once
-    /// per call at `warn`.
+    /// is descended at most 64 levels, and at most 4 194 304 of its pairs
+    /// and kids are scanned, past which a name not yet found has no page.
+    /// Each kind of cut is logged once per call at `warn`.
     #[must_use]
     pub fn outline(&self) -> Vec<OutlineItem> {
         read(&self.doc)
@@ -70,6 +84,7 @@ enum Cut {
     TreeMalformed,
     TreeCycle,
     TreeDepth,
+    TreeWork,
 }
 
 /// The kinds of cut already logged by one call, one bit each.
@@ -357,8 +372,9 @@ fn read(doc: &Document) -> Vec<OutlineItem> {
 /// repeated; a key the tree lacks has no entry.
 ///
 /// One walk of the tree serves every key.  A node is visited once, by
-/// object number, and nodes more than [`MAX_NAME_TREE_DEPTH`] levels below
-/// the root are not read.
+/// object number, nodes more than [`MAX_NAME_TREE_DEPTH`] levels below
+/// the root are not read, and the walk ends once it has scanned
+/// [`MAX_NAME_TREE_WORK`] pairs and kids.
 fn name_tree_values(
     doc: &Document,
     catalog: &Dictionary,
@@ -371,6 +387,7 @@ fn name_tree_values(
         found: HashMap::new(),
         visited: HashSet::new(),
         pending: Vec::new(),
+        budget: MAX_NAME_TREE_WORK,
         cuts,
     };
     let Some(names) = entry(doc, catalog, b"Names") else {
@@ -422,10 +439,28 @@ struct NameTreeWalk<'a> {
     visited: HashSet<u32>,
     /// Nodes still to read with their depth, the next one last.
     pending: Vec<(u32, usize)>,
+    /// Work left of [`MAX_NAME_TREE_WORK`].
+    budget: usize,
     cuts: &'a mut Cuts,
 }
 
 impl NameTreeWalk<'_> {
+    /// Take one unit from the budget, for a pair or a kid scanned; on
+    /// exhaustion the walk ends: no node is left pending.
+    fn charge(&mut self) -> bool {
+        if let Some(left) = self.budget.checked_sub(1) {
+            self.budget = left;
+            return true;
+        }
+        self.cuts.warn(
+            Cut::TreeWork,
+            "the name tree repeats its arrays past 4194304 pairs and kids; \
+             the names not found by then have no page",
+        );
+        self.pending.clear();
+        false
+    }
+
     /// `true` when the `/Limits` of `node` are two strings, the first not
     /// greater than the second, and no wanted key lies between them.
     /// `/Limits` of any other shape exclude nothing.
@@ -452,12 +487,16 @@ impl NameTreeWalk<'_> {
     }
 
     /// Record the wanted keys among the `/Names` pairs of `node`, at
-    /// `depth` levels below the root, and queue its `/Kids`.
+    /// `depth` levels below the root, and queue its `/Kids`; each pair
+    /// and each kid is charged to the budget.
     fn node(&mut self, node: &Dictionary, depth: usize) {
         if let Some(names) = entry(self.doc, node, b"Names")
             && let Some(names) = names.as_array()
         {
             for [key, value] in names.as_chunks::<2>().0 {
+                if !self.charge() {
+                    return;
+                }
                 let Ok(key) = self.doc.resolve(key) else {
                     continue;
                 };
@@ -484,6 +523,9 @@ impl NameTreeWalk<'_> {
         }
         // Pushed in reverse, so that the first kid is read first.
         for kid in kids.iter().rev() {
+            if !self.charge() {
+                return;
+            }
             let Object::Reference(id) = kid else {
                 self.cuts
                     .warn(Cut::TreeMalformed, "a name tree kid is not a reference");

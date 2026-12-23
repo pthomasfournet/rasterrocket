@@ -8,6 +8,7 @@
 )]
 mod common;
 
+use std::fmt::Write as _;
 use std::process::Command;
 
 use common::assemble_pdf;
@@ -538,6 +539,107 @@ fn name_tree_entries_of_the_wrong_type_are_passed_over() {
             "{names}"
         );
     }
+}
+
+/// A document whose outline has the entries `(early)`, `(late)` and
+/// `(absent)`, each with the string destination of its title, and whose
+/// name tree root (object 10) has the kids: object 12, holding `(early)`;
+/// `nodes` nodes from object 14 on, each with the entries `shared`, a
+/// reference to object 11, whose body is `array`; and object 13, holding
+/// `(late)`.
+fn with_shared_name_tree_array(nodes: usize, shared: &str, array: String) -> Vec<u8> {
+    const FIRST_NODE: usize = 14;
+    let mut kids = String::from("12 0 R ");
+    for node in 0..nodes {
+        let _ = write!(kids, "{} 0 R ", FIRST_NODE + node);
+    }
+    kids.push_str("13 0 R");
+    let mut rest = vec![
+        "<< /First 7 0 R >>".to_owned(),
+        "<< /Title (early) /Dest (early) /Next 8 0 R >>".to_owned(),
+        "<< /Title (late) /Dest (late) /Next 9 0 R >>".to_owned(),
+        "<< /Title (absent) /Dest (absent) >>".to_owned(),
+        format!("<< /Kids [{kids}] >>"),
+        array,
+        "<< /Names [(early) [4 0 R /Fit]] >>".to_owned(),
+        "<< /Names [(late) [5 0 R /Fit]] >>".to_owned(),
+    ];
+    rest.resize(rest.len() + nodes, format!("<< {shared} >>"));
+    document("/Outlines 6 0 R /Names << /Dests 10 0 R >>", &rest)
+}
+
+/// What a name-tree walk that ends at its work budget returns for
+/// [`with_shared_name_tree_array`]: the name before the shared nodes has
+/// its page and the one after them has none.
+fn cut_at_the_work_budget() -> [OutlineItem; 3] {
+    [
+        item("early", Some(2), 0),
+        item("late", None, 0),
+        item("absent", None, 0),
+    ]
+}
+
+#[test]
+fn a_names_array_shared_by_many_nodes_ends_the_walk_at_the_work_budget() {
+    // 20 000 nodes of 200 000 pairs each: 4 × 10^9 pairs for a walk that
+    // scans the array once per node.
+    const NODES: usize = 20_000;
+    const PAIRS: usize = 200_000;
+    let mut array = String::from("[");
+    for pair in 0..PAIRS {
+        let _ = write!(array, "(k{pair}) 0 ");
+    }
+    array.push(']');
+    let pdf = with_shared_name_tree_array(NODES, "/Names 11 0 R", array);
+    assert_eq!(outline_of(pdf), cut_at_the_work_budget());
+}
+
+#[test]
+fn a_kids_array_shared_by_many_nodes_ends_the_walk_at_the_work_budget() {
+    // 60 000 nodes whose `/Kids` is one array of 60 000 references to
+    // them: 3.6 × 10^9 kids for a walk that scans the array once per node.
+    const NODES: usize = 60_000;
+    let mut array = String::from("[");
+    for node in 0..NODES {
+        let _ = write!(array, "{} 0 R ", 14 + node);
+    }
+    array.push(']');
+    let pdf = with_shared_name_tree_array(NODES, "/Kids 11 0 R", array);
+    assert_eq!(outline_of(pdf), cut_at_the_work_budget());
+}
+
+#[test]
+fn a_name_tree_of_tens_of_thousands_of_names_resolves_whole() {
+    // 50 000 names in leaves of 50, under one root; the outline names the
+    // last of them and one the tree lacks, so every leaf is scanned.
+    const LEAVES: usize = 1_000;
+    const PER_LEAF: usize = 50;
+    const FIRST_LEAF: usize = 10;
+    let mut kids = String::new();
+    let mut leaves = Vec::with_capacity(LEAVES);
+    for leaf in 0..LEAVES {
+        let _ = write!(kids, "{} 0 R ", FIRST_LEAF + leaf);
+        let mut names = String::new();
+        for name in 0..PER_LEAF {
+            let _ = write!(names, "(n{}) [5 0 R /Fit] ", leaf * PER_LEAF + name);
+        }
+        leaves.push(format!("<< /Names [{names}] >>"));
+    }
+    let mut rest = vec![
+        "<< /First 7 0 R >>".to_owned(),
+        format!(
+            "<< /Title (last) /Dest (n{}) /Next 8 0 R >>",
+            LEAVES * PER_LEAF - 1
+        ),
+        "<< /Title (absent) /Dest (absent) >>".to_owned(),
+        format!("<< /Kids [{kids}] >>"),
+    ];
+    rest.extend(leaves);
+    let pdf = document("/Outlines 6 0 R /Names << /Dests 9 0 R >>", &rest);
+    assert_eq!(
+        outline_of(pdf),
+        [item("last", Some(3), 0), item("absent", None, 0)]
+    );
 }
 
 /// A chain of `count` entries from object 7 on, entry `i` titled `i`, each
