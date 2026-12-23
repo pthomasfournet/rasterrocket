@@ -400,6 +400,25 @@ impl<K: Ord + Copy, P> PageCollector<K, P> {
 /// writes bypasses the buffer.
 pub(crate) const OUTPUT_BUFFER_BYTES: usize = encode::PACKED_WRITE_BYTES;
 
+/// The message for the output file `path` that could not be created, for
+/// `error`.
+pub(crate) fn cannot_create(path: &Path, error: &std::io::Error) -> String {
+    format!("cannot create {}: {error}", path.display())
+}
+
+/// Check that a file may take the name `path`: no file bears it, or the
+/// one that does can be opened for writing.
+///
+/// # Errors
+///
+/// The error of opening the existing `path` for writing.
+pub(crate) fn check_replaceable(path: &Path) -> std::io::Result<()> {
+    match fs::OpenOptions::new().write(true).open(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Write the output file `out_path`: create `<out_path>.part`, fill it
 /// through an [`OUTPUT_BUFFER_BYTES`] write buffer with `encode`, which
 /// returns the buffer once the file is complete, and rename it to
@@ -418,16 +437,9 @@ pub(crate) fn write_output(
     out_path: &Path,
     encode: impl FnOnce(BufWriter<File>) -> Result<BufWriter<File>, RenderError>,
 ) -> Result<u64, RenderError> {
-    let cannot_create = |e: std::io::Error| {
-        std::io::Error::new(
-            e.kind(),
-            format!("cannot create {}: {e}", out_path.display()),
-        )
-    };
-    match fs::OpenOptions::new().write(true).open(out_path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(cannot_create(e).into()),
-        _ => {}
-    }
+    let cannot_create =
+        |e: std::io::Error| std::io::Error::new(e.kind(), cannot_create(out_path, &e));
+    check_replaceable(out_path).map_err(cannot_create)?;
     let mut part = out_path.as_os_str().to_os_string();
     part.push(".part");
     let part = PathBuf::from(part);
@@ -516,7 +528,33 @@ mod tests {
     use std::io::Write as _;
     use std::path::Path;
 
-    use super::{RenderError, write_output};
+    use super::{RenderError, check_replaceable, write_output};
+
+    /// A name no file bears, or whose file can be written, may be taken;
+    /// a file that cannot be written is left as it was, the refusal
+    /// naming it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_written_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out-1.ppm");
+        assert!(check_replaceable(&path).is_ok(), "no such file");
+        fs::write(&path, b"earlier run").unwrap();
+        assert!(check_replaceable(&path).is_ok(), "a writable file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        if fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            // This user may write any file.
+            return;
+        }
+        assert!(check_replaceable(&path).is_err());
+        let error = write_output(&path, Ok).unwrap_err().to_string();
+        let named = format!("cannot create {}: ", path.display());
+        assert!(error.contains(&named), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), b"earlier run");
+        assert!(!fs::exists(dir.path().join("out-1.ppm.part")).unwrap());
+    }
 
     /// A complete file appears under its name, replacing an earlier one,
     /// and an incomplete one under neither its name nor the `.part` name.

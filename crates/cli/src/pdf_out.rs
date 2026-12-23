@@ -18,6 +18,7 @@ use tempfile::TempPath;
 use crate::args::Config;
 use crate::print::Spool;
 use crate::print::pdf_doc::{self, Document};
+use crate::render;
 
 /// The `--pdf` document being written.  Its fields drop in order: the
 /// document's file is closed before the temporary file is removed.
@@ -48,12 +49,9 @@ pub(crate) fn begin(config: &Config) -> Result<PdfOut, String> {
             path.display()
         ));
     }
-    let cannot_create = |e: io::Error| format!("cannot create {}: {e}", path.display());
+    let cannot_create = |e: io::Error| render::cannot_create(&path, &e);
     // An existing file that cannot be opened for writing is not replaced.
-    match fs::OpenOptions::new().write(true).open(&path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(cannot_create(e)),
-        _ => {}
-    }
+    render::check_replaceable(&path).map_err(cannot_create)?;
     let (file, part) = temporary_sibling(&path)
         .map_err(cannot_create)?
         .into_parts();
