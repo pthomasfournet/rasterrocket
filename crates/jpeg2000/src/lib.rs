@@ -379,7 +379,7 @@ impl<'a> Image<'a> {
         if settings.resolve_palette_indices {
             let components = core::mem::take(decoded_image.decoded_components);
             *decoded_image.decoded_components =
-                resolve_palette_indices(components, &decoded_image.boxes)?;
+                resolve_palette_indices(components, &decoded_image.boxes, &self.header)?;
         }
 
         if let Some(cdef) = &decoded_image.boxes.channel_definition {
@@ -816,6 +816,7 @@ fn get_color_space(boxes: &ImageBoxes, num_components: usize) -> Result<ColorSpa
 fn resolve_palette_indices(
     components: Vec<ComponentData>,
     boxes: &ImageBoxes,
+    header: &Header,
 ) -> Result<Vec<ComponentData>> {
     let Some(palette) = boxes.palette.as_ref() else {
         // Nothing to resolve.
@@ -845,12 +846,21 @@ fn resolve_palette_indices(
                     .get(column_idx)
                     .ok_or(ColorError::PaletteResolutionFailed)?;
 
+                // The samples of a signed component carry the DC level shift
+                // of an unsigned one; its indices are the values without it.
+                let size = &header.component_infos[component_idx].size_info;
+                let shift = if size.signed {
+                    (1_u32 << (size.precision - 1)) as f32
+                } else {
+                    0.0
+                };
+
                 let mut mapped =
                     Vec::with_capacity(component.container.truncated().len() + SIMD_WIDTH);
 
                 for &sample in component.container.truncated() {
                     // Lossy decoding can reconstruct indices outside the palette.
-                    let index = ((sample + 0.5) as i64).clamp(0, max_index);
+                    let index = ((sample - shift + 0.5) as i64).clamp(0, max_index);
                     let value = palette
                         .map(index as usize, column_idx)
                         .ok_or(ColorError::PaletteResolutionFailed)?;

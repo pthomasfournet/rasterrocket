@@ -605,7 +605,8 @@ impl SizeData {
 pub(crate) struct ComponentSizeInfo {
     pub(crate) precision: u8,
     /// The component's samples are signed (bit 7 of `Ssiz`).  The decoder
-    /// reconstructs them as unsigned all the same.
+    /// reconstructs them as unsigned all the same, with the DC level shift;
+    /// only palette indices are read without it.
     pub(crate) signed: bool,
     pub(crate) horizontal_resolution: u8,
     pub(crate) vertical_resolution: u8,
