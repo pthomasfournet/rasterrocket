@@ -25,8 +25,10 @@ rasterrocket-color
   │     │
   │     ├── rasterrocket-encode
   │     │     PPM / PGM / PBM / PNG / JPEG output; TIFF (BigTIFF past 4 GiB),
-  │     │     CCITT G3/G4 coded for fax; PDF of page images (the --print
-  │     │     document); row-streamed writers; ICC profile tagging
+  │     │     CCITT G3/G4 coded for fax; PDF of page images, Flate or
+  │     │     JPEG, with outline and information (the --pdf output and
+  │     │     the --print document); row-streamed writers; ICC profile
+  │     │     tagging
   │     │
   │     └── rasterrocket-interp
   │           PDF content stream interpreter + operator dispatcher
@@ -46,7 +48,8 @@ rasterrocket-color
   │           │     JBIG2Decode and CCITTFaxDecode
   │           │
   │           └── rasterrocket
-  │                 public OCR library — raster_pdf(), render_channel()
+  │                 public OCR library — raster_pdf(), render_channel(),
+  │                 pdf_to_image_pdf()
   │                 │
   │                 └── rasterrocket-cli
   │                       `rrocket` binary; hands fax documents to lp (a fax
@@ -435,12 +438,30 @@ Thin I/O layer. Takes `Bitmap<P>`, or an image as bands of whole rows
   `PdfPageEncoder` take an image band by band, so a page larger than memory
   is written as it renders; the bytes do not depend on the band heights.
   `TiffPage::encode` and `PdfPage::encode` run through the same encoders
-- `PdfWriter` — the `--print` document: a PDF of page images, 8 or 16 bits
-  per component
+- `PdfWriter` (`pdf/`) — a PDF of page images, one image a page, 8 or 16
+  bits per component: the image PDF of `pdf_to_image_pdf`, the `--pdf`
+  output and the `--print` document. A page's image, content stream and
+  page object are written when the page is added (`write_page`); the
+  outline, page tree, catalogue, document information and cross-reference
+  table at `finish`. A page (`PdfPage`, `PdfPageEncoder`) is compressed
+  under a `PdfCompression`: `Flate` at either depth, or `Jpeg { quality }`,
+  a baseline JPEG (`DCTDecode`) of 8-bit gray or RGB of at most 65 535 px a
+  side, coded by the `write_jpeg` encoder with a fixed header; one file may
+  hold both. Its media box is the image's size at its resolution, or a size
+  in points given by `PdfPage::with_size_pts`, the image drawn across it; a
+  side is finite, from 0.001 to 1 000 000 points. `set_outline` takes the
+  outline as `OutlineEntry { title, page, level }` in document order
+  (`pdf/outline.rs` links the entries; one that names a page not written
+  fails `finish` with `EncodeError::OutlinePage`), `set_info` a `PdfInfo`
+  of title and producer; both are PDF text strings (`pdf/text.rs`: a
+  literal string for printable ASCII, UTF-16BE otherwise). The same build,
+  given the same pages, options, outline and information, writes the same
+  bytes: a file holds no date, no identifier and no string it was not given
 - `IccProfile` — an RGB, gray or CMYK ICC profile, its header checked;
   written as a PNG `iCCP` chunk, TIFF tag 34675, JPEG `APP2` segments, or
-  an `ICCBased` colour space on every page image of a `PdfWriter`. A writer
-  refuses a profile of another colour space than its image's
+  an `ICCBased` colour space on every page image of a `PdfWriter`, which
+  takes an RGB or gray profile and refuses a CMYK one. A writer refuses a
+  profile of another colour space than its image's
 
 No pixel processing beyond colour-mode conversion at the boundary.
 
@@ -540,6 +561,11 @@ cached as `Arc<Object>`.
   (`OpenOptions::decrypt_authorized`); a password is only an input to it.
   Public-key encryption (`/Adobe.PubSec`) is not supported and is refused by
   name.
+- **Text strings** (`text_string.rs`). `text_string::decode` reads a PDF
+  text string (ISO 32000-2 §7.9.2.2): UTF-16BE or UTF-8 after a byte order
+  mark, `PDFDocEncoding` otherwise. The language tags of a UTF-16BE string
+  (U+001B, a language code, U+001B) are left out of the text. Annotation
+  text and outline titles are read through it.
 
 A reference that resolves to nothing is the null object (§7.3.10). For
 example, a missing `/Contents` element is skipped and the rest of the page
@@ -1371,6 +1397,12 @@ render_page_bands(session, page_num, &RenderParams, sink: FnMut(Band) → Result
 PageBuffer::new().render_{gray,rgb,rgba,gray_alpha}_into(session, page_num, &opts, out, stride)
     → Result<PageInfo, RasterError>   // into a caller-owned buffer
 session.page_geometry(page_num) → Result<PageGeometry, RasterError>   // size, rotation, boxes; size_px(sx, sy)
+session.outline() → Vec<OutlineItem>   // title, page (from 1, or None), level; document order
+outline_entries(&[OutlineItem], written: Fn(u32) → Option<usize>) → (Vec<OutlineEntry>, u32)
+pdf_to_image_pdf(session, out: impl Write, &ImagePdfOptions)
+    → Result<(W, ImagePdfReport), ImagePdfError>   // every page as one image, with the outline
+pdf_file_to_image_pdf(path, out: impl Write, &ImagePdfOptions)
+    → Result<(W, ImagePdfReport), ImagePdfError>
 session.unsupported_features() → &[UnsupportedFeature]
 session.device_page_counts() → Option<DevicePageCounts>   // gpu_pages: where pages went
 is_encrypted(path) / is_encrypted_bytes(bytes) → bool
@@ -1530,9 +1562,53 @@ deskew sweep. The channel thread runs its pages through `ordered::run_in_order`
 (`pdf_raster/src/ordered.rs`): up to `RasterOptions::lookahead` pages past the
 first one not yet sent render at once (default two per pool thread), and the
 thread sends them in page order, so a channel holds at most `capacity +
-lookahead` rendered pages. The CLI's comic output and print spool use the same
-driver on their own pool. Typical use: `capacity=4`, Tesseract consumes from
-the other end while the next pages render.
+lookahead` rendered pages. The CLI's comic output and its spool (the `--pdf`
+output and the print job) use the same driver on their own pool. Typical use:
+`capacity=4`, Tesseract consumes from the other end while the next pages
+render.
+
+**Outline** (`outline.rs`). `RasterSession::outline` reads the document
+outline (ISO 32000-2 §12.3.3) into `OutlineItem`s in document order: the
+title decoded by the parser's `text_string`, the level, and the page the
+entry opens, a page number of the session. The page comes from the entry's
+`/Dest`, or without one (or with a null one) from a `/GoTo` action: an
+explicit destination (a page reference or a page index), or a named one
+looked up in the catalogue's `/Dests` dictionary and then in the
+`/Names /Dests` name tree; names are collected over the whole outline and
+the tree is walked once. Every structure read is the document's and may be
+malformed or cyclic, so no function recurses on it and every loop is
+bounded: by the set of objects already visited (an entry linked a second
+time ends its chain of siblings), by 100 000 entries, by 16 MiB of title
+strings, by 64 levels of name tree and by 4 194 304 name-tree pairs and
+kids a call, an array counted once for every node that refers to it. The
+call returns no error; a damaged outline is a shorter one, and each kind
+of cut is logged once at `warn`. Nothing is cached in the session.
+
+**Image PDF** (`image_pdf.rs`, `outline_entries.rs`). `pdf_to_image_pdf`
+writes every page of a session's document through `encode::PdfWriter`: an
+8-bit gray or RGB image (`render_page_gray`, `render_page_rgb_with`),
+compressed as `ImagePdfOptions::compression`, on a page of the size
+`page_geometry` reports (`PdfPage::with_size_pts`), then the outline
+(`outline_entries` over `outline()`) and the options' `PdfInfo`. Nothing
+else of the source is written. Pages are taken `window` at a time (default
+two per thread of the current Rayon pool): a window renders and compresses
+in parallel (an indexed `par_iter`, collected in page order), is written in
+order and dropped before the next begins, so the call holds at most a
+window of compressed pages and one canvas per thread, and the bytes depend
+on neither the window nor the thread count. A failed page ends the call
+with `ImagePdfError::Page` for the lowest failing page of its window: the
+lowest failed page is kept in an atomic, a render above it is not started,
+and every page below it still renders, so the page named does not depend
+on the order the renders ran in. `Options` (an unusable `dpi`), `Session`
+(a session with an output profile, the page images being untagged),
+`Empty` and a token raised before the call (`Cancelled`) are returned
+before anything is written; `Write` is the sink's failure, `Open` that of
+`pdf_file_to_image_pdf`, which opens the file in a CPU session of the
+default configuration. `outline_entries` maps `OutlineItem`s to the
+writer's `OutlineEntry`s through a function from a source page number to
+the index of the first output page made from it: an item whose page was
+not written, or that opens none, takes the page of the first item below it
+that was, and is left out, and counted, when there is none.
 
 ### 3.8 `hayro-jpeg2000` (`crates/jpeg2000`)
 
@@ -1617,7 +1693,8 @@ clap Args → Config::resolve (flags validated, --fax / --print presets,
   → pool.install(|| per page: prescan_session,
                     render_page_bands (streamed outputs) or render_page_canvas,
                     tone (gray, mono, invert) per band,
-                    encode::PnmWriter / PngWriter / TiffStream / write_jpeg)
+                    encode::PnmWriter / PngWriter / TiffStream / write_jpeg,
+                    or encode::PdfPageEncoder → Spool (--pdf, --print))
   → pool.broadcast(release_gpu_thread_state) // teardown before pool drops
   → main returns ExitCode                   // RAM-output guard and pool drop
 ```
@@ -1636,7 +1713,25 @@ calling `process::exit`, so the RAM output directory is removed after a failed
 page too. An interrupt (Ctrl-C, `SIGTERM`, `SIGHUP`; the console events on
 Windows) cancels the run as a failed page does, so no page is begun after it
 and the directory is removed as well. Page files are written as `<name>.part`
-and renamed once complete. The RAM spill policy (`ram.rs`) reads the
+and renamed once complete. The spool (`print.rs`, `Spool`) collects a
+document of page images: each page is compressed on the worker that
+rendered it (`PageSink`, a `PdfPageEncoder` of the run's `PdfCompression`: Flate, or JPEG under `--pdf-jpeg`)
+and appended once every page before it is done, a fixed number of pages per
+thread being begun past the first one not yet appended. It has two uses.
+Under `--print` on Linux and macOS the document (`print/pdf_doc.rs`, a
+`PdfWriter` over a file) is the job handed to CUPS; on Windows the pages go
+to GDI. Under `--pdf` (`pdf_out.rs`, flags in `args/pdf_flags.rs`) the same
+document is written, on every platform, to a temporary file beside the
+output (`<output>.<random>.part`); once every page is appended, `PdfOut::complete`
+sets the information (`--pdf-title`, `--pdf-producer`) and, unless
+`--no-outline`, the outline (`outline_entries` over `session.outline()`,
+each entry opening the first page appended for its source page, so page
+ranges and split spreads count output pages), finishes the document and
+renames the file to the output's name. A failed page, a failed write or an
+interrupt drops the temporary file, which removes it, and an earlier file
+of the output's name is left as it was. A page written whole takes the
+source page's size in points; an area of a page, or a page a camera stage
+reshapes, is its pixels over the resolution. The RAM spill policy (`ram.rs`) reads the
 available memory and, with `statvfs`, the RAM file system's free space, and
 a write that finds that file system full is retried on disk.
 
@@ -1652,8 +1747,8 @@ which carry the alpha plane, and PDF input. `--depth`, `--cmyk` (and
 `intent` and `black_point_compensation`, `--output-profile` sets
 `SessionConfig::output_profile` and tags the files with it, and
 `--max-page-mib` / `--band-mib` set `max_page_bytes` and `band_bytes`
-(`bands.rs`: PPM, PNG, TIFF and the `--print` spool are written band by
-band; JPEG, `--fax`, `--invert=auto` and the camera stages take the page as
+(`bands.rs`: PPM, PNG, TIFF and the spool's pages, under `--pdf` and
+`--print`, are written band by band; JPEG, `--fax`, `--invert=auto` and the camera stages take the page as
 one band). Under `--print` without a resolution flag each page takes 600
 dpi, or 360 dpi when its 600 dpi canvas would pass the bytes of a 600 Mpx
 8-bit RGB page.
@@ -1903,6 +1998,10 @@ holds the glyph bitmaps of every page through `quick_cache::sync::Cache`
 - `InterpError::Pdf` — PDF parse failure (`rasterrocket-parser`)
 - (JavaScript is **not** a per-document error — it is detected, warned about, and
   rendered; see §3.5)
+- `ImagePdfError` — `pdf_to_image_pdf` wrote no complete file: `Page` (the
+  lowest failing page of its window, with its `RasterError`), `Cancelled`
+  and `Write` (the sink may hold part of a file), and `Options`, `Session`,
+  `Empty` and `Open`, returned before anything is written
 
 **Per-page errors** — skip the page, continue rendering:
 - `InterpError::PageOutOfRange`
@@ -1942,6 +2041,8 @@ holds the glyph bitmaps of every page through `quick_cache::sync::Cache`
   the same bytes (`PageDiagnostics::device_page` records where it rendered)
 - Resource bounds (q depth, mesh triangles, dash count, CMap size) — the
   excess is cut off; see the CLI reference's Size limits
+- A damaged or oversized outline — `RasterSession::outline` returns the
+  entries read before the cut, each kind of cut logged once at `warn`
 
 **Invariant violations** — panic (not user-triggerable):
 - CUDA returns success but gives null handle — driver bug only

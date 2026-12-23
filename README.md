@@ -2,7 +2,7 @@
 
 ![rasterrocket: PDF to pixels, high-speed](docs/assets/banner.jpg)
 
-Fast PDF to image conversion, as a Rust library and CLI (`rrocket`): it rasterizes PDF pages and comic archives to pixel buffers for OCR, or to PNG, JPEG, TIFF, PPM, PGM and PBM files (PDF to PNG, PDF to JPEG and the rest), a printer or a fax. It runs on the CPU (AVX-512, AVX2, NEON) and, optionally, the GPU (CUDA, Vulkan, and Direct3D 12 on Windows), and handles hostile input as a bounded error.
+Fast PDF to image conversion, as a Rust library and CLI (`rrocket`): it rasterizes PDF pages and comic archives to pixel buffers for OCR, or to PNG, JPEG, TIFF, PPM, PGM and PBM files (PDF to PNG, PDF to JPEG and the rest), one PDF of page images with the document's outline, a printer or a fax. It runs on the CPU (AVX-512, AVX2, NEON) and, optionally, the GPU (CUDA, Vulkan, and Direct3D 12 on Windows), and handles hostile input as a bounded error.
 
 To render PDF pages for OCR, the library returns 8-bit grayscale pixel buffers for direct consumption by Tesseract or any other downstream consumer, with no intermediate files. Pages can also be rendered as RGB, RGBA or CMYK, at 8 or 16 bits per sample, and converted to an ICC output profile.
 
@@ -624,10 +624,10 @@ for (page_num, result) in raster_pdf(Path::new("scan.pdf"), &opts) {
 
 | Crate | What you get |
 |---|---|
-| `rasterrocket` | Library — `raster_pdf`, `raster_pdf_from_bytes`, `render_channel`, `RasterOptions`, `RenderedPage` |
+| `rasterrocket` | Library — `raster_pdf`, `raster_pdf_from_bytes`, `render_channel`, `RasterOptions`, `RenderedPage`; `pdf_to_image_pdf` (a PDF as a PDF of page images with its outline), `RasterSession::outline` |
 | `rasterrocket-comic` | Library — `open_comic` for `.cbz`/`.cb7`/`.cbt`/`.cbr` comic-archive input |
 | `rasterrocket-camera` | Library — camera-capture page cleanup measured on 8-bit grayscale and replayed at 8 or 16 bits: crop, rectify, spread split, dewarp; OCR preparation of scans: background normalisation, Sauvola binarisation, border cleanup; no dependencies |
-| `rasterrocket-cli` | `rrocket` binary — renders pages to PPM/PGM/PBM/PNG/JPEG/TIFF files with flags for resolution, page range, scaling and output format; also reads comic archives; prepares scans for OCR (`--deskew`, `--clean-borders`, `--clean-background`, `--threshold sauvola`) |
+| `rasterrocket-cli` | `rrocket` binary — renders pages to PPM/PGM/PBM/PNG/JPEG/TIFF files, or to one PDF of page images with the document's outline (`--pdf`), with flags for resolution, page range, scaling and output format; also reads comic archives; prepares scans for OCR (`--deskew`, `--clean-borders`, `--clean-background`, `--threshold sauvola`) |
 
 All four are built from this repository. Nothing here is maintained on
 crates.io (see the note at the top).

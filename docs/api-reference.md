@@ -1141,7 +1141,7 @@ pub use rasterrocket_interp::{
     ProofIntent, RenderingIntent, WorkingSpace,
 };
 pub use rasterrocket_parser::Password;
-pub use rasterrocket_encode::{PdfCompression, PdfInfo};
+pub use rasterrocket_encode::{OutlineEntry, PdfCompression, PdfInfo};
 // crate-own constants: DEFAULT_VAAPI_DEVICE, GPU_PAGE_OPEN_WAIT, MAX_PX_SIDE,
 // DEFAULT_MAX_PAGE_BYTES, DEFAULT_BAND_BYTES
 ```
