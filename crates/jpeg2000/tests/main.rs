@@ -8,6 +8,7 @@ mod ht;
 mod integration;
 mod jp2;
 mod limits;
+mod malformed;
 mod mct;
 mod packets;
 mod palette;
