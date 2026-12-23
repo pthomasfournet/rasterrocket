@@ -25,7 +25,7 @@ use super::content::{
 };
 use super::line_ending::LineEnding;
 use super::rich::{self, Base};
-use super::text::{DefaultAppearance, decode_text_string};
+use super::text::DefaultAppearance;
 use super::typeset::{AUTO_MULTILINE_SIZE, Paragraph, Style, Typesetter, write_block};
 use super::widget::AcroForm;
 use super::{IDENTITY, Synthesized};
@@ -99,7 +99,8 @@ impl FreeText {
             style: &style,
             quadding: DictView::new(doc, annot).i64(b"Q").unwrap_or(0),
         };
-        let text = |key: &[u8]| text_or_stream(doc, annot.get(key)).map(|t| decode_text_string(&t));
+        let text =
+            |key: &[u8]| text_or_stream(doc, annot.get(key)).map(|t| pdf::text_string::decode(&t));
         let ds = text(b"DS");
         let paragraphs = text(b"RC")
             .map(|rc| rich::paragraphs(&rc, ds.as_deref(), &base))
