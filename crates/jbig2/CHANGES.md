@@ -231,6 +231,11 @@ wrote them with their tests. The base in `UPSTREAM.toml` is unchanged;
   added the 32-pixel runs to the loop it replaces. Upstream decodes two
   pixels per step (`read_bit_pair`); here each is decoded by itself, which
   took about 2 % fewer cycles on the images above. Output is unchanged.
+- `f2c87d86a` (#2148), adapted as #2147: refinement regions with the
+  default AT pixels, and those of refined symbols, use the same kind of
+  windows over four rows, skip blank words, and copy words whose pixels
+  are all typical. Template 0 with other AT pixels keeps the
+  pixel-by-pixel loop. Output is unchanged.
 
 ## Upstream review (2026-10-30)
 
