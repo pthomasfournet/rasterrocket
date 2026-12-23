@@ -229,3 +229,63 @@ shaping-suite changes are not carried. 88a044e (WASM guest debug
 messages) is left out with the WASM shaper.
 
 Rejected: none.
+
+## Upstream review (2026-12-23)
+
+Upstream history after `83ce2966e` through `d7d15267d` (2026-12-19, on
+0.16.2) was reviewed; the base in `UPSTREAM.toml` is unchanged. The crate is
+to be replaced by the registry one, so only defects that this renderer's
+shaping can reach are ported: installed or bundled faces, runs of the
+scripts that need shaping in their native direction, default features, no
+language, no variations, positions but no glyph flags read.
+
+Ported:
+
+- 99f5db0 (#701): the links followed along a cursive attachment chain are
+  charged to the operation budget. Each mark walks the chain of its letter,
+  so a long run in a Nastaliq face took time quadratic in its length; such a
+  run now fails with the budget and is drawn glyph by glyph. A failed kerx
+  format 4 attachment leaves the glyph's offsets alone.
+  Measured in Noto Nastaliq Urdu, release build: 128 000 letters with four
+  marks each took 88 s and now fail after 2.5 s; 32 000 letters with one
+  mark each still shape, in the same 2.3 s.
+- 8845341 (#737): the shapers are statics, so that the test for the default
+  shaper, which decides whether a `morx` face keeps mark advances, does not
+  depend on how the compiler lays out constants. `OtShaper` keeps this
+  fork's field names.
+- e406595 (#724): a `GPOS` `kern` feature the language system requires, and
+  does not list as optional, replaces the legacy `kern` table; both were
+  applied. The unit test reads
+  `in-house/b42e40c6bc3566a90edd9d05a9bf8ed2b23040fb.ttf`, copied to the
+  same path.
+- e26093b (#717): U+10EF4, U+10EF6 and U+10EF9 are Arabic modifier
+  combining marks, ordered before the vowel marks. The unit test is this
+  fork's.
+
+Not reachable, left to the registry crate:
+
+- User features, ranges and vertical text: 578ebad (#716), 394c1f5 (#721),
+  2ff4877 (#722), 8bba6b6 (#723), 6f1d0f4 (#726), 2f20bf8 (#730), de0dc5d
+  (#728), dd4efda (#738).
+- Glyph flags: 710d1c4 (#733), 7f42f0a (#735), d7d1526 (#739). bbc68ee
+  (#725) also limits automatic fractions, whose slash ends a run here.
+- 4c586fc (#734): context and joiners of runs shaped against their
+  script's direction; runs here are shaped in it.
+- 60d3add (#702): vowel constraints on a reused or already failed buffer;
+  every run here has a new buffer, and nothing before that step can spend
+  its budget.
+- da32fa7 (#700): the cost of the Indic substitution probes is linear in
+  the text for a given face, and the faces are not a document's.
+- 10a0dbf (#698): ligature component counts past 255 need a face made for
+  it.
+- ea89de1 (#727): an alternate substitution shared by several features
+  picks a wrong alternate. A face could do this with its joining features;
+  none is known.
+- 8d21d1f (#704): the variation-sequence subtable kept across
+  `ShaperFont`s, a performance change.
+
+Not applicable: c3c22fa (#715, a compile-time assertion), 5dbc6ea (#719,
+setting parsers shared with the command-line tools), and the WASM shaper
+(e45afe5, d153aef, 0a13d61, e4b5b47, 3fa2b8c, d6b4880, 12deb8a, 4ac617e,
+b629bb5, 4c27062). The commits outside `harfrust/` change the C API and the
+tools.
