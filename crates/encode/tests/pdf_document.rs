@@ -4,8 +4,8 @@
 use color::{Gray8, Rgb8, SampleDepth};
 use raster::Bitmap;
 use rasterrocket_encode::{
-    EncodeError, OutlineEntry, PdfCompression, PdfInfo, PdfPage, PdfPageEncoder, PdfWriter,
-    RowImage, RowLayout,
+    EncodeError, IccProfile, OutlineEntry, PdfCompression, PdfInfo, PdfPage, PdfPageEncoder,
+    PdfWriter, RowImage, RowLayout,
 };
 
 /// A `w × h` gray bitmap whose pixel `(x, y)` is `f(x, y)`.
@@ -99,8 +99,7 @@ fn object(pdf: &[u8], id: usize) -> String {
     String::from_utf8_lossy(&body[..end]).into_owned()
 }
 
-/// The file of [`two_small_pages`] as written before the writer took an
-/// outline or information.
+/// The file of [`two_small_pages`] with neither outline nor information.
 const TWO_SMALL_PAGES: &[u8] = b"\
     %PDF-1.4\n\
     %\xe2\xe3\xcf\xd3\n\
@@ -204,11 +203,36 @@ fn information_holds_only_the_given_strings() {
     assert_eq!(neither, TWO_SMALL_PAGES);
 }
 
+/// A file of everything the writer holds: a Flate page and a JPEG page
+/// of a size given in points, an outline of two levels and information.
+fn full_document() -> Vec<u8> {
+    let [flate, _] = two_small_pages();
+    let jpeg = PdfPage::encode_with(RowImage::Rgb(&smooth_rgb()), (150.0, 150.0), JPEG_80)
+        .unwrap()
+        .with_size_pts((7.5, 7.75))
+        .unwrap();
+    document(&[flate, jpeg], |w| {
+        w.set_info(info(Some("Été 𝄞"), Some("p 1")));
+        w.set_outline(vec![
+            entry("One", 0, 0),
+            entry("Été", 1, 1),
+            entry("Two", 1, 0),
+        ]);
+    })
+}
+
 #[test]
 fn nothing_dates_or_identifies_the_file() {
-    let pdf = document(&two_small_pages(), |w| {
-        w.set_info(info(Some("A title"), Some("a producer")));
-    });
+    let pdf = full_document();
+    // The file is the full one: both filters, an outline and information.
+    for held in [
+        "/Filter/FlateDecode",
+        "/Filter/DCTDecode",
+        "/Outlines ",
+        "/Info ",
+    ] {
+        assert!(holds(&pdf, held), "{held}");
+    }
     for key in [
         "/CreationDate",
         "/ModDate",
@@ -223,22 +247,7 @@ fn nothing_dates_or_identifies_the_file() {
 
 #[test]
 fn the_same_input_writes_the_same_bytes() {
-    let write = || {
-        let [flate, _] = two_small_pages();
-        let jpeg = PdfPage::encode_with(RowImage::Rgb(&smooth_rgb()), (150.0, 150.0), JPEG_80)
-            .unwrap()
-            .with_size_pts((7.5, 7.75))
-            .unwrap();
-        document(&[flate, jpeg], |w| {
-            w.set_info(info(Some("Été 𝄞"), Some("p 1")));
-            w.set_outline(vec![
-                entry("One", 0, 0),
-                entry("Été", 1, 1),
-                entry("Two", 1, 0),
-            ]);
-        })
-    };
-    assert_eq!(write(), write());
+    assert_eq!(full_document(), full_document());
 }
 
 /// An outline entry.
@@ -694,4 +703,111 @@ fn a_page_past_the_largest_size_is_refused() {
             "{dpi:?}"
         );
     }
+}
+
+/// A header-only RGB profile of version 2: valid as far as the writer
+/// reads.
+fn rgb_profile() -> IccProfile {
+    let mut bytes = vec![0u8; 128];
+    bytes[..4].copy_from_slice(&128u32.to_be_bytes());
+    bytes[8] = 2;
+    bytes[16..20].copy_from_slice(b"RGB ");
+    bytes[36..40].copy_from_slice(b"acsp");
+    IccProfile::new(bytes).unwrap()
+}
+
+/// In a file tagged with a profile, object 3, every number is one past
+/// its place in an untagged file: the images name the profile, the
+/// outline the page objects, the trailer the information, and the
+/// cross-reference table every object.
+#[test]
+fn a_tagged_file_numbers_its_objects_after_the_profile() {
+    let c = smooth_rgb();
+    let pages = [
+        PdfPage::encode_with(RowImage::Rgb(&c), (72.0, 72.0), JPEG_80).unwrap(),
+        PdfPage::encode(RowImage::Rgb(&c), (72.0, 72.0)).unwrap(),
+    ];
+    let mut writer = PdfWriter::new(Vec::new(), SampleDepth::Eight, Some(&rgb_profile())).unwrap();
+    writer.set_info(info(Some("A title"), None));
+    writer.set_outline(vec![entry("One", 0, 0), entry("Two", 1, 0)]);
+    for page in &pages {
+        writer.write_page(page).unwrap();
+    }
+    let pdf = writer.finish().unwrap();
+
+    // The profile, then per page an image, its content and the page; the
+    // outline's root and two entries; the information.
+    let offsets = object_offsets(&pdf);
+    assert_eq!(offsets.len(), 13);
+    for (i, at) in offsets.iter().enumerate() {
+        let header = format!("{} 0 obj\n", i + 1);
+        assert!(
+            pdf[*at..].starts_with(header.as_bytes()),
+            "object {}",
+            i + 1
+        );
+    }
+    assert!(
+        stream(&pdf, 3)
+            .0
+            .starts_with("3 0 obj\n<</N 3/Alternate/DeviceRGB/")
+    );
+    for (image, filter) in [(4, "DCTDecode"), (7, "FlateDecode")] {
+        let (dict, _) = stream(&pdf, image);
+        assert!(
+            dict.contains(&format!(
+                "/ColorSpace[/ICCBased 3 0 R]/BitsPerComponent 8/Filter/{filter}/"
+            )),
+            "{dict}"
+        );
+        assert!(object(&pdf, image + 2).contains(&format!(
+            "/Type/Page/Parent 2 0 R/MediaBox[0 0 16 16]/Resources<</XObject<</Im0 {image} 0 R>>>>\
+             /Contents {} 0 R",
+            image + 1
+        )));
+    }
+    assert_eq!(object(&pdf, 2), "<</Type/Pages/Kids[6 0 R 9 0 R]/Count 2>>");
+    assert_eq!(
+        object(&pdf, 1),
+        "<</Type/Catalog/Pages 2 0 R/Outlines 10 0 R>>"
+    );
+    assert!(object(&pdf, 11).contains("/Dest[6 0 R/XYZ 0 16 null]"));
+    assert!(object(&pdf, 12).contains("/Dest[9 0 R/XYZ 0 16 null]"));
+    assert_eq!(object(&pdf, 13), "<</Title(A title)>>");
+    assert!(holds(
+        &pdf,
+        "trailer\n<</Size 14/Root 1 0 R/Info 13 0 R>>\n"
+    ));
+}
+
+/// A bilevel image under JPEG is its gray luma at 8 bits, whole or in
+/// bands: the page of the same bitmap given as gray.
+#[test]
+fn a_bilevel_image_is_a_gray_jpeg_page() {
+    let g = smooth_gray();
+    let dpi = (72.0, 72.0);
+    let as_gray = PdfPage::encode_with(RowImage::Gray(&g), dpi, JPEG_80).unwrap();
+    let whole = PdfPage::encode_with(RowImage::Bilevel(&g), dpi, JPEG_80).unwrap();
+    let mut encoder =
+        PdfPageEncoder::with_compression((16, 16), RowLayout::Gray, dpi, None, JPEG_80).unwrap();
+    encoder.push(RowImage::Bilevel(&g)).unwrap();
+    let banded = encoder.finish().unwrap();
+    let want = document(&[as_gray], |_| {});
+    for page in [whole, banded] {
+        assert!(!page.is_rgb());
+        assert_eq!(page.depth(), SampleDepth::Eight);
+        assert_eq!(page.compression(), JPEG_80);
+        let pdf = document(&[page], |_| {});
+        assert!(
+            stream(&pdf, 3)
+                .0
+                .contains("/ColorSpace/DeviceGray/BitsPerComponent 8/Filter/DCTDecode/")
+        );
+        assert_eq!(pdf, want);
+    }
+    // A bilevel layout is no page image's, under either compression.
+    assert!(matches!(
+        PdfPageEncoder::with_compression((16, 16), RowLayout::Bilevel, dpi, None, JPEG_80),
+        Err(EncodeError::InvalidInput(_))
+    ));
 }
