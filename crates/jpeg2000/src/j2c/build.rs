@@ -152,44 +152,17 @@ fn build_precincts(
         .ok_or(DecodingError::InvalidPrecinct)?
     {
         check_capacity(storage.precincts.len(), 1, MAX_PRECINCTS)?;
-        let precinct_rect = precinct_data.rect;
+        // See Figure B.9: the code-block partition is aligned to multiples
+        // of the code-block size, and the precinct holds the blocks that
+        // its part of the sub-band meets.
+        let rect = precinct_data.rect.intersect(sub_band_rect);
+        let columns = block_indices(rect.x0, rect.x1, resolution_tile.code_block_width());
+        let rows = block_indices(rect.y0, rect.y1, resolution_tile.code_block_height());
+        let code_blocks_x = columns.end - columns.start;
+        let code_blocks_y = rows.end - rows.start;
 
-        let cb_width = resolution_tile.code_block_width();
-        let cb_height = resolution_tile.code_block_height();
-
-        // See Figure B.9. Conceptually, the area of code-blocks is aligned
-        // to the width/height of a code block.
-        let cb_x0 = (u32::max(precinct_rect.x0, sub_band_rect.x0) / cb_width) * cb_width;
-        let cb_y0 = (u32::max(precinct_rect.y0, sub_band_rect.y0) / cb_height) * cb_height;
-        let cb_x1 = (u32::min(precinct_rect.x1, sub_band_rect.x1).div_ceil(cb_width)) * cb_width;
-        let cb_y1 = (u32::min(precinct_rect.y1, sub_band_rect.y1).div_ceil(cb_height)) * cb_height;
-
-        let code_block_area = IntRect::from_ltrb(cb_x0, cb_y0, cb_x1, cb_y1);
-
-        // If the sub-band is empty, there are no code-blocks, but due to our
-        // flooring/ceiling above, we would get 1 code-block in each direction.
-        // Because of this, we need to special-case this.
-        let code_blocks_x = if sub_band_rect.width() == 0 {
-            0
-        } else {
-            code_block_area.width() / cb_width
-        };
-
-        let code_blocks_y = if sub_band_rect.height() == 0 {
-            0
-        } else {
-            code_block_area.height() / cb_height
-        };
-
-        let blocks = build_code_blocks(
-            code_block_area,
-            sub_band_rect,
-            resolution_tile,
-            code_blocks_x,
-            code_blocks_y,
-            tile,
-            storage,
-        )?;
+        let blocks =
+            build_code_blocks(columns, rows, sub_band_rect, resolution_tile, tile, storage)?;
 
         let code_inclusion_tree =
             TagTree::new(code_blocks_x, code_blocks_y, &mut storage.tag_tree_nodes);
@@ -208,16 +181,25 @@ fn build_precincts(
     Ok(start..end)
 }
 
+/// The indices of the blocks of `size` samples, counted from coordinate 0,
+/// that `start..end` meets.
+fn block_indices(start: u32, end: u32, size: u32) -> Range<u32> {
+    if start == end {
+        0..0
+    } else {
+        start / size..end.div_ceil(size)
+    }
+}
+
 fn build_code_blocks(
-    code_block_area: IntRect,
+    columns: Range<u32>,
+    rows: Range<u32>,
     sub_band_rect: IntRect,
     tile_instance: &ResolutionTile<'_>,
-    code_blocks_x: u32,
-    code_blocks_y: u32,
     tile: &Tile<'_>,
     storage: &mut DecompositionStorage<'_>,
 ) -> Result<Range<usize>> {
-    let count = code_blocks_x as usize * code_blocks_y as usize;
+    let count = columns.len() * rows.len();
     check_capacity(storage.code_blocks.len(), count, MAX_CODE_BLOCKS)?;
     check_capacity(
         storage.layers.len(),
@@ -225,17 +207,16 @@ fn build_code_blocks(
         MAX_CODE_BLOCK_LAYERS,
     )?;
 
-    let mut y = code_block_area.y0;
-
     let code_block_width = tile_instance.code_block_width();
     let code_block_height = tile_instance.code_block_height();
 
     let start = storage.code_blocks.len();
 
-    for y_idx in 0..code_blocks_y {
-        let mut x = code_block_area.x0;
+    for row in rows.clone() {
+        let y = row * code_block_height;
 
-        for x_idx in 0..code_blocks_x {
+        for column in columns.clone() {
+            let x = column * code_block_width;
             // "Code-blocks in the partition may extend beyond the boundaries of
             // the sub-band coefficients. When this happens, only the
             // coefficients lying within the sub-band are coded using the method
@@ -255,8 +236,8 @@ fn build_code_blocks(
             let end = storage.layers.len();
 
             storage.code_blocks.push(CodeBlock {
-                x_idx,
-                y_idx,
+                x_idx: column - columns.start,
+                y_idx: row - rows.start,
                 rect: area,
                 has_been_included: false,
                 missing_bit_planes: 0,
@@ -266,11 +247,7 @@ fn build_code_blocks(
                 non_empty_layer_count: 0,
                 ht_cleanup_seen: false,
             });
-
-            x += code_block_width;
         }
-
-        y += code_block_height;
     }
 
     let end = storage.code_blocks.len();
@@ -279,7 +256,7 @@ fn build_code_blocks(
 }
 
 pub(crate) struct Decomposition {
-    /// In the order low-high, high-low and high-high.
+    /// In the order high-low, low-high and high-high.
     pub(crate) sub_bands: [usize; 3],
     /// The rectangle of the decomposition.
     pub(crate) rect: IntRect,

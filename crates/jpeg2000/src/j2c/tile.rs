@@ -777,82 +777,27 @@ impl<'a> ResolutionTile<'a> {
         let ppx_pow2 = 1_u32 << ppx;
         let ppy_pow2 = 1_u32 << ppy;
 
-        let nl_minus_r = self
-            .component_tile
-            .component_info
-            .num_decomposition_levels()
-            - self.resolution;
-
-        let x_stride =
-            1_u32.checked_shl(self.precinct_exponent_x().checked_add(nl_minus_r)? as u32)?;
-        let y_stride =
-            1_u32.checked_shl(self.precinct_exponent_y().checked_add(nl_minus_r)? as u32)?;
-
-        let precinct_x_step = (self
-            .component_tile
-            .component_info
-            .size_info
-            .horizontal_resolution as u32)
-            .checked_mul(x_stride)?;
-
-        let precinct_y_step = (self
-            .component_tile
-            .component_info
-            .size_info
-            .vertical_resolution as u32)
-            .checked_mul(y_stride)?;
-
-        // These variables are used to map the start coordinates of each
-        // precinct _on the reference grid_. Remember that the first
-        // precinct in each row/column is at the start position of the tile
-        // which might not be a multiple of precinct exponent, but all subsequent
-        // precincts are at a multiple of the exponent.
-        let mut r_x = self.component_tile.tile.rect.x0;
-        let mut r_y = self.component_tile.tile.rect.y0;
-
-        // The second part of the condition in the formula in B.12.1.3. If it
-        // is divisible, then we can't take the x/y position of the tile
-        // as the start of the precinct, but instead have to advance to the
-        // next multiple.
-        if !r_x.is_multiple_of(precinct_x_step)
-            && (self.rect.x0 * (1 << nl_minus_r)).is_multiple_of(x_stride)
-        {
-            r_x = r_x.checked_next_multiple_of(precinct_x_step)?;
-        }
-
-        // Same as above.
-        if !r_y.is_multiple_of(precinct_y_step)
-            && (self.rect.y0 * (1 << nl_minus_r)).is_multiple_of(y_stride)
-        {
-            r_y = r_y.checked_next_multiple_of(precinct_y_step)?;
-        }
+        // Each precinct is ordered by the position of its first sample on
+        // the reference grid (B.12.1.3): the origin of its cell of the
+        // precinct partition, or the origin of the tile for a cell that
+        // starts before it.
+        let tile = self.component_tile.tile;
+        let size = &self.component_tile.component_info.size_info;
+        let scale_x = u64::from(size.horizontal_resolution) << self.decomposition_level;
+        let scale_y = u64::from(size.vertical_resolution) << self.decomposition_level;
 
         let iter = (0..num_precincts_y).flat_map(move |y| {
             let y0 = y * ppy_pow2 + y_start;
-            let mut r_x = r_x;
-
-            let res = (0..num_precincts_x).map(move |x| {
+            (0..num_precincts_x).map(move |x| {
                 let x0 = x * ppx_pow2 + x_start;
 
-                let data = PrecinctData {
-                    r_x,
-                    r_y,
+                PrecinctData {
+                    r_x: u64::from(tile.rect.x0).max(u64::from(x0) * scale_x) as u32,
+                    r_y: u64::from(tile.rect.y0).max(u64::from(y0) * scale_y) as u32,
                     rect: IntRect::from_xywh(x0, y0, ppx_pow2, ppy_pow2),
                     idx: num_precincts_x as u64 * y as u64 + x as u64,
-                };
-
-                // If r_x is already aligned, we simply step by `precinct_x_step`.
-                // Otherwise (can only be the case for precincts in the first
-                // row or column), align to the next multiple.
-                r_x = (r_x + 1).next_multiple_of(precinct_x_step);
-
-                data
-            });
-
-            // Same as for r_x.
-            r_y = (r_y + 1).next_multiple_of(precinct_y_step);
-
-            res
+                }
+            })
         });
 
         Some(iter)
@@ -1135,5 +1080,84 @@ mod tests {
 
         assert_eq!(tile_1_1_comp1.width(), tile_2_1_comp1.width());
         assert_eq!(tile_1_1_comp1.height(), tile_2_1_comp1.height());
+    }
+
+    /// A tile of one component with `levels` decomposition levels and the
+    /// largest precincts, covering `rect` of the reference grid.
+    fn precinct_starts(rect: IntRect, levels: u8, resolution: u8) -> Vec<(u32, u32, IntRect)> {
+        let component_info = ComponentInfo {
+            size_info: ComponentSizeInfo {
+                signed: false,
+                precision: 8,
+                horizontal_resolution: 1,
+                vertical_resolution: 1,
+            },
+            coding_style: CodingStyleComponent {
+                flags: CodingStyleFlags::default(),
+                parameters: CodingStyleParameters {
+                    num_decomposition_levels: levels,
+                    num_resolution_levels: levels + 1,
+                    code_block_width: 6,
+                    code_block_height: 6,
+                    code_block_style: CodeBlockStyle::default(),
+                    transformation: WaveletTransform::Reversible53,
+                    precinct_exponents: vec![(15, 15); usize::from(levels) + 1],
+                },
+            },
+            quantization_info: QuantizationInfo {
+                quantization_style: QuantizationStyle::NoQuantization,
+                guard_bits: 0,
+                step_sizes: vec![],
+            },
+            roi_shift: 0,
+        };
+        let tile = Tile {
+            tile_parts: vec![],
+            component_infos: vec![component_info],
+            rect,
+            progression_order: ProgressionOrder::ResolutionPositionComponentLayer,
+            progression_changes: vec![],
+            num_layers: 1,
+            mct: false,
+            truncated: false,
+            declared_parts: None,
+            parsed_parts: 0,
+            data_bytes: 0,
+            markers: HeaderMarkers::default(),
+        };
+        let component_tile = ComponentTile::new(&tile, &tile.component_infos[0]);
+        ResolutionTile::new(component_tile, resolution)
+            .precincts()
+            .unwrap()
+            .map(|p| (p.r_x, p.r_y, p.rect))
+            .collect()
+    }
+
+    /// A precinct wider than the reference grid, as the largest precincts
+    /// are from seventeen decomposition levels on, is found.
+    #[test]
+    fn precincts_wider_than_the_grid() {
+        let starts = precinct_starts(IntRect::from_ltrb(0, 0, 100, 90), 20, 0);
+        assert_eq!(starts, [(0, 0, IntRect::from_ltrb(0, 0, 1 << 15, 1 << 15))]);
+    }
+
+    /// The last precinct of a tile that ends at the last grid coordinate is
+    /// cut there.
+    #[test]
+    fn precincts_at_the_end_of_the_grid() {
+        let last = u32::MAX - 32_767;
+        let tile = IntRect::from_ltrb(last - 1, 0, u32::MAX, 1);
+        let starts = precinct_starts(tile, 0, 0);
+        assert_eq!(
+            starts,
+            [
+                (
+                    last - 1,
+                    0,
+                    IntRect::from_ltrb(last - 32_768, 0, last, 1 << 15)
+                ),
+                (last, 0, IntRect::from_ltrb(last, 0, u32::MAX, 1 << 15)),
+            ]
+        );
     }
 }

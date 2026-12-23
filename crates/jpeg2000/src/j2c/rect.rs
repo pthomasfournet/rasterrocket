@@ -11,12 +11,13 @@ impl IntRect {
         Self { x0, y0, x1, y1 }
     }
 
+    /// The right and bottom edges stop at the last coordinate.
     pub(crate) fn from_xywh(x: u32, y: u32, w: u32, h: u32) -> Self {
         Self {
             x0: x,
             y0: y,
-            x1: x + w,
-            y1: y + h,
+            x1: x.saturating_add(w),
+            y1: y.saturating_add(h),
         }
     }
 
