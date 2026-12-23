@@ -103,3 +103,14 @@ unless the entry says otherwise.
   as code points, beside the existing accessors that return `av-data`
   enums; `Picture::plane_wide`, a plane as `&[u16]`, for pictures of more
   than 8 bits (the existing `Picture::plane` gives their bytes).
+
+## Upstream review (2026-12-23)
+
+Upstream history through `1cdd04065` (2026-12-10) was reviewed. Nothing is
+brought over, no commit changing decoding:
+
+- `08736fa55` (the 1.1.0 type names of the sequence header's colour fields):
+  not applicable; `decode_still` returns them as code points.
+- `2a74addee`, `2dd13f5c5`, `1cdd04065` (`Debug` for `CArc` and
+  `SendSyncNonNull`): not applicable, no caller formats them.
+- `041a0f3f0`: a comment.
