@@ -990,7 +990,6 @@ fn ycck_to_cmyk<S: Simd>(simd: S, components: &mut [ComponentData], bit_depth: u
 }
 
 fn sycc_to_rgb<S: Simd>(simd: S, components: &mut [ComponentData], bit_depth: u8) -> Result<()> {
-    let offset = (1_u32 << (bit_depth as u32 - 1)) as f32;
     let max_value = ((1_u32 << bit_depth as u32) - 1) as f32;
 
     let (head, _) = components
@@ -1001,7 +1000,18 @@ fn sycc_to_rgb<S: Simd>(simd: S, components: &mut [ComponentData], bit_depth: u8
         unreachable!();
     };
 
-    let offset_v = f32x8::splat(simd, offset);
+    // The chroma components may have a precision of their own; they are
+    // brought to the range of the luma, whose precision `bit_depth` is.
+    let chroma = |c: &ComponentData| {
+        let offset = (1_u32 << (c.bit_depth - 1)) as f32;
+        let scale = max_value / ((1_u32 << c.bit_depth) - 1) as f32;
+        (offset, scale)
+    };
+    let (cb_offset, cb_scale) = chroma(cb);
+    let (cr_offset, cr_scale) = chroma(cr);
+
+    let cb_offset_v = f32x8::splat(simd, cb_offset);
+    let cr_offset_v = f32x8::splat(simd, cr_offset);
     let max_v = f32x8::splat(simd, max_value);
     let zero_v = f32x8::splat(simd, 0.0);
     let cr_to_r = f32x8::splat(simd, 1.402);
@@ -1018,8 +1028,8 @@ fn sycc_to_rgb<S: Simd>(simd: S, components: &mut [ComponentData], bit_depth: u8
         .zip(cr.container.as_chunks_mut::<SIMD_WIDTH>().0)
     {
         let y_v = f32x8::from_slice(simd, y_chunk);
-        let cb_v = f32x8::from_slice(simd, cb_chunk) - offset_v;
-        let cr_v = f32x8::from_slice(simd, cr_chunk) - offset_v;
+        let cb_v = (f32x8::from_slice(simd, cb_chunk) - cb_offset_v) * cb_scale;
+        let cr_v = (f32x8::from_slice(simd, cr_chunk) - cr_offset_v) * cr_scale;
 
         // r = y + 1.402 * cr
         let r = cr_v.mul_add(cr_to_r, y_v);
@@ -1032,6 +1042,9 @@ fn sycc_to_rgb<S: Simd>(simd: S, components: &mut [ComponentData], bit_depth: u8
         g.min(max_v).max(zero_v).store(cb_chunk);
         b.min(max_v).max(zero_v).store(cr_chunk);
     }
+
+    cb.bit_depth = bit_depth;
+    cr.bit_depth = bit_depth;
 
     Ok(())
 }
