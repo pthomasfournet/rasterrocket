@@ -307,9 +307,22 @@ enum Compressing {
     /// when given, else into memory.
     Jpeg {
         samples: Vec<u8>,
+        /// The page's width and height in pixels.
+        size: (u16, u16),
+        /// Within 1 to 100.
         quality: u8,
         spill: Option<File>,
     },
+}
+
+impl Compressing {
+    /// How the sink compresses.
+    const fn compression(&self) -> PdfCompression {
+        match self {
+            Self::Memory(_) | Self::Spill(_) => PdfCompression::Flate,
+            Self::Jpeg { quality, .. } => PdfCompression::Jpeg { quality: *quality },
+        }
+    }
 }
 
 /// A page image compressed band by band, into memory or into a file of its
@@ -404,14 +417,15 @@ impl PdfPageEncoder {
                         "a JPEG page image is 8-bit: use Flate for 16-bit pages",
                     ));
                 }
-                if u16::try_from(width).is_err() || u16::try_from(height).is_err() {
+                let (Ok(w), Ok(h)) = (u16::try_from(width), u16::try_from(height)) else {
                     return Err(EncodeError::InvalidInput(
                         "a JPEG page image is at most 65535 px a side: lower the resolution \
                          or use Flate",
                     ));
-                }
+                };
                 Compressing::Jpeg {
                     samples: Vec::new(),
+                    size: (w, h),
                     quality: quality.clamp(1, 100),
                     spill,
                 }
@@ -495,21 +509,16 @@ impl PdfPageEncoder {
     /// the page's image, when given, and from the rows pushed otherwise.
     fn finish_from(self, whole: Option<RowImage<'_>>) -> Result<PdfPage, EncodeError> {
         self.rows.finished()?;
-        let mut compression = PdfCompression::Flate;
+        let compression = self.sink.compression();
         let data = match self.sink {
             Compressing::Memory(z) => PageData::Memory(z.finish()?),
             Compressing::Spill(z) => z.finish()?.into_spilled()?,
             Compressing::Jpeg {
                 samples,
+                size,
                 quality,
                 spill,
             } => {
-                compression = PdfCompression::Jpeg { quality };
-                // Both sides fit: `with_compression` refused any that do not.
-                let size = (
-                    u16::try_from(self.width).unwrap_or(u16::MAX),
-                    u16::try_from(self.height).unwrap_or(u16::MAX),
-                );
                 let color = if matches!(self.layout, RowLayout::Rgb) {
                     ColorType::Rgb
                 } else {
