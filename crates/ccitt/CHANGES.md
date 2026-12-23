@@ -57,6 +57,18 @@ Upstream history through `67349f02e` (2026-11-14) was reviewed on
   the renderer and the encoder tests construct the context.
 - #1849 (comments and docs trimmed): not applicable, no code change.
 
+Upstream history through `715b154b4` (2026-12-23) was reviewed on
+2026-12-23. #2062 is brought over, as listed above, and from #2188 the
+truncated Group 3 stream (`g3_2d::truncated`), which this fork already
+decoded without a panic. Left out, none of them changing a decoded row:
+
+- #2057 (both Group 3 modes behind one loop) and #2058 (`a0()` removed,
+  `DecodeError::Overflow` folded into `InvalidCode`): refactorings.
+- #2059, #2060, #2061 (helpers renamed, `rows` an `Option`, `Decoder`
+  renamed `RowSink`): API changes and renames.
+- #2022 (tables moved before their first use) and #1951 (version bump and
+  changelog): not applicable.
+
 ## Vendoring
 
 - `UPSTREAM.toml` records the base (repository, path, commit, date,
