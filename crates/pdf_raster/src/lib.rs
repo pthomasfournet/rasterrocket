@@ -124,6 +124,7 @@ mod hold;
 mod open;
 pub mod ordered;
 mod outline;
+mod outline_entries;
 mod output;
 pub(crate) mod page;
 mod page_buffer;
@@ -217,6 +218,7 @@ pub use open::{
     open_session_from_shared, prescan_session,
 };
 pub use outline::OutlineItem;
+pub use outline_entries::outline_entries;
 pub use page::{
     CanvasLayout, DEFAULT_BAND_BYTES, DEFAULT_MAX_PAGE_BYTES, MAX_PX_SIDE,
     gray8_into_rendered_page, gray8_to_rendered_page, gray16_into_rendered_page,
