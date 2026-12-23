@@ -13,7 +13,7 @@ use jpeg_encoder::ColorType;
 
 use super::Counting;
 use crate::EncodeError;
-use crate::jpeg::{JpegOptions, encode_samples};
+use crate::jpeg::{JpegOptions, encode_rows, encode_samples};
 use crate::rows::{ByteOrder, RowCount, RowImage, RowLayout};
 use color::SampleDepth;
 
@@ -181,10 +181,7 @@ impl PdfPage {
             RowImage::Cmyk(_) => RowLayout::Cmyk,
             RowImage::Cmyk16(_) => RowLayout::Cmyk16,
         };
-        let mut encoder =
-            PdfPageEncoder::with_compression(image.size(), layout, dpi, None, compression)?;
-        encoder.push(image)?;
-        encoder.finish()
+        PdfPageEncoder::with_compression(image.size(), layout, dpi, None, compression)?.whole(image)
     }
 
     /// The image's width and height in pixels.
@@ -304,7 +301,8 @@ impl Counting<BufWriter<File>> {
 enum Compressing {
     Memory(ZlibEncoder<Vec<u8>>),
     Spill(ZlibEncoder<Counting<BufWriter<File>>>),
-    /// The rows pushed so far, in an allocation of the page's samples made
+    /// The rows pushed so far (none for a page coded from its whole image,
+    /// which is read in place), in an allocation of the page's samples made
     /// with the first, to be coded as a JPEG of `quality` into `spill`
     /// when given, else into memory.
     Jpeg {
@@ -320,8 +318,8 @@ enum Compressing {
 /// Under Flate the rows are compressed as they arrive, so a page in bands
 /// is held as compressed data and one row.  Under JPEG they are not: the
 /// JPEG encoder takes an image whole and asks it for its rows, and cannot
-/// be handed them as they come.  A JPEG page's 8-bit samples are therefore
-/// held until [`Self::finish`], which codes them at once, and a spill file
+/// be handed them as they come.  The 8-bit samples of a JPEG page pushed
+/// in bands are therefore held until [`Self::finish`], which codes them at once, and a spill file
 /// receives the finished JPEG.  The samples are held in one allocation of
 /// the page's size, made when the first band arrives and refused as
 /// [`EncodeError::InvalidInput`] when memory cannot hold it: the memory
@@ -478,6 +476,24 @@ impl PdfPageEncoder {
     /// [`EncodeError::InvalidInput`] when rows are missing;
     /// [`EncodeError::Io`] on a write failure.
     pub fn finish(self) -> Result<PdfPage, EncodeError> {
+        self.finish_from(None)
+    }
+
+    /// The page of `image`, every row of it.  A JPEG is coded from the
+    /// image's own rows: no sample of it is copied.
+    fn whole(mut self, image: RowImage<'_>) -> Result<PdfPage, EncodeError> {
+        if matches!(self.sink, Compressing::Jpeg { .. }) {
+            self.rows.take(&image, self.layout)?;
+            self.finish_from(Some(image))
+        } else {
+            self.push(image)?;
+            self.finish()
+        }
+    }
+
+    /// The page, once every row is counted: a JPEG coded from `whole`,
+    /// the page's image, when given, and from the rows pushed otherwise.
+    fn finish_from(self, whole: Option<RowImage<'_>>) -> Result<PdfPage, EncodeError> {
         self.rows.finished()?;
         let mut compression = PdfCompression::Flate;
         let data = match self.sink {
@@ -504,15 +520,19 @@ impl PdfPageEncoder {
                     progressive: false,
                     optimize: false,
                 };
+                let encode = |out: &mut dyn Write| match whole {
+                    Some(image) => encode_rows(image, size, options, out),
+                    None => encode_samples(&samples, size, color, options, out),
+                };
                 match spill {
                     None => {
                         let mut jpeg = Vec::new();
-                        encode_samples(&samples, size, color, options, &mut jpeg)?;
+                        encode(&mut jpeg)?;
                         PageData::Memory(jpeg)
                     }
                     Some(file) => {
                         let mut out = Counting::spill(file);
-                        encode_samples(&samples, size, color, options, &mut out)?;
+                        encode(&mut out)?;
                         out.into_spilled()?
                     }
                 }
