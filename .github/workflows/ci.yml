@@ -272,6 +272,13 @@ jobs:
       - name: Clippy (rasterrocket-gpu, cache and gpu-validation, lib and tests)
         run: cargo clippy -p rasterrocket-gpu --features cache,gpu-validation --tests -- -D warnings
 
+      # The stand-in for the registry's chrono is empty on other platforms.
+      - name: Clippy and tests (chrono stand-in)
+        if: runner.os == 'Windows'
+        run: |
+          cargo clippy -p chrono --tests -- -D warnings
+          cargo test -p chrono --lib
+
       # The vendored forks at clippy's defaults, one package at a time so
       # features do not unify across them: library and tests, with the
       # `image` feature their integration tests require; read-fonts' and

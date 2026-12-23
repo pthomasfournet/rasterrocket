@@ -56,8 +56,11 @@ rasterrocket-color
   ├── rasterrocket-comic  (comic-archive input: .cbz/.cb7/.cbt/.cbr → RenderedPage;
   │     │                  depends on rasterrocket + render + color; used by the CLI)
   │     │
-  │     └── rav1d  (crates/rav1d: local fork)
-  │           AV1 decoder for AVIF page images
+  │     ├── rav1d  (crates/rav1d: local fork)
+  │     │     AV1 decoder for AVIF page images
+  │     │
+  │     └── rars → chrono  (crates/chrono: stand-in for the registry crate,
+  │           Windows only: the local zone's UTC offset)
   │
   └── bench  (benchmark binaries: bench (fill throughput vs vello_cpu), contest_v11,
               os_bench, paint_trace, page_gpu_bench; not linked by rasterrocket-cli)

@@ -80,7 +80,7 @@ impl RarArchive {
             ArchiveReadOptions::new()
                 .with_max_member_output_bytes(MAX_ENTRY_BYTES)
                 .with_max_total_output_bytes(budget.limit())
-                .with_rar50_dictionary_size_limit(MAX_DICTIONARY_BYTES)
+                .with_max_rar50_dictionary_bytes(MAX_DICTIONARY_BYTES)
                 .with_max_reader_workspace_bytes(MAX_WORKSPACE_BYTES)
         };
         let archive = ArchiveReader::read_owned_with_options(bytes, options()).map_err(bad)?;

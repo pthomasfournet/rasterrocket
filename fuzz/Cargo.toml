@@ -18,6 +18,7 @@ cargo-fuzz = true
 # reads, as in the main workspace.
 [patch.crates-io]
 zune-jpeg = { path = "../crates/zune_jpeg" }
+chrono    = { path = "../crates/chrono" }
 
 [lib]
 path = "src/lib.rs"

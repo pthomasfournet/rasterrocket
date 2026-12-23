@@ -1,0 +1,27 @@
+# Stands in for the registry's unmaintained `chrono` (`[patch.crates-io]` in
+# the workspace manifest). Written for this workspace, not derived from the
+# registry crate; it has only what `rars` calls, on Windows: the system
+# zone's offset at an instant. The name and a compatible version are what
+# lets it replace the registry crate.
+[package]
+name = "chrono"
+version = "0.4.46"
+description = "The local time zone's UTC offset on Windows, under chrono's names"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# Requested by `rars`; it selects nothing here.
+[features]
+clock = []
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Time"] }
+
+# Its version follows the crate it replaces, not rasterrocket's releases.
+[package.metadata.release]
+release = false
+
+[lints]
+workspace = true

@@ -26,6 +26,7 @@ members = [
     "crates/rav1d",
     "crates/zune_jpeg",
     "crates/font_test_data",
+    "crates/chrono",
 ]
 # Every member but `pdf_bridge`, whose build script needs a poppler source
 # tree (`POPPLER_SRC`): a bare `cargo build` / `check` / `test` at the root
@@ -52,6 +53,7 @@ default-members = [
     "crates/rav1d",
     "crates/zune_jpeg",
     "crates/font_test_data",
+    "crates/chrono",
 ]
 
 [workspace.package]
@@ -99,6 +101,9 @@ read-fonts = { path = "crates/read_fonts" }
 skrifa     = { path = "crates/skrifa" }
 # The local zune-jpeg fork also decodes the JPEG strips the tiff crate reads.
 zune-jpeg  = { path = "crates/zune_jpeg" }
+# rars depends on chrono for one Windows call; the registry crate is
+# unmaintained.
+chrono     = { path = "crates/chrono" }
 
 [workspace.lints.rust]
 unsafe_code          = "deny"
