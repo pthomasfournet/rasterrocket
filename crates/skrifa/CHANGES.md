@@ -73,6 +73,33 @@ release). It is not published and changes are not sent upstream.
   hint-reliant fonts whose programs use MIRP with `zp1` in the twilight
   zone. Test: `mirp_twilight`.
 
+- The TrueType interpreter fixes below change output only for the fonts
+  whose programs are run, the hint-reliant ones, and only where a program
+  does what is described:
+  - `501cdf10` (#2542): `CINDEX` and `MINDEX` depths are checked against
+    the stack below them. A depth of zero or past the stack pushes zero
+    (`CINDEX`) or leaves the stack as it is (`MINDEX`); it acted on the
+    depth operand itself, or failed the program. Tests:
+    `invalid_stack_indices`, `stack_index_endpoints`.
+  - `ad4322f5` (#2543): super-rounding is computed in 64 bits and saturated
+    at the end; a distance near the limits of 26.6 wrapped to the phase.
+    Tests: `super45_bias_can_exceed_i32_before_rounding`,
+    `super_round_clamps_only_after_rounding`.
+  - `d68c4a71` (#2546): `MSIRP` on a twilight point sets the point's
+    original position from the reference's; it set the current one, so the
+    original kept a stale value. Test: `msirp_twilight_uses_reference_original`.
+  - `a1fc5644` (#2547): `DELTAP` and `DELTAC` consume the complete pairs on
+    the stack when the count is negative or too large, and skip a pair
+    with an invalid reference; an invalid CVT index failed the program.
+    Tests: `invalid_delta_counts`, `invalid_delta_indices`,
+    `pop_delta_pairs`.
+  - `d44858df` (#2549): `SHZ` on the glyph zone shifts every point but the
+    four phantom points, whatever the contour ends say. Tests:
+    `shz_ignores_contour_ends_and_preserves_phantoms`,
+    `shz_shifts_the_entire_twilight_zone`.
+  - `d047b2b6` (#2545): the obsolete `AA` instruction pops its operand.
+    Test: `adjust_angle_consumes_one_operand`.
+
 Upstream history through `73fab6938` (2026-11-10, skrifa 0.50.0) was
 reviewed on 2026-11-14. Left out:
 
@@ -83,6 +110,14 @@ reviewed on 2026-11-14. Left out:
   for it): covered; the read-fonts fork has its own CID-keyed Type 1
   reader, which the renderer uses.
 - #2459 (release version bumps): not applicable.
+
+Upstream history through `cf0a9e077` (2026-12-22, on skrifa 0.50.0) was
+reviewed on 2026-12-23. The changes brought over are listed above. Left out:
+
+- `23b374d5` (#2438, COLRv1 clip boxes rounded outward): not applicable; the
+  renderer reads no colour glyphs.
+- `e1325e8a`, `ba47df92`, `b4364ebd`, `ee716afa`, `512ed247`: merges of
+  commits listed here.
 
 ## Rebase history
 
