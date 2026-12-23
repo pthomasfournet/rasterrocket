@@ -236,6 +236,12 @@ wrote them with their tests. The base in `UPSTREAM.toml` is unchanged;
   windows over four rows, skip blank words, and copy words whose pixels
   are all typical. Template 0 with other AT pixels keeps the
   pixel-by-pixel loop. Output is unchanged.
+- `57d9bf467` (#2149) `Bitmap::combine` masks only the first and last
+  word of a row and runs one loop per operator over the words between.
+  Output is unchanged. Test:
+  `bitmap::tests::combine_matches_a_pixel_loop`. #2146 to #2149 together:
+  78.0 → 57.0 G user cycles (−27 %) on the images above, with identical
+  page hashes, also with the same images truncated and corrupted.
 
 ## Upstream review (2026-10-30)
 
