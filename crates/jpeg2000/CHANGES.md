@@ -242,6 +242,56 @@ how far upstream history was examined.
 - `113b8f105` (#1894): `integration::register_decoding_hook` registers once
   under a `std::sync::Once` and reports `false` when `image` already holds
   a `jp2` hook.
+- `54590bc` (#1973): `BitPlaneDecodeContext::reset` keeps the strict flag
+  it is given. It was dropped, so strict mode never refused a wrong
+  segmentation symbol or bypass data that ran out. Test:
+  `code_blocks::bypass_data_exhausted_strict`.
+- `56c88f5` (#1903): the packet iterators count components in `u16`. A
+  codestream of 256 components had no packets at all, and one of more, or a
+  progression order change starting past component 255, read them for the
+  wrong components. **Changes output** of codestreams of 256 components or
+  more. The tests reach them through a JP2 component mapping box, because
+  `Image::new` refuses a raw codestream of more than 255 colour channels.
+  Tests: `packets::components_256`, `packets::poc_start_256`.
+- `6570c3c` (#1978), adapted: precinct positions and code-block ranges are
+  computed directly instead of stepped, in 64 bits, so precincts wider than
+  the reference grid (precinct exponent plus decomposition level of 32 or
+  more) no longer fail the tile, and positions near the end of the grid do not
+  overflow. The capacity checks of `build.rs` stay. `IntRect::from_xywh`
+  saturates (ours). Tests: `tile::tests::precincts_wider_than_the_grid`,
+  `tile::tests::precincts_at_the_end_of_the_grid`.
+- `8057cff` (#1969), in part: the indices of a signed palette component are
+  its values without the DC level shift, which used to offset each by half
+  the range. **Changes output** of palette images with a signed index
+  component. Not brought over: returning the samples of signed components
+  signed, with `ComponentData::is_signed`; this fork's callers read every
+  component as unsigned, and the 8-bit output is the same either way. Tests:
+  `palette::signed_indices`, `jp2::colr_sycc_signed_chroma`,
+  `jp2::colr_ycck_signed_chroma`, `integration::colr_cielab_signed`.
+- `cfa260e` (#2000): the sYCC and YCCK conversions centre and scale each
+  chroma component by its own precision. **Changes output** of such images
+  whose chroma precision differs from the luma's. Test:
+  `jp2::colr_sycc_mixed_precision`.
+- `6010815` (#1992): the CIELab conversion computes `2^31 - 1` unsigned; the
+  signed shift overflowed (a panic with overflow checks). Test:
+  `integration::colr_cielab_31bit`.
+- `9e1b1ec` (#2144), adapted: the inverse component transform follows each
+  tile's own coding style, as do the tile's wavelet and its SOP and EPH
+  flags; the first tile's transform, the main header's wavelet and the
+  main header's flags beside the tile's were used before. When every tile has
+  the same transform, it is still applied to the whole image at once with the
+  DC level shift fused in. `store` writes sub-sampled components row by row
+  over the area `output_rect` computes. **Changes output** of codestreams
+  whose tile-part COD markers differ from the main header in one of these.
+  Tests: `mct::tile_cod_on`, `mct::tile_cod_subsampled`,
+  `mct::tile_cod_wavelet`, `packets::tile_cod_without_eph`.
+- `6fb3498` (#1976), adapted: `decode` clamps samples to the range of their
+  precision (T.800 G.1.2), in the pass that adds the DC level shift.
+  **Changes output**: samples of lossy images that overshoot, in `decode`,
+  and through it the colours of overshooting pixels converted from sYCC, YCCK
+  or CIELab. 8-bit output without such a conversion was clamped already.
+  Tests: `codestream::out_of_range`, `codestream::out_of_range_signed`.
+- `715b154` (#2188): tests only, `malformed` and two in `integration`.
 
 ## Upstream review (2026-10-30)
 
@@ -259,6 +309,27 @@ On 2026-11-14 it was reviewed through `3449e54b9` (2026-11-14, crates.io
 0.5.0). Brought over: #1821, above. Not applicable: #1762 and #1800
 (cancellation; no caller decodes under a cancellation signal) and #1851
 (comments and docs trimmed).
+
+On 2026-12-23 it was reviewed through `b2a41ae0e` (2026-12-23, crates.io
+0.6.0; the last commit to the crate is `715b154b4`). Brought over: the nine
+commits from #1973 to #2188 above, and from #2042 the order of the sub-bands
+in a comment. The rest:
+
+- Already here: #1894 (synchronised `image` hook registration), #1679 (empty
+  component mapping and palette columns deeper than 31 bits; ours fails an
+  empty mapping when decoding, not when parsing), #2143 (the IDWT output
+  moved into the component buffer).
+- Left for the rewritten wavelet and dequantisation code to settle: #1959
+  (one row buffer for the horizontal wavelet filter), #2041 (closures
+  inlined), #2141 (vectorised coefficient reconstruction; its skip of empty
+  code-blocks relies on a zeroed coefficient buffer, which this fork does not
+  have).
+- Not applicable: #1951 (version bump), #1995 (a second SIMD backend, off by
+  default), #2010 and #2167 (test references and tolerances for moxcms 0.9,
+  which go with that dependency's update).
+- Rejected: #2020 (items reordered), #2023, #2049 and #2050 (unused items
+  removed), #2030 (`store_u8_into` asserts the buffer size; every caller
+  passes the exact size).
 
 On 2026-12-02 it was reviewed through `113b8f105` (2026-11-27, crates.io
 0.5.0). Brought over: #1894, above.
