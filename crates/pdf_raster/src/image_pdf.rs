@@ -1,0 +1,312 @@
+//! A document as a PDF of page images: every page rendered and written as
+//! one image on a page of the source page's size, with the document's
+//! outline.
+//!
+//! The same build of the library, given the same document, session
+//! configuration and options, writes the same bytes: pages are rendered
+//! [`ImagePdfOptions::window`] at a time and written in page order, each
+//! page's bytes are a function of that page alone, and neither the window
+//! nor the number of threads enters the output.
+
+use std::io::Write;
+use std::num::NonZeroUsize;
+use std::path::Path;
+
+use color::{Gray8, SampleDepth};
+use encode::{EncodeError, PdfCompression, PdfInfo, PdfPage, PdfWriter, RowImage};
+use raster::Bitmap;
+use rayon::prelude::*;
+
+use crate::{
+    BackendPolicy, CancelToken, Pixels, RasterError, RasterOptions, RasterSession, RenderParams,
+    SessionConfig, WorkingSpace, open_session, outline_entries, render_page_gray,
+    render_page_rgb_with,
+};
+
+/// The colour of the page images of an image PDF.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImagePdfColor {
+    /// 8-bit gray (`DeviceGray`).
+    #[default]
+    Gray,
+    /// 8-bit RGB (`DeviceRGB`).
+    Rgb,
+}
+
+/// How [`pdf_to_image_pdf`] renders and writes the pages.
+#[derive(Clone, Debug)]
+pub struct ImagePdfOptions {
+    /// The resolution of the page images, in pixels per inch.
+    pub dpi: f32,
+    /// The colour of the page images.  Default [`ImagePdfColor::Gray`].
+    pub color: ImagePdfColor,
+    /// The compression of the page images.  Default
+    /// [`PdfCompression::Flate`].
+    pub compression: PdfCompression,
+    /// The title and producer written; nothing is read from the source's
+    /// own information.  Default: neither, and no information dictionary.
+    pub info: PdfInfo,
+    /// Copy the source's outline.  Default `true`.
+    pub copy_outline: bool,
+    /// Checked before each window of pages and inside each render.
+    pub cancel: Option<CancelToken>,
+    /// The number of pages rendered before any of them is written, and so
+    /// the number of compressed pages held at once.  Default `None`: twice
+    /// the threads of the current rayon pool.  The output does not depend
+    /// on it.
+    pub window: Option<NonZeroUsize>,
+}
+
+impl ImagePdfOptions {
+    /// Gray Flate pages at `dpi` with the source's outline, no
+    /// information, no cancellation and the default window.
+    #[must_use]
+    pub fn new(dpi: f32) -> Self {
+        Self {
+            dpi,
+            color: ImagePdfColor::Gray,
+            compression: PdfCompression::Flate,
+            info: PdfInfo::default(),
+            copy_outline: true,
+            cancel: None,
+            window: None,
+        }
+    }
+}
+
+/// What [`pdf_to_image_pdf`] wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImagePdfReport {
+    /// The pages written: every page of the source.
+    pub pages: u32,
+    /// The outline entries written.
+    pub outline_entries: u32,
+    /// Source entries left out because neither they nor any descendant
+    /// open a page.
+    pub outline_dropped: u32,
+}
+
+/// Why [`pdf_to_image_pdf`] wrote no complete file.
+#[derive(Debug)]
+pub enum ImagePdfError {
+    /// Page `page` (from 1) did not render or encode.
+    Page {
+        /// The page's number, from 1.
+        page: u32,
+        /// The error of its render, or of its encoding as
+        /// [`RasterError::InvalidOptions`].
+        source: RasterError,
+    },
+    /// [`ImagePdfOptions::cancel`] was raised.
+    Cancelled,
+    /// The sink, or the writer over it, failed.
+    Write(EncodeError),
+    /// The document has no page.
+    Empty,
+    /// The session renders in a way an untagged 8-bit image PDF cannot
+    /// hold.
+    Session(&'static str),
+    /// [`pdf_file_to_image_pdf`] could not open the input.
+    Open(RasterError),
+}
+
+impl std::fmt::Display for ImagePdfError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Page { page, source } => write!(f, "page {page}: {source}"),
+            Self::Cancelled => f.write_str("cancelled"),
+            Self::Write(e) => write!(f, "cannot write the PDF: {e}"),
+            Self::Empty => f.write_str("the document has no page"),
+            Self::Session(why) => f.write_str(why),
+            Self::Open(e) => write!(f, "cannot open the input: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ImagePdfError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Page { source, .. } | Self::Open(source) => Some(source),
+            Self::Write(e) => Some(e),
+            Self::Cancelled | Self::Empty | Self::Session(_) => None,
+        }
+    }
+}
+
+/// Write every page of `session`'s document to `out` as a PDF of page
+/// images, and return the sink and what was written.
+///
+/// The output holds, per page, one image drawn across a page of the
+/// source page's size ([`RasterSession::page_geometry`], so the session's
+/// page box and rotation apply), the outline when
+/// [`ImagePdfOptions::copy_outline`] is set, and
+/// [`ImagePdfOptions::info`].  Nothing else of the source reaches it: no
+/// text, font, annotation, information, metadata or identifier.
+///
+/// Pages are 8-bit, rendered as [`render_page_gray`] or
+/// [`render_page_rgb_with`] render them for `session`, so a page fails on
+/// what those fail on: a strict session fails on damaged content that a
+/// default one draws around.  An outline entry opens the page its source
+/// entry opens; an entry without a page opens the page of the first entry
+/// below it that has one, and is left out when none has
+/// ([`outline_entries`]).
+///
+/// At most [`ImagePdfOptions::window`] compressed pages are held at once,
+/// beside one canvas per rayon thread.
+///
+/// # Errors
+///
+/// - [`ImagePdfError::Session`] when `session` has an output profile or a
+///   working space other than sRGB; nothing is written.
+/// - [`ImagePdfError::Empty`] for a document without pages; nothing is
+///   written.
+/// - [`ImagePdfError::Page`] for the lowest-numbered page of its window
+///   that did not render or encode.
+/// - [`ImagePdfError::Cancelled`] when the token is raised.
+/// - [`ImagePdfError::Write`] when the sink fails.
+///
+/// After any of the last three the sink holds part of a file: discard
+/// it.
+pub fn pdf_to_image_pdf<W: Write>(
+    session: &RasterSession,
+    out: W,
+    options: &ImagePdfOptions,
+) -> Result<(W, ImagePdfReport), ImagePdfError> {
+    check_session(session)?;
+    let total = session.total_pages();
+    if total == 0 {
+        return Err(ImagePdfError::Empty);
+    }
+    let window = options.window.map_or_else(
+        || 2 * rayon::current_num_threads().max(1),
+        NonZeroUsize::get,
+    );
+    let window = u32::try_from(window).unwrap_or(u32::MAX);
+
+    let mut writer = PdfWriter::new(out, SampleDepth::Eight, None).map_err(ImagePdfError::Write)?;
+    writer.set_info(options.info.clone());
+    let mut report = ImagePdfReport {
+        pages: total,
+        outline_entries: 0,
+        outline_dropped: 0,
+    };
+    if options.copy_outline {
+        let (entries, dropped) = outline_entries(&session.outline(), |page| {
+            (1..=total)
+                .contains(&page)
+                .then(|| usize::try_from(page - 1).ok())
+                .flatten()
+        });
+        report.outline_entries = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+        report.outline_dropped = dropped;
+        writer.set_outline(entries);
+    }
+
+    let mut first = 1_u32;
+    loop {
+        if options
+            .cancel
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+        {
+            return Err(ImagePdfError::Cancelled);
+        }
+        let last = total.min(first.saturating_add(window - 1));
+        // An indexed collect keeps page order, and the first error of the
+        // in-order results is the lowest failing page's.
+        let pages = (first..=last)
+            .into_par_iter()
+            .map(|page| page_image(session, page, options))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect::<Result<Vec<PdfPage>, ImagePdfError>>()?;
+        for page in &pages {
+            writer.write_page(page).map_err(ImagePdfError::Write)?;
+        }
+        if last == total {
+            break;
+        }
+        first = last + 1;
+    }
+    let out = writer.finish().map_err(ImagePdfError::Write)?;
+    Ok((out, report))
+}
+
+/// [`pdf_to_image_pdf`] of the file `input`, opened read-only in a CPU
+/// session of the default configuration ([`SessionConfig::with_policy`]
+/// of [`BackendPolicy::CpuOnly`]): the crop box, no added rotation, not
+/// strict.
+///
+/// # Errors
+///
+/// [`ImagePdfError::Open`] when the file does not open as a PDF, and as
+/// [`pdf_to_image_pdf`].
+pub fn pdf_file_to_image_pdf<W: Write>(
+    input: &Path,
+    out: W,
+    options: &ImagePdfOptions,
+) -> Result<(W, ImagePdfReport), ImagePdfError> {
+    let session = open_session(input, &SessionConfig::with_policy(BackendPolicy::CpuOnly))
+        .map_err(ImagePdfError::Open)?;
+    pdf_to_image_pdf(&session, out, options)
+}
+
+/// Refuse a session whose pages are not sRGB: the page images are written
+/// as `DeviceGray` or `DeviceRGB` without a profile.
+fn check_session(session: &RasterSession) -> Result<(), ImagePdfError> {
+    if session.output_profile().is_some() {
+        return Err(ImagePdfError::Session(
+            "the session converts its pages to an output profile, and the page images of an \
+             image PDF are untagged: open the session without an output profile",
+        ));
+    }
+    if crate::output::working_space(session, None) != WorkingSpace::Srgb {
+        return Err(ImagePdfError::Session(
+            "the session composites its pages in a wide working space, and the page images of \
+             an image PDF are untagged sRGB: open the session with the sRGB working space",
+        ));
+    }
+    Ok(())
+}
+
+/// Page `page` of `session` rendered, compressed and given the source
+/// page's size in points.
+fn page_image(
+    session: &RasterSession,
+    page: u32,
+    options: &ImagePdfOptions,
+) -> Result<PdfPage, ImagePdfError> {
+    let failed = |source| match source {
+        RasterError::Cancelled => ImagePdfError::Cancelled,
+        source => ImagePdfError::Page { page, source },
+    };
+    let encoding = |e: EncodeError| ImagePdfError::Page {
+        page,
+        source: RasterError::InvalidOptions(e.to_string()),
+    };
+    let geom = session.page_geometry(page).map_err(failed)?;
+    let dpi = (f64::from(options.dpi), f64::from(options.dpi));
+    let image = match options.color {
+        ImagePdfColor::Gray => {
+            let mut opts = RasterOptions::new(options.dpi);
+            opts.cancel.clone_from(&options.cancel);
+            let rendered = render_page_gray(session, page, &opts).map_err(failed)?;
+            let Pixels::U8(pixels) = rendered.pixels else {
+                return Err(failed(RasterError::InvalidOptions(
+                    "an 8-bit gray render returned 16-bit samples".to_owned(),
+                )));
+            };
+            let gray = Bitmap::<Gray8>::from_packed(rendered.width, rendered.height, pixels);
+            PdfPage::encode_with(RowImage::Gray(&gray), dpi, options.compression)
+        }
+        ImagePdfColor::Rgb => {
+            let mut params = RenderParams::new(f64::from(options.dpi) / 72.0);
+            params.cancel.clone_from(&options.cancel);
+            let rgb = render_page_rgb_with(session, page, &params).map_err(failed)?;
+            PdfPage::encode_with(RowImage::Rgb(&rgb), dpi, options.compression)
+        }
+    };
+    image
+        .and_then(|image| image.with_size_pts((geom.width_pts, geom.height_pts)))
+        .map_err(encoding)
+}

@@ -6,6 +6,8 @@ Fast PDF to image conversion, as a Rust library and CLI (`rrocket`): it rasteriz
 
 To render PDF pages for OCR, the library returns 8-bit grayscale pixel buffers for direct consumption by Tesseract or any other downstream consumer, with no intermediate files. Pages can also be rendered as RGB, RGBA or CMYK, at 8 or 16 bits per sample, and converted to an ICC output profile.
 
+One call (`pdf_to_image_pdf`) turns a PDF into a PDF of page images: every page as one gray or RGB image, Flate or JPEG, at the source page's size, with the document's outline and nothing else of the source (no text, fonts, annotations or metadata). The same build writes the same bytes for the same input and options, at any thread count; see the [API reference](docs/api-reference.md#image-pdf-pdf_to_image_pdf).
+
 ```toml
 # Cargo.toml — library (git dependency on a release tag; see notes below)
 rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.5.0" }

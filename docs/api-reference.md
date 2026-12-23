@@ -1141,6 +1141,7 @@ pub use rasterrocket_interp::{
     ProofIntent, RenderingIntent, WorkingSpace,
 };
 pub use rasterrocket_parser::Password;
+pub use rasterrocket_encode::{PdfCompression, PdfInfo};
 // crate-own constants: DEFAULT_VAAPI_DEVICE, GPU_PAGE_OPEN_WAIT, MAX_PX_SIDE,
 // DEFAULT_MAX_PAGE_BYTES, DEFAULT_BAND_BYTES
 ```
@@ -1199,6 +1200,85 @@ pub fn jpeg_gray<P: Pixel>(bitmap: &Bitmap<P>, quality: u8)
 Baseline 8-bit grayscale JPEG (`Gray8`/`Mono8` only; `quality` clamped 1–100). A plain codec with no consumer-specific policy.
 
 The page writers record the resolution: `write_png(bitmap, dpi: Option<(f64, f64)>, out, icc)`, `write_png_bilevel` (bit depth 1, black below 128) and `PngWriter::new(out, size, color, dpi, icc)` write a `pHYs` chunk in whole pixels per metre; `write_jpeg(bitmap, options, dpi, out, icc)` writes the JFIF density in whole dots per inch (1 to 65535). `None` writes no `pHYs` chunk and the 1:1 JFIF aspect ratio; a resolution the format cannot hold is `EncodeError::InvalidInput`. `PngColor::Bilevel` streams a 1-bit PNG from gray bands.
+
+### Image PDF (`pdf_to_image_pdf`)
+
+```rust
+pub fn pdf_to_image_pdf<W: Write>(
+    session: &RasterSession,
+    out: W,
+    options: &ImagePdfOptions,
+) -> Result<(W, ImagePdfReport), ImagePdfError>;
+
+pub fn pdf_file_to_image_pdf<W: Write>(
+    input: &Path,
+    out: W,
+    options: &ImagePdfOptions,
+) -> Result<(W, ImagePdfReport), ImagePdfError>;
+
+#[derive(Clone, Debug)]
+pub struct ImagePdfOptions {
+    pub dpi: f32,
+    pub color: ImagePdfColor,          // Gray (default) | Rgb
+    pub compression: PdfCompression,   // Flate (default) | Jpeg { quality }
+    pub info: PdfInfo,                 // title and producer; default neither
+    pub copy_outline: bool,            // default true
+    pub cancel: Option<CancelToken>,
+    pub window: Option<NonZeroUsize>,  // pages rendered ahead of the writer; default 2 × rayon threads
+}
+impl ImagePdfOptions { pub fn new(dpi: f32) -> Self; }
+
+pub struct ImagePdfReport {
+    pub pages: u32,
+    pub outline_entries: u32,
+    pub outline_dropped: u32,          // source entries with no page, nor any below them with one
+}
+
+pub enum ImagePdfError {
+    Page { page: u32, source: RasterError },  // page (from 1) did not render or encode
+    Cancelled,
+    Write(EncodeError),
+    Empty,                                    // the document has no page
+    Session(&'static str),                    // output profile or wide working space
+    Open(RasterError),                        // pdf_file_to_image_pdf could not open the input
+}
+```
+
+`pdf_to_image_pdf` writes every page of the session's document, in order, to `out` as a PDF of page images, and returns the sink with a report. `pdf_file_to_image_pdf` does the same for a file, which it opens read-only in a CPU session of the default configuration (`SessionConfig::with_policy(BackendPolicy::CpuOnly)`: the crop box, no added rotation, not strict). `PdfCompression` and `PdfInfo` are re-exported from `rasterrocket-encode`.
+
+```rust
+use rasterrocket::{ImagePdfOptions, PdfCompression, pdf_file_to_image_pdf};
+
+let mut options = ImagePdfOptions::new(300.0);
+options.compression = PdfCompression::Jpeg { quality: 75 };
+options.info.title = Some("Title".into());
+let out = std::io::BufWriter::new(std::fs::File::create("out.pdf")?);
+let (_out, report) = pdf_file_to_image_pdf("in.pdf".as_ref(), out, &options)?;
+```
+
+**The session decides how pages render; the options decide how they are written.** Page box, added rotation, strict mode, annotations and antialiasing are the session's; a caller that wants the media box or strict mode opens its own session. Pages are 8-bit, rendered as `render_page_gray` (gray) or `render_page_rgb_with` (RGB) render them for that session, without deskew. A session with an output profile, or with a working space other than sRGB, is refused with `ImagePdfError::Session` before anything is written: the page images are untagged `DeviceGray` / `DeviceRGB`.
+
+What the output holds:
+
+- One page per source page, in order. Each has exactly one image XObject and the content stream `q w 0 0 h 0 0 cm /Im0 Do Q`; its media box is `[0 0 w h]`, the size `RasterSession::page_geometry` reports for the source page (so the session's page box and rotation apply), written to four decimals, whatever the resolution rounds the pixel size to.
+- The outline, when `copy_outline` is set: `RasterSession::outline()` mapped by `outline_entries`. An entry opens the page its source entry opens. An entry without a page (a part heading over chapters) opens the page of the first entry below it, in document order, that has one; with none it is left out and counted in `outline_dropped`. Titles and levels are kept; styles, zoom and the open or closed state are not.
+- The information dictionary, when `options.info` sets a title or a producer. Nothing is read from the source's `/Info` or XMP.
+- Nothing else: no font, text, annotation, link, embedded file, metadata stream, date or file identifier.
+
+**Byte identity.** The same build of the library, given the same document, session configuration and options, writes the same bytes. Neither `window` nor the number of threads enters the output: each page's bytes depend on that page alone, and pages are written in page order.
+
+**Memory.** Pages are taken `window` at a time; the pages of a window render and compress in parallel on the current rayon pool (the global one, or the pool the call is `install`ed in), are written in order and are dropped before the next window starts. The call holds at most `window` compressed pages and one canvas per rayon thread, whatever the page count.
+
+**Errors.** A page whose render or encoding fails ends the call with `ImagePdfError::Page`, naming the lowest-numbered failing page of its window; no page is replaced by a blank one. The call fails on what the render call fails on for that session: a default session draws a page around a damaged image or content stream and logs it, a strict one fails the page. An encoding failure (a JPEG page with a side over 65 535 px) is reported as `RasterError::InvalidOptions` in `source`. `cancel` is checked before each window and inside each render, and gives `ImagePdfError::Cancelled`. A failing sink gives `ImagePdfError::Write`. **After `Page`, `Cancelled` or `Write` the sink holds part of a file: discard it.** The source is only read.
+
+```rust
+pub fn outline_entries(
+    items: &[OutlineItem],
+    written: impl Fn(u32) -> Option<usize>,
+) -> (Vec<OutlineEntry>, u32);
+```
+
+`outline_entries` is the outline mapping on its own, for a caller that writes its own document with `PdfWriter` from a subset or a rearrangement of the pages. `written` gives, for a source page number (from 1), the index (from 0) of the first output page made from it, or `None` when none was; the result is the entries for `PdfWriter::set_outline` and the number of items left out. An item whose page was not written follows the rule above.
 
 ---
 
