@@ -178,7 +178,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // A scan may use tables defined by a marker segment that follows an
             // earlier scan.  A decode that is not strict draws the scans before
             // one whose tables are missing.
-            if let Err(e) = self.check_tables::<B>() {
+            if let Err(e) = self
+                .check_tables::<B>()
+                .and_then(|()| self.latch_quantization_tables())
+            {
                 if first_scan || self.options.strict_mode() {
                     return Err(e);
                 }
@@ -478,6 +481,34 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
 
         return Ok(());
+    }
+
+    /// Gives each component of the scan about to be decoded the
+    /// quantization table its destination holds, unless an earlier scan of
+    /// the component did: a table defined between scans is that of the
+    /// components no scan has coded yet, and of no other.
+    pub(crate) fn latch_quantization_tables(&mut self) -> Result<(), DecodeErrors> {
+        for &k in &self.z_order[..usize::from(self.num_scans).min(MAX_COMPONENTS)] {
+            let Some(component) = self.components.get_mut(k) else {
+                continue;
+            };
+            if component.quantization_table_set {
+                continue;
+            }
+            component.quantization_table = self
+                .qt_tables
+                .get(usize::from(component.quantization_table_number))
+                .copied()
+                .flatten()
+                .ok_or_else(|| {
+                    DecodeErrors::DqtError(format!(
+                        "No quantization table for component {:?}",
+                        component.component_id
+                    ))
+                })?;
+            component.quantization_table_set = true;
+        }
+        Ok(())
     }
 
     /// Moves on from `marker`, which follows a scan, to the next scan:

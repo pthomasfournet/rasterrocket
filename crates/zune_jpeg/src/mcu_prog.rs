@@ -104,6 +104,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let mut stream = B::new_progressive(self.succ_low, self.spec_start, self.spec_end);
         stream.set_strict(self.options.strict_mode());
 
+        // A first scan without its quantization tables leaves nothing to draw.
+        self.latch_quantization_tables()?;
+
         // there are multiple scans in the stream, this should resolve the first scan
         let result = self.parse_entropy_coded_data(&mut stream, &mut block);
 
@@ -267,6 +270,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         buffer: &mut [Vec<i16>; MAX_COMPONENTS],
     ) -> Result<(), DecodeErrors> {
         self.reset_prog_params(stream);
+        self.latch_quantization_tables()?;
 
         if usize::from(self.num_scans) > self.input_colorspace.num_components() {
             return Err(DecodeErrors::Format(format!(
