@@ -11,9 +11,11 @@
 //! object when the page is added, the page tree, catalogue and
 //! cross-reference table when it is finished.  Objects 1 and 2 are the
 //! catalogue and the page tree, written last; a page takes the three
-//! objects that follow the previous page's.  The document information
-//! ([`PdfInfo`]), when a string of it is set, is the object after the
-//! catalogue, named by the trailer.
+//! objects that follow the previous page's.  The outline
+//! ([`OutlineEntry`]), when it has an entry, is the objects between the
+//! last page and the page tree: its root, then an object per entry.  The
+//! document information ([`PdfInfo`]), when a string of it is set, is the
+//! object after the catalogue, named by the trailer.
 //!
 //! # The same input writes the same bytes
 //!
@@ -23,9 +25,11 @@
 //! `/ModDate`, `/ID`, `/Author`, `/Creator` or metadata stream.  Nothing is
 //! promised across builds, whose compressors may differ.
 
+mod outline;
 mod page;
 mod text;
 
+pub use outline::OutlineEntry;
 pub use page::{PdfPage, PdfPageEncoder};
 
 use std::io::{self, Write};
@@ -60,8 +64,8 @@ pub struct PdfWriter<W: Write> {
     out: Counting<W>,
     /// The byte offset of each object, from object 1.
     offsets: Vec<u64>,
-    /// The page objects.
-    pages: Vec<usize>,
+    /// The pages written, in order.
+    pages: Vec<PageRef>,
     /// The deepest page image the file's version admits.
     depth: SampleDepth,
     /// The colour channels of the profile every page image is tagged
@@ -69,6 +73,17 @@ pub struct PdfWriter<W: Write> {
     icc_channels: Option<u8>,
     /// The document information.
     info: PdfInfo,
+    /// The outline's entries, in document order.
+    outline: Vec<OutlineEntry>,
+}
+
+/// A page written: what a destination on it names.
+#[derive(Clone, Copy, Debug)]
+struct PageRef {
+    /// The page object's number.
+    object: usize,
+    /// The page's height in points.
+    height_pts: f64,
 }
 
 impl<W: Write> PdfWriter<W> {
@@ -103,6 +118,7 @@ impl<W: Write> PdfWriter<W> {
             depth,
             icc_channels: icc.map(IccProfile::channels),
             info: PdfInfo::default(),
+            outline: Vec::new(),
         };
         if let Some(icc) = icc {
             writer.write_profile(icc)?;
@@ -115,6 +131,20 @@ impl<W: Write> PdfWriter<W> {
     /// set the file has no information dictionary.
     pub fn set_info(&mut self, info: PdfInfo) {
         self.info = info;
+    }
+
+    /// Replace the document's outline.  May be called at any time before
+    /// [`Self::finish`].
+    ///
+    /// `entries` are in document order, a parent before its children.  The
+    /// first entry is at the top level whatever its level; an entry whose
+    /// level is more than one past the previous entry's place is placed
+    /// one below that entry.  Top-level entries are shown and the entries
+    /// below them closed.  An entry opens its page at the top left corner.
+    /// An entry whose page is not written by then fails [`Self::finish`].
+    /// An empty list is no outline.
+    pub fn set_outline(&mut self, entries: Vec<OutlineEntry>) {
+        self.outline = entries;
     }
 
     /// Write `icc` as object 3, Flate-compressed, its alternate space the
@@ -189,23 +219,33 @@ impl<W: Write> PdfWriter<W> {
              /Resources<</XObject<</Im0 {image} 0 R>>>>/Contents {} 0 R>>\nendobj\n",
             image + 1
         )?;
-        self.pages.push(image + 2);
+        self.pages.push(PageRef {
+            object: image + 2,
+            height_pts: page.size_pts.1,
+        });
         Ok(())
     }
 
-    /// Write the page tree, catalogue, document information and
+    /// Write the outline, page tree, catalogue, document information and
     /// cross-reference table, and return the sink.
     ///
     /// # Errors
     ///
     /// [`EncodeError::InvalidInput`] when no page was written, as a PDF
-    /// holds at least one; [`EncodeError::Io`] on a write failure.
+    /// holds at least one; [`EncodeError::OutlinePage`] for an outline
+    /// entry that opens a page past the last one written, with nothing
+    /// written after the pages; [`EncodeError::Io`] on a write failure.
     pub fn finish(mut self) -> Result<W, EncodeError> {
         if self.pages.is_empty() {
             return Err(EncodeError::InvalidInput("a PDF needs at least one page"));
         }
+        let outline = self.write_outline()?;
         self.offsets[1] = self.indexable_offset()?;
-        let kids: Vec<String> = self.pages.iter().map(|p| format!("{p} 0 R")).collect();
+        let kids: Vec<String> = self
+            .pages
+            .iter()
+            .map(|p| format!("{} 0 R", p.object))
+            .collect();
         write!(
             self.out,
             "2 0 obj\n<</Type/Pages/Kids[{}]/Count {}>>\nendobj\n",
@@ -214,7 +254,11 @@ impl<W: Write> PdfWriter<W> {
         )?;
         self.offsets[0] = self.indexable_offset()?;
         self.out
-            .write_all(b"1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n")?;
+            .write_all(b"1 0 obj\n<</Type/Catalog/Pages 2 0 R")?;
+        if let Some(outline) = outline {
+            write!(self.out, "/Outlines {outline} 0 R")?;
+        }
+        self.out.write_all(b">>\nendobj\n")?;
 
         let info = self.write_info()?;
 

@@ -17,8 +17,9 @@
 //!
 //! # PDF documents
 //!
-//! A [`PdfWriter`] takes a title and a producer ([`PdfInfo`]) and writes
-//! no other information: no date, no identifier, no author.  The same
+//! A [`PdfWriter`] takes an outline (a list of [`OutlineEntry`], each a
+//! title, a page and a depth), and a title and a producer ([`PdfInfo`]),
+//! and writes no other information: no date, no identifier, no author.  The same
 //! build of the library, given the same page images, options, outline and
 //! information, writes the same bytes.
 //!
@@ -79,7 +80,7 @@ pub(crate) mod tiff;
 pub use icc::IccProfile;
 pub use jpeg::{JpegOptions, jpeg_gray, write_jpeg};
 pub use pbm::write_pbm;
-pub use pdf::{PdfInfo, PdfPage, PdfPageEncoder, PdfWriter};
+pub use pdf::{OutlineEntry, PdfInfo, PdfPage, PdfPageEncoder, PdfWriter};
 pub use pgm::write_pgm;
 pub use png::{PngColor, PngWriter, write_png, write_png_bilevel};
 pub use pnm::{PnmKind, PnmWriter};
@@ -201,6 +202,16 @@ pub enum EncodeError {
     PngEncoder(::png::EncodingError),
     /// An internal error from the JPEG encoder.
     Jpeg(::jpeg_encoder::EncodingError),
+    /// Entry `entry` (from 0) of a PDF's outline opens page `page` (from
+    /// 0) of a document of `pages` pages.
+    OutlinePage {
+        /// The entry's index in the outline.
+        entry: usize,
+        /// The index of the page it opens.
+        page: usize,
+        /// The number of pages written.
+        pages: usize,
+    },
 }
 
 impl std::fmt::Display for EncodeError {
@@ -211,6 +222,10 @@ impl std::fmt::Display for EncodeError {
             Self::InvalidInput(m) => write!(f, "cannot encode: {m}"),
             Self::PngEncoder(e) => write!(f, "PNG encoder error: {e}"),
             Self::Jpeg(e) => write!(f, "JPEG encoder error: {e}"),
+            Self::OutlinePage { entry, page, pages } => write!(
+                f,
+                "outline entry {entry} opens page {page} of a document of {pages} pages"
+            ),
         }
     }
 }
@@ -221,7 +236,7 @@ impl std::error::Error for EncodeError {
             Self::Io(e) => Some(e),
             Self::PngEncoder(e) => Some(e),
             Self::Jpeg(e) => Some(e),
-            Self::UnsupportedMode(_) | Self::InvalidInput(_) => None,
+            Self::UnsupportedMode(_) | Self::InvalidInput(_) | Self::OutlinePage { .. } => None,
         }
     }
 }
