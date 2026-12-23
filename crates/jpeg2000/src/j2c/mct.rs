@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 
 use super::ComponentData;
 use super::codestream::{Header, WaveletTransform};
+use super::rect::IntRect;
 use crate::error::{ColorError, Result, bail, err};
 use crate::math::{self, Level, Simd, dispatch, f32x8};
 
@@ -63,6 +64,57 @@ pub(crate) fn apply_inverse(components: &mut [ComponentData], pending: PendingMc
         &mut s1.container,
         &mut s2.container,
     ));
+}
+
+/// Apply the inverse of `transform`, without a DC level shift, to the first
+/// three components over the rows of `area`, the components being images of
+/// `image_width` samples a row.
+pub(crate) fn apply_inverse_in(
+    components: &mut [ComponentData],
+    transform: WaveletTransform,
+    area: IntRect,
+    image_width: usize,
+) {
+    let (s, _) = components.split_at_mut(3);
+    let [s0, s1, s2] = s else { unreachable!() };
+    let pending = PendingMct {
+        transform,
+        offsets: [0.0; 3],
+    };
+    for y in area.y0 as usize..area.y1 as usize {
+        let row = y * image_width + area.x0 as usize..y * image_width + area.x1 as usize;
+        dispatch!(Level::new(), simd => apply_row_impl(
+            simd,
+            pending,
+            [
+                &mut s0.container[row.clone()],
+                &mut s1.container[row.clone()],
+                &mut s2.container[row.clone()],
+            ],
+        ));
+    }
+}
+
+/// Apply `pending` to rows of any length: the samples past the last whole
+/// chunk go through a padded one.
+#[inline(always)]
+fn apply_row_impl<S: Simd>(simd: S, pending: PendingMct, [s0, s1, s2]: [&mut [f32]; 3]) {
+    let whole = s0.len() / 8 * 8;
+    let (s0, rest0) = s0.split_at_mut(whole);
+    let (s1, rest1) = s1.split_at_mut(whole);
+    let (s2, rest2) = s2.split_at_mut(whole);
+    apply_inner_impl(simd, pending, s0, s1, s2);
+
+    let mut padded = [[0.0_f32; 8]; 3];
+    let mut rests = [rest0, rest1, rest2];
+    for (padded, rest) in padded.iter_mut().zip(&rests) {
+        padded[..rest.len()].copy_from_slice(rest);
+    }
+    let [p0, p1, p2] = &mut padded;
+    apply_inner_impl(simd, pending, p0, p1, p2);
+    for (rest, padded) in rests.iter_mut().zip(&padded) {
+        rest.copy_from_slice(&padded[..rest.len()]);
+    }
 }
 
 /// Apply `pending` to the first three components and write the result as
