@@ -507,8 +507,9 @@ mod tests {
         let Some(backend) = test_backend() else {
             return;
         };
-        let side = 11_586_u32;
-        assert!((side as usize).pow(2) > MAX);
+        let side = 13_378_u32;
+        let (_, len) = device_page_bytes::<u8>(side as usize, side as usize).expect("no overflow");
+        assert!(len > MAX * 4, "{len} bytes fit one view of words");
         let page = PageCommands::new(side, side, SampleDepth::Eight, [1, 2, 3]);
         let mut out = vec![0u8; (side as usize).pow(2) * 3];
         let ((), bands) = crate::backend::page_device::with_page_bands(0, || {
@@ -535,11 +536,16 @@ mod tests {
         let Some(backend) = test_backend() else {
             return;
         };
-        let width = u32::try_from(MAX + 1).expect("fits u32");
-        let page = PageCommands::new(width, 1, SampleDepth::Eight, [1, 2, 3]);
-        let mut out = vec![0u8; (MAX + 1) * 3];
+        let width = MAX * 4 / 3 + 1;
+        let page = PageCommands::new(
+            u32::try_from(width).expect("fits u32"),
+            1,
+            SampleDepth::Eight,
+            [1, 2, 3],
+        );
+        let mut out = vec![0u8; width * 3];
         let err = backend
-            .render_page(&page, &mut out, (MAX + 1) * 3)
+            .render_page(&page, &mut out, width * 3)
             .expect_err("past the view limit");
         assert!(
             matches!(
