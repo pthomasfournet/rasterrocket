@@ -52,6 +52,37 @@ pub struct GroupParams {
     pub isolated: bool,
 }
 
+impl GroupParams {
+    /// The parameters with the bounding box intersected with `clip`'s
+    /// rectangle and clamped to a bitmap of `width × height` pixels; an
+    /// empty intersection is promoted to the nearest single pixel.
+    #[must_use]
+    pub fn within(mut self, clip: &Clip, width: u32, height: u32) -> Self {
+        let clamp_to = |v: i32, len: u32| v.clamp(0, i32::try_from(len).unwrap_or(i32::MAX) - 1);
+        self.x_min = clamp_to(self.x_min.max(clip.x_min_i), width);
+        self.y_min = clamp_to(self.y_min.max(clip.y_min_i), height);
+        self.x_max = clamp_to(self.x_max.min(clip.x_max_i), width).max(self.x_min);
+        self.y_max = clamp_to(self.y_max.min(clip.y_max_i), height).max(self.y_min);
+        self
+    }
+
+    /// The bounding box as half-open pixel ranges `(x0, y0, x1, y1)`, for
+    /// parameters clamped by [`Self::within`].
+    #[must_use]
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "within clamped the bounds to [0, bitmap dimension)"
+    )]
+    pub const fn region(&self) -> (u32, u32, u32, u32) {
+        (
+            self.x_min as u32,
+            self.y_min as u32,
+            self.x_max as u32 + 1,
+            self.y_max as u32 + 1,
+        )
+    }
+}
+
 /// A group bitmap together with its compositing metadata.
 ///
 /// The group bitmap has the parent's dimensions and shares its device
@@ -191,18 +222,8 @@ impl<P: Pixel> GroupBitmap<P> {
 
     /// The group region as half-open pixel ranges `(x0, y0, x1, y1)`.
     #[must_use]
-    #[expect(
-        clippy::cast_sign_loss,
-        reason = "begin_group clamped the bounds to [0, parent dimension)"
-    )]
     pub const fn region(&self) -> (u32, u32, u32, u32) {
-        let p = &self.params;
-        (
-            p.x_min as u32,
-            p.y_min as u32,
-            p.x_max as u32 + 1,
-            p.y_max as u32 + 1,
-        )
+        self.params.region()
     }
 }
 
@@ -272,7 +293,7 @@ pub fn begin_group_converted<P: Pixel, Q: Pixel<Sample = P::Sample>>(
 fn open_group<P: Pixel, Q: Pixel<Sample = P::Sample>>(
     parent: &Bitmap<P>,
     clip: &Clip,
-    mut params: GroupParams,
+    params: GroupParams,
     bitmap: Bitmap<Q>,
     backdrop: Option<impl FnOnce((u32, u32, u32, u32)) -> Backdrop<P::Sample>>,
 ) -> GroupBitmap<Q> {
@@ -293,11 +314,7 @@ fn open_group<P: Pixel, Q: Pixel<Sample = P::Sample>>(
         "begin_group: the group bitmap must be the parent's size, with an alpha plane"
     );
 
-    let clamp_to = |v: i32, len: u32| v.clamp(0, i32::try_from(len).unwrap_or(i32::MAX) - 1);
-    params.x_min = clamp_to(params.x_min.max(clip.x_min_i), parent.width);
-    params.y_min = clamp_to(params.y_min.max(clip.y_min_i), parent.height);
-    params.x_max = clamp_to(params.x_max.min(clip.x_max_i), parent.width).max(params.x_min);
-    params.y_max = clamp_to(params.y_max.min(clip.y_max_i), parent.height).max(params.y_min);
+    let params = params.within(clip, parent.width, parent.height);
 
     let mut group = GroupBitmap {
         bitmap,
@@ -651,6 +668,37 @@ mod tests {
             Bitmap::new(8, 8, 1, true),
         );
         assert_eq!(group.region(), (2, 1, 5, 5));
+    }
+
+    /// `within` gives the region `begin_group` gives, an empty intersection
+    /// and a box off the parent included, and keeps the isolation.
+    #[test]
+    fn the_region_is_the_box_within_the_clip_and_the_parent() {
+        let parent: Bitmap<Rgb8> = Bitmap::new(20, 10, 4, true);
+        let clip = Clip::new(3.0, 2.0, 15.0, 8.0, false);
+        for (bbox, want) in [
+            ((0, 0, 19, 9), None),
+            ((5, 3, 7, 4), Some((5, 3, 8, 5))),
+            ((-50, -50, 500, 500), None),
+            ((16, 0, 19, 9), Some((16, 2, 17, 8))),
+            ((30, 30, 40, 40), Some((19, 9, 20, 10))),
+        ] {
+            let (x_min, y_min, x_max, y_max) = bbox;
+            for isolated in [false, true] {
+                let params = GroupParams {
+                    isolated,
+                    ..default_params(x_min, y_min, x_max, y_max)
+                };
+                let within = params.clone().within(&clip, 20, 10);
+                let group =
+                    begin_group::<Rgb8>(&parent, &clip, params, Bitmap::new(20, 10, 1, true));
+                assert_eq!(within.region(), group.region(), "{bbox:?}");
+                assert_eq!(within.isolated, isolated);
+                if let Some(want) = want {
+                    assert_eq!(within.region(), want, "{bbox:?}");
+                }
+            }
+        }
     }
 
     /// A transparent group pixel (alpha=0) leaves the parent unchanged.
