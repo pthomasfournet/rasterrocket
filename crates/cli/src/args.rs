@@ -704,9 +704,12 @@ pub(crate) struct Args {
     /// Every page that may render on it does: the worker threads record
     /// pages in parallel and wait for the device, which renders one page
     /// at a time.  Fills, strokes, text,
-    /// images, forms, annotations, path clips and soft masks render on it,
+    /// images, forms, transparency groups, annotations, path clips and
+    /// soft masks render on it,
     /// byte-identical to the CPU at 8 and 16 bits.  A page with a
-    /// transparency-group form, a blend mode other than Normal, a pattern
+    /// knockout group, a group of another colour space than the page's,
+    /// groups nested more than four deep, a soft mask inside a group,
+    /// a blend mode other than Normal, a pattern
     /// or shading, a Type 3 glyph that runs its `CharProc`, overprint
     /// simulation, the wide working space (--working-space wide), or more
     /// than 128 MiB of device commands renders on the CPU.  A page larger

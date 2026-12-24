@@ -1253,7 +1253,7 @@ kernel uses.
 | `icc_cmyk_clut` | icc_clut.cu | icc_clut.slang | ICC CMYK→RGB through a tabulated conversion's grid, in its simplices in integers (byte-identical to `CmykGrid::convert`) | 128 000 px |
 | `icc_cmyk_matrix` | icc_clut.cu | — | profile-free CMYK→RGB by the process-ink model; not dispatched by the renderer | — |
 | `blit_image` | blit_image.cu | blit_image.slang | Cached-image sampling onto an RGBA target (`cache` feature) | always |
-| `page_raster` | — | page_raster.slang (+ page_image.slang, page_modifiers.slang) | Whole page from a `PageCommands` list, one workgroup per 16-px tile: coverage tables, glyph masks, images, path clips and soft-masked objects | `gpu_pages`, device without 64-bit integers |
+| `page_raster` | — | page_raster.slang (+ page_image.slang, page_modifiers.slang, page_groups.slang) | Whole page from a `PageCommands` list, one workgroup per 16-px tile: coverage tables, glyph masks, images, path clips, soft-masked objects and transparency groups | `gpu_pages`, device without 64-bit integers |
 | `page_raster_paths` | — | page_raster.slang with `PAGE_PATHS` | As `page_raster`, and computes the exact-area coverage of outlines with the CPU rasteriser's integer walk; needs 64-bit integers | `gpu_pages`, device with 64-bit integers |
 
 Six kernel-level parity tests in `crates/gpu/tests/cu_vs_slang_parity.rs` (the
@@ -1296,8 +1296,8 @@ past the device's integer range (`PATH_COORD_LIMIT`, `PATH_SEGMENTS`,
 is the host model of the kernel, independent of the backend.
 
 The interpreter records a page (`PageRenderer::record_for_device`,
-`renderer/page/device_page.rs` and its `glyphs`, `images`, `clips` and
-`soft_masks` modules) instead of painting it.  A fill or stroke of a solid
+`renderer/page/device_page.rs` and its `glyphs`, `images`, `clips`,
+`soft_masks` and `groups` modules) instead of painting it.  A fill or stroke of a solid
 colour is appended as the outlines the CPU's rasteriser would rasterise
 (`raster::fill::aa_fill_outlines`, `raster::aa_stroke_outline`), an opaque
 hairline as the runs it paints (`raster::hairline_runs`); a glyph drawn from
@@ -1308,11 +1308,30 @@ command; a form `XObject` or annotation appearance as the paints of its
 content; a path clip as its regions' coverage tables, the clipping text
 modes 4–7 becoming ordinary path clips at `ET`; a soft mask as the plane
 the CPU renders when `gs` sets it, holding only its non-uniform part.  A
-paint outside that model — a pattern or shading, a blend mode other than
-`Normal`, a transparency-group form, a Type 3 glyph whose CharProc runs, a
+transparency-group form is recorded as a group (`PageCommands::begin_group`
+… `end_group`, `page/group.rs`): its content's commands, recorded under the
+state the CPU paints the group's bitmap with (the region
+`GroupParams::within` gives, the clip within it, alpha constants at 1,
+`Normal`, no soft mask), carry the group's stamp, and its record holds its
+parent, its depth, the alpha it composites at and, for a group drawn on the
+page under a soft mask, the mask's plane and the rectangle the CPU blends
+back (the region within the clip rectangle left when the content has
+executed).  The kernel (`page_groups.slang`) keeps, per pixel, the colour
+and alpha of each open group, at most four (`PAGE_GROUP_DEPTH`): a command
+of a group composites onto that group's pixel with the arithmetic of the
+CPU's pipe on a bitmap with alpha, and a group that closes composites its
+pixel onto the one below with its alpha as the shape, then blends back by
+its mask; an isolated and a non-isolated group composite alike, each from a
+transparent pixel.  A paint outside that model — a pattern or shading, a
+blend mode other than `Normal`, a Type 3 glyph whose CharProc runs, a
 translucent hairline or translucent fill-and-stroke, a transfer function on
-an image — refuses the recording with a reason and stops the content
-stream, and so does a page past the command budget ("command list size").
+an image, a knockout group ("knockout group"), a gray group on an RGB canvas
+("gray transparency group"), a group of another colour space than the
+canvas's ("transparency group colour space"), a fifth nested group
+("transparency group depth"), a soft mask applying to an object or to a
+group inside a group ("soft mask in transparency group") — refuses the
+recording with a reason and stops the content stream, and so does a page
+past the command budget ("command list size").
 An ink canvas (overprint simulation; a CMYK page is on one), a page group,
 vector antialiasing off, or a content-stream operator that paints by a
 shading or runs a Type 3 CharProc rule the page out before interpretation
