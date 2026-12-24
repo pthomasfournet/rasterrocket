@@ -149,24 +149,29 @@ pub fn render_diagnosed(session: &RasterSession, page: u32) -> (Page, PageDiagno
     ((bmp.width, bmp.height, bmp.data().to_vec()), diag)
 }
 
-/// Assert two renders are byte-identical, reporting the divergence
-/// statistics the way the original findings were measured.
-pub fn assert_identical(cpu: &Page, gpu: &Page, what: &str) {
-    assert_eq!((cpu.0, cpu.1), (gpu.0, gpu.1), "{what}: dimensions differ");
-    assert_eq!(cpu.2.len(), gpu.2.len(), "{what}: byte length differs");
-    let differing = cpu.2.iter().zip(&gpu.2).filter(|(a, b)| a != b).count();
-    let max_delta = cpu
+/// Assert that the renders `want` and `got` are byte-identical; a failure
+/// names `what` with the count of differing bytes and their largest
+/// difference.
+pub fn assert_identical(want: &Page, got: &Page, what: &str) {
+    assert_eq!(
+        (want.0, want.1),
+        (got.0, got.1),
+        "{what}: dimensions differ"
+    );
+    assert_eq!(want.2.len(), got.2.len(), "{what}: byte length differs");
+    let differing = want.2.iter().zip(&got.2).filter(|(a, b)| a != b).count();
+    let max_delta = want
         .2
         .iter()
-        .zip(&gpu.2)
+        .zip(&got.2)
         .map(|(a, b)| a.abs_diff(*b))
         .max()
         .unwrap_or(0);
     assert_eq!(
         differing,
         0,
-        "{what}: {differing} of {} bytes differ between the CPU and GPU renders (max delta {max_delta})",
-        cpu.2.len()
+        "{what}: {differing} of {} bytes differ between the two renders (max delta {max_delta})",
+        want.2.len()
     );
 }
 
