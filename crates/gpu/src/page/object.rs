@@ -39,7 +39,7 @@ pub enum PlaneValues<'a> {
 /// A mask plane a page holds ([`PageCommands::add_mask_plane`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaneId {
-    word: u32,
+    pub(super) word: u32,
 }
 
 /// The rectangle of the samples of a `width`-wide plane that differ from
@@ -136,16 +136,21 @@ impl PageCommands {
     /// Start an object painted under the mask `plane` within the inclusive
     /// rectangle `rect`: the commands pushed until [`Self::end_object`]
     /// are blended back by the mask within `rect`.  A started object ends
-    /// first.
+    /// first.  No object starts inside a transparency group.
     ///
     /// # Errors
     ///
-    /// As [`Self::push_coverage`].
+    /// [`PageCommandsError::Unnestable`] while a group is open
+    /// ([`Self::begin_group`]); otherwise as [`Self::push_coverage`].  The
+    /// page is unchanged then.
     pub fn begin_object(
         &mut self,
         plane: PlaneId,
         rect: PixelBounds,
     ) -> Result<(), PageCommandsError> {
+        if self.modifiers.group.is_some() {
+            return Err(PageCommandsError::Unnestable);
+        }
         self.end_object();
         let more = Counts {
             mod_words: OBJECT_WORDS,

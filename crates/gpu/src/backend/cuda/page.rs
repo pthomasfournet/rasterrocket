@@ -48,7 +48,7 @@ pub(super) const PAGE_SETS: usize = 3;
 const EMPTY_INPUT: [u8; 4] = [0; 4];
 
 /// The bytes of one `Cmd` of `kernels/page_raster.slang`.
-const CMD_BYTES: usize = 56;
+const CMD_BYTES: usize = 60;
 
 /// The most bytes of one buffer a kernel addresses: its byte indices fit
 /// 32 bits.

@@ -11,8 +11,10 @@
 //! tables (see [`ImageDraw`]).  A command may be clipped by coverage
 //! tables of the CPU's path clips (see [`ClipId`]), and the commands of an
 //! object painted under a soft mask are blended back toward the pixels
-//! before them by the mask's values (see [`PlaneId`]).  Commands paint in
-//! the order they were pushed.  The tables, outlines, masks and samples of every command are
+//! before them by the mask's values (see [`PlaneId`]).  The commands of a
+//! transparency group paint a pixel of its own, which composites into the
+//! pixel below when the group ends (see [`PageCommands::begin_group`]).
+//! Commands paint in the order they were pushed.  The tables, outlines, masks and samples of every command are
 //! copied into shared flat arrays.
 //!
 //! The device raster bins the commands into [`PAGE_TILE`]-pixel square
@@ -32,6 +34,7 @@ use color::{Sample, SampleDepth};
 mod bins;
 mod budget;
 mod clip;
+mod group;
 mod image;
 mod mask;
 mod object;
@@ -46,6 +49,7 @@ pub(crate) mod test_support;
 pub use bins::TileBins;
 use budget::{Counts, index};
 pub use clip::{ClipId, ClipRegionId};
+pub use group::{GroupMask, PAGE_GROUP_DEPTH};
 pub use image::{
     IMAGE_TABLE_ENTRY_WORDS, ImageDraw, ImageLayout, ImageMask, SampleMap, Samples, SamplesId,
 };
@@ -84,8 +88,9 @@ const KIND_IMAGE: u32 = 3;
 /// `path_tiles[row_base..][..n_rows]`.  A mask's command holds the mask's
 /// left column in `flags` (two's complement), its top row in `table_y0`,
 /// its width in `n_rows` and the offset of its bytes in `row_base`.
-/// `clip` and `object` are one more than the modifier words of the
-/// command's clip and soft-masked object, 0 for none.
+/// `clip`, `object` and `group` are one more than the modifier words of
+/// the command's clip, soft-masked object and innermost transparency
+/// group, 0 for none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 #[repr(C)]
 pub(crate) struct PageCmd {
@@ -103,6 +108,7 @@ pub(crate) struct PageCmd {
     y1: i32,
     clip: u32,
     object: u32,
+    group: u32,
 }
 
 /// An inclusive rectangle of device pixels: `x0..=x1` × `y0..=y1`.
@@ -151,6 +157,12 @@ pub enum PageCommandsError {
     /// ([`PATH_COORD_LIMIT`], [`PATH_SEGMENTS`], [`PATH_TILE_SEGMENTS`]);
     /// its coverage can be pushed as a table instead.
     Unrepresentable,
+    /// A transparency group would be open inside [`PAGE_GROUP_DEPTH`]
+    /// others.
+    GroupDepth,
+    /// A soft mask would apply inside a transparency group, or a group
+    /// would start inside a soft-masked object.
+    Unnestable,
     /// Host memory for the inputs could not be reserved.
     Alloc(TryReserveError),
 }
@@ -166,6 +178,11 @@ impl fmt::Display for PageCommandsError {
             Self::Unrepresentable => {
                 write!(f, "an outline exceeds the device raster's integer range")
             }
+            Self::GroupDepth => write!(
+                f,
+                "a transparency group is nested more than {PAGE_GROUP_DEPTH} deep"
+            ),
+            Self::Unnestable => write!(f, "a soft mask applies inside a transparency group"),
             Self::Alloc(e) => write!(f, "the page's paint commands cannot be allocated: {e}"),
         }
     }
@@ -174,7 +191,7 @@ impl fmt::Display for PageCommandsError {
 impl std::error::Error for PageCommandsError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::TooLarge | Self::Unrepresentable => None,
+            Self::TooLarge | Self::Unrepresentable | Self::GroupDepth | Self::Unnestable => None,
             Self::Alloc(e) => Some(e),
         }
     }
@@ -214,7 +231,7 @@ pub struct PageCommands {
     image_words: Vec<u32>,
     /// The records of clip regions, clips, mask planes and objects.
     mod_words: Vec<u32>,
-    /// The clip and object stamped on the commands pushed now.
+    /// The clip, object and group stamped on the commands pushed now.
     modifiers: clip::Modifiers,
     /// Per tile, the items [`Self::bin`] lists in it: those from the last
     /// that hides the items before it on.  Empty until the first push.

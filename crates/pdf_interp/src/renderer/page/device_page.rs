@@ -140,6 +140,8 @@ const fn command_refusal(e: &PageCommandsError) -> &'static str {
         PageCommandsError::TooLarge => "command list size",
         PageCommandsError::Alloc(_) => "command list allocation",
         PageCommandsError::Unrepresentable => "outline range",
+        PageCommandsError::GroupDepth => "transparency group depth",
+        PageCommandsError::Unnestable => "soft mask in transparency group",
     }
 }
 

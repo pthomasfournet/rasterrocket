@@ -44,19 +44,25 @@ pub struct ClipId {
     bounds: Option<PixelBounds>,
 }
 
-/// The clip and soft-masked object of the commands pushed now.
+/// The clip, soft-masked object and transparency group of the commands
+/// pushed now.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Modifiers {
     pub(super) clip: Option<ClipId>,
     /// The word of the object's record.
     pub(super) object: Option<u32>,
+    /// The word of the innermost open group's record.
+    pub(super) group: Option<u32>,
+    /// The number of open groups.
+    pub(super) group_depth: u8,
 }
 
 impl Modifiers {
     /// Whether a command pushed now is neither clipped nor part of an
-    /// object: only such an outline may hide the items below it.
+    /// object or a group: only such an outline may hide the items below
+    /// it.
     pub(super) const fn is_plain(self) -> bool {
-        self.clip.is_none() && self.object.is_none()
+        self.clip.is_none() && self.object.is_none() && self.group.is_none()
     }
 
     /// A command carrying these modifiers, its other fields zero.
@@ -64,6 +70,7 @@ impl Modifiers {
         PageCmd {
             clip: self.clip.map_or(0, |c| c.word + 1),
             object: self.object.map_or(0, |w| w + 1),
+            group: self.group.map_or(0, |w| w + 1),
             ..PageCmd::default()
         }
     }

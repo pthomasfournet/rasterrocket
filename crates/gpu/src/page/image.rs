@@ -181,7 +181,8 @@ pub struct ImageDraw<'a> {
     pub colour: [u16; 3],
     /// The constant alpha of the pipe composite.
     pub a_input: u16,
-    /// Composite directly instead of through the pipe.
+    /// Composite directly instead of through the pipe.  A draw inside a
+    /// transparency group composites through the pipe whatever this says.
     pub direct: bool,
 }
 
@@ -330,9 +331,12 @@ impl PageCommands {
             ImageLayout::Stencil => LAYOUT_STENCIL,
         };
         let [rg, b] = pack_rgb(draw.colour);
+        // A group's pixel carries an alpha, which the direct composite
+        // does not maintain.
+        let direct = draw.direct && self.modifiers.group.is_none();
         self.cmds.push(PageCmd {
             kind: KIND_IMAGE,
-            flags: layout | if draw.direct { DIRECT } else { 0 } | mask_mode << MASK_SHIFT,
+            flags: layout | if direct { DIRECT } else { 0 } | mask_mode << MASK_SHIFT,
             rg,
             b,
             a_input: u32::from(draw.a_input),

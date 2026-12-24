@@ -124,6 +124,7 @@ struct Cmd {
     int y1;
     uint clip;      // 1 + the word of its clip's record, 0 for none
     uint object;    // 1 + the word of its object's record, 0 for none
+    uint group;     // 1 + the word of its group's record, 0 for none
 };
 
 struct Params {
