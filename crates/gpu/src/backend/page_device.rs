@@ -240,6 +240,8 @@ macro_rules! on_each_backend {
 #[cfg(all(test, device_pages))]
 mod band_tests;
 #[cfg(all(test, device_pages))]
+mod blend_tests;
+#[cfg(all(test, device_pages))]
 mod group_tests;
 #[cfg(all(test, device_pages))]
 mod image_tests;

@@ -66,7 +66,10 @@
 // object's last item in the tile has painted (page_modifiers.slang).  The
 // commands of a transparency group paint a pixel of the group's own, with
 // an alpha, which composites into the pixel below it once the group's
-// last item in the tile has painted (page_groups.slang).
+// last item in the tile has painted (page_groups.slang).  A command, and a
+// group's composite, under a blend mode other than Normal composites the
+// mode's function of its colour and the pixel under it
+// (page_blend.slang).
 //
 // A table command's coverage of a pixel is read from its table: the span
 // of the pixel's row holding it, found by binary search.
@@ -239,6 +242,7 @@ void composite(Cmd c, uint cov, inout uint r, inout uint g, inout uint b)
     b = div_max(inv * b + a * c.b, bits);
 }
 
+#include "page_blend.slang"
 #include "page_groups.slang"
 
 #ifdef PAGE_PATHS
