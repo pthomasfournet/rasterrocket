@@ -64,10 +64,12 @@ mod grid;
 mod grid_clip;
 mod inverse;
 mod mask;
+mod rows;
 mod taps;
 
 pub(super) use filter::Filter;
 pub(super) use grid::{GridView, SampleGrid};
 pub(super) use grid_clip::GridClip;
 pub(super) use mask::MaskSampler;
-pub(super) use taps::{BlendedRows, SeparableTaps, sample_bytes};
+pub(super) use rows::{BlendedRows, SourceRows};
+pub(super) use taps::{SeparableTaps, sample_bytes};

@@ -3,8 +3,9 @@
 //! [`Taps`] name the one, two or four samples around a pixel centre's
 //! source coordinate and the weight of the second sample along each axis,
 //! out of `1 << WEIGHT_BITS`.  [`Taps::blend_px`] forms their weighted mean
-//! in integer arithmetic, rounded to nearest; [`BlendedRows`] forms the same
-//! means a row at a time for a separable grid, with identical results.
+//! in integer arithmetic, rounded to nearest;
+//! [`BlendedRows`](super::BlendedRows) forms the same means a row at a time
+//! for a separable grid, with identical results.
 
 use std::ops::Range;
 
@@ -69,7 +70,7 @@ impl Taps {
 /// in [`Sample::Wide`], which holds a sample times `2^(2·WEIGHT_BITS)`.
 #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
 #[inline(always)]
-fn horizontal_blend<S: Sample, const N: usize>(
+pub(super) fn horizontal_blend<S: Sample, const N: usize>(
     left: [S; N],
     right: [S; N],
     wx: u32,
@@ -84,7 +85,7 @@ fn horizontal_blend<S: Sample, const N: usize>(
 /// weights summing to `2^(2·WEIGHT_BITS)`, so a sample after the shift.
 #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
 #[inline(always)]
-fn vertical_blend<S: Sample, const N: usize>(
+pub(super) fn vertical_blend<S: Sample, const N: usize>(
     top: &[S::Wide; N],
     bottom: &[S::Wide; N],
     wy: u32,
@@ -95,7 +96,7 @@ fn vertical_blend<S: Sample, const N: usize>(
 /// One channel of [`vertical_blend`].
 #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
 #[inline(always)]
-fn vertical_sample<S: Sample>(top: S::Wide, bottom: S::Wide, wy: u32) -> S {
+pub(super) fn vertical_sample<S: Sample>(top: S::Wide, bottom: S::Wide, wy: u32) -> S {
     let w = <S::Wide as Wide>::of;
     let one = 1 << WEIGHT_BITS;
     let sum = top * w(one - wy) + bottom * w(wy);
@@ -138,186 +139,6 @@ pub(in crate::renderer::page) struct SeparableTaps {
     /// Per bounding-box column: its x taps, or `None` when its source x
     /// lies off the image.
     pub(super) cols: Vec<Option<AxisTaps>>,
-}
-
-/// A source row blended horizontally at every bounding-box column.
-type HorizontalRow<const N: usize, S> = Vec<[<S as Sample>::Wide; N]>;
-
-/// [`Taps::blend_px`] of a whole row of a separable grid, in two passes:
-/// each source row is blended horizontally once, at every bounding-box
-/// column, and kept while the device rows that read it are produced; each
-/// device row is then the vertical blend of its two source rows.  The
-/// arithmetic is [`Taps::blend_px`]'s, so the samples are identical.
-pub(in crate::renderer::page) struct BlendedRows<'a, const N: usize, S: Sample = u8> {
-    cols: &'a SeparableTaps,
-    /// Two horizontally blended source rows, each with its row index;
-    /// `None` before the slot is first filled.
-    slots: [(Option<u32>, HorizontalRow<N, S>); 2],
-    /// The samples of the last device row blended.
-    out: Vec<[S; N]>,
-}
-
-impl<'a, const N: usize, S: Sample> BlendedRows<'a, N, S> {
-    pub(in crate::renderer::page) fn new(cols: &'a SeparableTaps) -> Self {
-        let n = cols.cols.len();
-        let zero = [<S::Wide as Wide>::ZERO; N];
-        Self {
-            cols,
-            slots: [(None, vec![zero; n]), (None, vec![zero; n])],
-            out: vec![[S::ZERO; N]; n],
-        }
-    }
-
-    /// The samples of the device row whose y taps are `row`, one per
-    /// bounding-box column; `fetch(x, y)` reads one source sample.  A
-    /// column whose source x lies off the image reads 0.
-    pub(in crate::renderer::page) fn blend_row(
-        &mut self,
-        row: AxisTaps,
-        fetch: impl Fn(u32, u32) -> [S; N],
-    ) -> &[[S; N]] {
-        let wy = self.hold_rows(row, &fetch);
-        let [(_, top), (_, bottom)] = &self.slots;
-        // An unweighted lower row contributes nothing.
-        let bottom = if wy != 0 { bottom } else { top };
-        raster::vectorised(VerticalRow::<N, S, u8> {
-            out: &mut self.out,
-            top,
-            bottom,
-            wy,
-            alpha: None,
-        });
-        &self.out
-    }
-
-    /// [`Self::blend_row`] at the columns where `alpha`, one per
-    /// bounding-box column, is not 0; the samples at the other columns are
-    /// unspecified.
-    pub(in crate::renderer::page) fn blend_row_where<A: Sample>(
-        &mut self,
-        row: AxisTaps,
-        fetch: impl Fn(u32, u32) -> [S; N],
-        alpha: &[A],
-    ) -> &[[S; N]] {
-        let wy = self.hold_rows(row, &fetch);
-        let [(_, top), (_, bottom)] = &self.slots;
-        let bottom = if wy != 0 { bottom } else { top };
-        raster::vectorised(VerticalRow {
-            out: &mut self.out,
-            top,
-            bottom,
-            wy,
-            alpha: Some(alpha),
-        });
-        &self.out
-    }
-
-    /// Hold the source rows the device row whose y taps are `row` reads,
-    /// blended horizontally, in the slots: the upper row in slot 0 and,
-    /// when it is weighted, the lower in slot 1; a slot already holding
-    /// either row is kept, so a draw stepping through the source rows in
-    /// either direction blends each row once.  Returns the lower row's
-    /// weight.
-    fn hold_rows(&mut self, row: AxisTaps, fetch: &impl Fn(u32, u32) -> [S; N]) -> u32 {
-        let ([upper, lower], wy) = row;
-        let lower_needed = wy != 0;
-        let holds = |slot: usize, y: u32| self.slots[slot].0 == Some(y);
-        if !holds(0, upper) && (holds(1, upper) || (lower_needed && holds(0, lower))) {
-            self.slots.swap(0, 1);
-        }
-        if self.slots[0].0 != Some(upper) {
-            self.fill(0, upper, fetch);
-        }
-        if lower_needed && self.slots[1].0 != Some(lower) {
-            self.fill(1, lower, fetch);
-        }
-        wy
-    }
-
-    /// Blend source row `y` horizontally into slot `slot`.
-    fn fill(&mut self, slot: usize, y: u32, fetch: &impl Fn(u32, u32) -> [S; N]) {
-        let (held, blended) = &mut self.slots[slot];
-        raster::vectorised(HorizontalBlend {
-            out: blended,
-            cols: &self.cols.cols,
-            y,
-            fetch,
-        });
-        *held = Some(y);
-    }
-}
-
-/// The vertical blend of the horizontally blended rows `top` and
-/// `bottom`, `bottom` weighted `wy`, into `out`; with `alpha`, only at the
-/// columns whose alpha is not 0.  A kernel of the host's vector tier.
-///
-/// The blend of a channel reads that channel alone, so without `alpha` the
-/// three rows are walked as flat runs of samples, with no channel to
-/// deinterleave: whole vectors of sums are loaded, blended and narrowed to
-/// samples.  A sum before the shift reaches `MAX · 2^(2·WEIGHT_BITS)`, 24
-/// bits for an 8-bit sample, so the lanes are those of [`Sample::Wide`].
-struct VerticalRow<'a, const N: usize, S: Sample, A> {
-    out: &'a mut [[S; N]],
-    top: &'a [[S::Wide; N]],
-    bottom: &'a [[S::Wide; N]],
-    wy: u32,
-    alpha: Option<&'a [A]>,
-}
-
-impl<const N: usize, S: Sample, A: Sample> raster::Kernel for VerticalRow<'_, N, S, A> {
-    type Output = ();
-    #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
-    #[inline(always)]
-    fn run(self) {
-        match self.alpha {
-            None => {
-                let out = self.out.as_flattened_mut();
-                let (top, bottom) = (self.top.as_flattened(), self.bottom.as_flattened());
-                for ((o, &t), &b) in out.iter_mut().zip(top).zip(bottom) {
-                    *o = vertical_sample(t, b, self.wy);
-                }
-            }
-            Some(alpha) => {
-                let rows = self.out.iter_mut().zip(self.top).zip(self.bottom);
-                for (((o, t), b), &a) in rows.zip(alpha) {
-                    if a != A::ZERO {
-                        *o = vertical_blend(t, b, self.wy);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Source row `y` blended horizontally at every column of `cols` into
-/// `out`, reading samples through `fetch`.  A kernel of the host's vector
-/// tier.
-struct HorizontalBlend<'a, const N: usize, S: Sample, F> {
-    out: &'a mut [[S::Wide; N]],
-    cols: &'a [Option<AxisTaps>],
-    y: u32,
-    fetch: &'a F,
-}
-
-impl<const N: usize, S: Sample, F: Fn(u32, u32) -> [S; N]> raster::Kernel
-    for HorizontalBlend<'_, N, S, F>
-{
-    type Output = ();
-    #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
-    #[inline(always)]
-    fn run(self) {
-        let (fetch, y) = (self.fetch, self.y);
-        for (h, col) in self.out.iter_mut().zip(self.cols) {
-            *h = match *col {
-                Some(([left, right], wx)) => {
-                    let l = fetch(left, y);
-                    let r = if wx == 0 { l } else { fetch(right, y) };
-                    horizontal_blend(l, r, wx)
-                }
-                None => [<S::Wide as Wide>::ZERO; N],
-            };
-        }
-    }
 }
 
 impl SeparableTaps {
@@ -511,119 +332,6 @@ mod tests {
                                 grid.sample(dx, dy),
                                 "{ctm:?} {img_w}x{img_h} ({dx},{dy})"
                             );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// The vertical row kernel equals [`vertical_blend`] of each column, at
-    /// one and three channels and both depths, over random rows of every
-    /// length across four vectors and every weight; under an alpha it
-    /// writes the columns whose alpha is not 0 and no other.
-    #[test]
-    fn vertical_rows_equal_per_pixel_blends() {
-        fn check<S: Sample, const N: usize>(seed: &mut u32) {
-            let mut next = || {
-                *seed ^= *seed << 13;
-                *seed ^= *seed >> 17;
-                *seed ^= *seed << 5;
-                *seed
-            };
-            // A horizontal blend is at most the largest sample times
-            // `1 << WEIGHT_BITS`.
-            let limit = (1u64 << (S::BITS + WEIGHT_BITS)) - (1 << WEIGHT_BITS) + 1;
-            for n in 0..=70_usize {
-                let mut row = || -> Vec<[S::Wide; N]> {
-                    (0..n)
-                        .map(|_| {
-                            std::array::from_fn(|_| {
-                                <S::Wide as Wide>::of_u64(u64::from(next()) % limit)
-                            })
-                        })
-                        .collect()
-                };
-                let (top, bottom) = (row(), row());
-                let alpha: Vec<u8> = (0..n).map(|i| u8::from(i % 3 != 1)).collect();
-                for wy in (0..1 << WEIGHT_BITS).step_by(if n < 40 { 1 } else { 17 }) {
-                    let want: Vec<[S; N]> = top
-                        .iter()
-                        .zip(&bottom)
-                        .map(|(t, b)| vertical_blend(t, b, wy))
-                        .collect();
-                    let mut out = vec![[S::ZERO; N]; n];
-                    raster::vectorised(VerticalRow::<N, S, u8> {
-                        out: &mut out,
-                        top: &top,
-                        bottom: &bottom,
-                        wy,
-                        alpha: None,
-                    });
-                    assert_eq!(out, want, "{n} columns, weight {wy}");
-                    let mut out = vec![[S::MAX; N]; n];
-                    raster::vectorised(VerticalRow {
-                        out: &mut out,
-                        top: &top,
-                        bottom: &bottom,
-                        wy,
-                        alpha: Some(&alpha[..]),
-                    });
-                    for ((o, w), &a) in out.iter().zip(&want).zip(&alpha) {
-                        assert_eq!(*o, if a == 0 { [S::MAX; N] } else { *w });
-                    }
-                }
-            }
-        }
-        let mut seed = 0x2545_f491_u32;
-        check::<u8, 1>(&mut seed);
-        check::<u8, 3>(&mut seed);
-        check::<u16, 1>(&mut seed);
-        check::<u16, 3>(&mut seed);
-    }
-
-    /// Every sample [`BlendedRows`] produces equals [`Taps::blend_px`] of
-    /// the pixel's own taps: draws that magnify (rows reused), reduce (rows
-    /// skipped), flip (rows stepped backwards), sample one axis nearest,
-    /// and cover a single-sample image, each blended at every row and at
-    /// every third row (as a clip that admits only some rows does).
-    #[test]
-    fn blended_rows_equal_per_pixel_blends() {
-        let rgb = |x: u32, y: u32| {
-            [0_u32, 1, 2].map(|ch| u8::try_from((x * 89 + y * 37 + ch * 113) % 256).unwrap())
-        };
-        let gray = |x: u32, y: u32| [rgb(x, y)[1]];
-        let both = Filter { x: true, y: true };
-        let cases: [(Ctm, Filter, u32, u32); 6] = [
-            ([90.0, 0.0, 0.0, 70.0, 5.3, 8.1], both, 23, 17),
-            ([15.0, 0.0, 0.0, 11.0, 20.0, 20.0], Filter::NEAREST, 23, 17),
-            ([-80.0, 0.0, 0.0, -60.0, 95.0, 75.0], both, 23, 17),
-            ([80.0, 0.0, 0.0, -60.0, 5.0, 75.0], both, 23, 17),
-            (
-                [70.0, 0.0, 0.0, 90.0, 2.0, 1.0],
-                Filter { x: false, y: true },
-                23,
-                17,
-            ),
-            ([40.0, 0.0, 0.0, 30.0, 10.0, 10.0], both, 1, 1),
-        ];
-        for (ctm, filter, img_w, img_h) in &cases {
-            let grid =
-                SampleGrid::new(ctm, GridView::whole(120, 100), *img_w, *img_h, *filter).unwrap();
-            let cols = grid.separable().unwrap();
-            for step in [1, 3] {
-                let mut rgb_rows = BlendedRows::<3>::new(&cols);
-                let mut gray_rows = BlendedRows::<1>::new(&cols);
-                for dy in (grid.y0..grid.y1).step_by(step) {
-                    let Some(row) = grid.row_taps(dy) else {
-                        continue;
-                    };
-                    let rgb_out = rgb_rows.blend_row(row, rgb).to_vec();
-                    let gray_out = gray_rows.blend_row(row, gray);
-                    for (col, dx) in (0..).zip(grid.x0..grid.x1) {
-                        if let Some(taps) = grid.sample(dx, dy) {
-                            assert_eq!(rgb_out[col], taps.blend_px(rgb), "{ctm:?} ({dx},{dy})");
-                            assert_eq!(gray_out[col], taps.blend_px(gray), "{ctm:?} ({dx},{dy})");
                         }
                     }
                 }

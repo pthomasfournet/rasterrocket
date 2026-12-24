@@ -17,7 +17,7 @@ use super::super::canvas::{CanvasKind, blend, with_canvas};
 use super::super::depth::CanvasSample;
 use super::super::image_compositor::ImageCompositor;
 use super::super::image_sampler::{
-    BlendedRows, GridClip, MaskSampler, SampleGrid, SeparableTaps, sample_bytes,
+    BlendedRows, GridClip, MaskSampler, SampleGrid, SeparableTaps, SourceRows, sample_bytes,
 };
 use super::super::pixel_rect::PixelRect;
 use crate::renderer::color::PROCESS_CHANNELS;
@@ -329,15 +329,17 @@ impl PageRenderer<'_> {
                     }
                 }
                 (Some(RowBlend::Rgb(rows)), Some((_, Some(row))), _) => {
+                    let source = SourceRows::new(samples_of, img_w);
                     RowSamples::Rgb(match mask_row {
-                        Some(alpha) => rows.blend_row_where(row, rgb, alpha),
-                        None => rows.blend_row(row, rgb),
+                        Some(alpha) => rows.blend_row_where(row, source, alpha),
+                        None => rows.blend_row(row, source),
                     })
                 }
                 (Some(RowBlend::Gray(rows)), Some((_, Some(row))), _) => {
+                    let source = SourceRows::new(samples_of, img_w);
                     RowSamples::Gray(match mask_row {
-                        Some(alpha) => rows.blend_row_where(row, gray, alpha),
-                        None => rows.blend_row(row, gray),
+                        Some(alpha) => rows.blend_row_where(row, source, alpha),
+                        None => rows.blend_row(row, source),
                     })
                 }
                 _ => RowSamples::PerPixel,

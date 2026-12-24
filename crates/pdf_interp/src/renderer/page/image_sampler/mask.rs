@@ -10,7 +10,8 @@ use color::{Sample, SampleDepth};
 
 use super::filter::Filter;
 use super::grid::{GridView, SampleGrid};
-use super::taps::{AxisTaps, BlendedRows, SeparableTaps, Taps, sample_bytes};
+use super::rows::{BlendedRows, SourceRows};
+use super::taps::{AxisTaps, SeparableTaps, Taps, sample_bytes};
 use crate::renderer::gstate::Ctm;
 use crate::resources::SoftMask;
 
@@ -201,16 +202,14 @@ impl<A: Sample> MaskRows<'_, A> {
         match &mut self.blend {
             MaskBlend::Narrow(rows) => {
                 let alpha = sampler.alpha;
-                let blended =
-                    rows.blend_row(row, |x, y| sample_bytes::<u8, 1>(alpha, width, 1, x, y));
+                let blended = rows.blend_row(row, SourceRows::new(alpha, width));
                 for (o, &[a]) in self.out.iter_mut().zip(blended) {
                     *o = A::from_u8(a);
                 }
             }
             MaskBlend::Wide(rows, alpha16) => {
                 let alpha16 = *alpha16;
-                let blended =
-                    rows.blend_row(row, |x, y| sample_bytes::<u16, 1>(alpha16, width, 1, x, y));
+                let blended = rows.blend_row(row, SourceRows::new(alpha16, width));
                 for (o, &[a]) in self.out.iter_mut().zip(blended) {
                     *o = A::from_sample(a);
                 }
