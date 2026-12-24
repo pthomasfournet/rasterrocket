@@ -850,3 +850,35 @@ fn an_encrypted_document_s_titles_are_decrypted() {
         assert_eq!(session.outline(), expected, "{name}");
     }
 }
+
+/// A page tree whose every `/Count` is the pages below its node, over a
+/// root that holds a node of two pages, a page and a node of none: the
+/// session takes the root's kids as its pages, so its page 2 is object 6
+/// and object 5 is no page of it.  An entry gives the session's number.
+#[test]
+fn an_entry_names_the_page_the_session_renders_on_an_unevenly_counted_tree() {
+    let objects: Vec<Vec<u8>> = [
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 6 0 R 7 0 R] /Count 3 >>",
+        "<< /Type /Pages /Parent 2 0 R /Kids [4 0 R 5 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 100 100] >>",
+        "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 100 100] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+        "<< /Type /Pages /Parent 2 0 R /Kids [] /Count 0 >>",
+        "<< /Type /Outlines /First 9 0 R /Last 11 0 R /Count 3 >>",
+        "<< /Title (A) /Parent 8 0 R /Next 10 0 R /Dest [4 0 R /Fit] >>",
+        "<< /Title (B) /Parent 8 0 R /Prev 9 0 R /Next 11 0 R /Dest [5 0 R /Fit] >>",
+        "<< /Title (C) /Parent 8 0 R /Prev 10 0 R /Dest [6 0 R /Fit] >>",
+    ]
+    .iter()
+    .map(|body| body.as_bytes().to_vec())
+    .collect();
+    assert_eq!(
+        outline_of(assemble_pdf(&objects)),
+        [
+            item("A", Some(1), 0),
+            item("B", None, 0),
+            item("C", Some(2), 0),
+        ]
+    );
+}

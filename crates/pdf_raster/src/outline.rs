@@ -147,16 +147,18 @@ impl Pages {
     /// The pages of `doc` in a session of `count` pages.
     ///
     /// The session numbers pages by descent through the `/Count` entries
-    /// of the page tree, which on a tree whose counts describe it is the
-    /// order of a walk of the tree.  A walk that yields `count` pages
-    /// numbers them; otherwise the counts and the tree disagree, and each
-    /// page is resolved as the session resolves it.
+    /// of the page tree.  Where those describe the tree
+    /// ([`Document::counted_pages`]) the pages in document order are that
+    /// numbering; otherwise each page is resolved as the session resolves
+    /// it.
     fn of(doc: &Document, count: u32) -> Self {
         let mut by_object = HashMap::new();
-        let walked: Vec<u32> = doc.get_pages().map(|(_, id)| id.0).collect();
-        if u32::try_from(walked.len()) == Ok(count) {
-            for (number, object) in (1..=count).zip(walked) {
-                let _ = by_object.entry(object).or_insert(number);
+        let counted = doc
+            .counted_pages()
+            .filter(|pages| u32::try_from(pages.len()) == Ok(count));
+        if let Some(pages) = counted {
+            for (number, page) in (1..=count).zip(pages) {
+                let _ = by_object.entry(page.0).or_insert(number);
             }
         } else {
             for index in 0..count {

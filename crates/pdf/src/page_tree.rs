@@ -264,6 +264,88 @@ fn resolve_kids(
     Ok(nodes)
 }
 
+/// The pages in document order when the `/Count` entries describe the
+/// tree, so that [`descend_by_count`] of index `i` is element `i`; `None`
+/// when they may not.
+///
+/// The counts describe the tree when the root is an interior node, every
+/// node is read, every `/Kids` element is a node and none repeats a node
+/// on its own path, every interior node carries a `/Count` equal to the
+/// pages below it, and under a node whose `/Count` is its number of kids
+/// each kid holds one page (the node the descent indexes directly).
+pub(crate) fn counted_pages(doc: &Document) -> Option<Vec<ObjectId>> {
+    /// An interior node on the path.
+    struct Node {
+        id: u32,
+        kids: Vec<ObjectId>,
+        next: usize,
+        count: u32,
+        /// Pages found below the node so far.
+        pages: u32,
+    }
+    impl Node {
+        /// Whether the descent takes kid `i` as page `i` of the node.
+        fn indexed(&self) -> bool {
+            u32::try_from(self.kids.len()) == Ok(self.count)
+        }
+    }
+
+    let mut budget = MAX_PAGE_TREE_WORK;
+    // The interior node `id`; `Ok(None)` for a page; `Err` when the node
+    // is not one the counts can describe.
+    let mut open = |id: ObjectId| -> Result<Option<Node>, ()> {
+        let obj = doc.get_dict_arc(id).map_err(drop)?;
+        let dict = obj.as_dict().ok_or(())?;
+        if !is_interior(dict) {
+            budget = budget.checked_sub(1).ok_or(())?;
+            return Ok(None);
+        }
+        let kids = resolve_kids(doc, id, dict).map_err(drop)?;
+        budget = budget.checked_sub(1 + kids.len()).ok_or(())?;
+        let count = dict.get(b"Count").and_then(Object::as_u32).ok_or(())?;
+        Ok(Some(Node {
+            id: id.0,
+            kids,
+            next: 0,
+            count,
+            pages: 0,
+        }))
+    };
+
+    let root = open(doc.pages_root_id().ok()?).ok()??;
+    let mut on_path = HashSet::from([root.id]);
+    let mut path = vec![root];
+    let mut pages = Vec::new();
+    while let Some(node) = path.last_mut() {
+        let below = if let Some(&kid) = node.kids.get(node.next) {
+            node.next += 1;
+            if let Some(inner) = open(kid).ok()? {
+                if !on_path.insert(inner.id) {
+                    return None;
+                }
+                path.push(inner);
+                continue;
+            }
+            pages.push(kid);
+            1
+        } else {
+            let done = path.pop()?;
+            let _ = on_path.remove(&done.id);
+            if done.pages != done.count {
+                return None;
+            }
+            done.pages
+        };
+        if let Some(parent) = path.last_mut() {
+            if parent.indexed() && below != 1 {
+                return None;
+            }
+            parent.pages += below;
+        }
+    }
+    Some(pages)
+}
+
 // ── Page iterator ─────────────────────────────────────────────────────────────
 
 /// Most node visits plus `/Kids` entries one page-tree walk processes.  A
@@ -657,6 +739,82 @@ startxref\n258\n%%EOF"
 
         let doc = Document::from_bytes_owned(three_level_pdf()).unwrap();
         assert_eq!(doc.page_count_fast(), 4);
+    }
+
+    /// The pages [`counted_pages`] gives, as object numbers.
+    fn counted(doc: &Document) -> Option<Vec<u32>> {
+        counted_pages(doc).map(|pages| pages.iter().map(|id| id.0).collect())
+    }
+
+    #[test]
+    fn counted_pages_are_the_descent_where_the_counts_describe_the_tree() {
+        for pdf in [
+            two_page_pdf(),
+            three_level_pdf(),
+            untyped_leaf_pdf("/Count 3"),
+        ] {
+            let doc = Document::from_bytes_owned(pdf).unwrap();
+            assert_eq!(counted(&doc), Some(descended(&doc)));
+        }
+    }
+
+    /// Root `/Count 3` over three kids: a node of two pages, a page, and a
+    /// node of none.  Every `/Count` is the pages below its node, yet the
+    /// descent indexes the root's kids directly and differs from the walk.
+    #[test]
+    fn counts_that_sum_right_over_uneven_kids_do_not_describe_the_tree() {
+        let doc = Document::from_bytes_owned(assemble(&[
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Type /Pages /Kids [3 0 R 6 0 R 7 0 R] /Count 3>>",
+            "<</Type /Pages /Parent 2 0 R /Kids [4 0 R 5 0 R] /Count 2>>",
+            "<</Type /Page /Parent 3 0 R>>",
+            "<</Type /Page /Parent 3 0 R>>",
+            "<</Type /Page /Parent 2 0 R>>",
+            "<</Type /Pages /Parent 2 0 R /Kids [] /Count 0>>",
+        ]))
+        .unwrap();
+        let walked: Vec<u32> = doc.get_pages().map(|(_, id)| id.0).collect();
+        assert_eq!(walked, [4, 5, 6]);
+        assert_ne!(descended(&doc), walked);
+        assert_eq!(counted(&doc), None);
+    }
+
+    #[test]
+    fn a_wrong_or_absent_count_does_not_describe_the_tree() {
+        let tree = |root: &str, inner: &str| {
+            Document::from_bytes_owned(assemble(&[
+                "<</Type /Catalog /Pages 2 0 R>>",
+                &format!("<</Type /Pages /Kids [3 0 R 6 0 R] {root}>>"),
+                &format!("<</Type /Pages /Parent 2 0 R /Kids [4 0 R 5 0 R] {inner}>>"),
+                "<</Type /Page /Parent 3 0 R>>",
+                "<</Type /Page /Parent 3 0 R>>",
+                "<</Type /Page /Parent 2 0 R>>",
+            ]))
+            .unwrap()
+        };
+        assert_eq!(counted(&tree("/Count 3", "/Count 2")), Some(vec![4, 5, 6]));
+        assert_eq!(counted(&tree("/Count 3", "/Count 1")), None);
+        assert_eq!(counted(&tree("/Count 3", "")), None);
+        assert_eq!(counted(&tree("/Count 4", "/Count 2")), None);
+        assert_eq!(counted(&tree("", "/Count 2")), None);
+    }
+
+    #[test]
+    fn a_cycle_or_a_kid_that_is_no_node_does_not_describe_the_tree() {
+        let cyclic = Document::from_bytes_owned(assemble(&[
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Type /Pages /Kids [3 0 R 2 0 R] /Count 1>>",
+            "<</Type /Page /Parent 2 0 R>>",
+        ]))
+        .unwrap();
+        assert_eq!(counted(&cyclic), None);
+        let stray = Document::from_bytes_owned(assemble(&[
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Type /Pages /Kids [3 0 R 99] /Count 1>>",
+            "<</Type /Page /Parent 2 0 R>>",
+        ]))
+        .unwrap();
+        assert_eq!(counted(&stray), None);
     }
 
     /// Without `/Count` anywhere, a kid listed twice is a page twice, and

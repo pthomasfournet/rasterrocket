@@ -1145,6 +1145,15 @@ impl Document {
         crate::page_tree::PageIter::new(self)
     }
 
+    /// The pages in document order when the `/Count` entries of the page
+    /// tree describe it, so that [`Self::get_page`] of index `i` is element
+    /// `i`; `None` when they do not, or the tree could not be read whole,
+    /// and only [`Self::get_page`] gives the page of an index.
+    #[must_use]
+    pub fn counted_pages(&self) -> Option<Vec<ObjectId>> {
+        crate::page_tree::counted_pages(self)
+    }
+
     /// Return the decoded content stream bytes for a page.
     ///
     /// Equivalent to [`Self::page_content`] without the record of skipped
