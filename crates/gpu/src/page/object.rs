@@ -180,17 +180,23 @@ impl PageCommands {
 
     /// The mask value at pixel `(x, y)` of the object whose record is at
     /// modifier word `object`, or `None` outside the object's rectangle.
+    pub(super) fn object_mask(&self, object: u32, x: i32, y: i32) -> Option<u16> {
+        let rec = &self.mod_words[object as usize..][..OBJECT_WORDS];
+        let [x0, y0, x1, y1] = [rec[1], rec[2], rec[3], rec[4]].map(u32::cast_signed);
+        self.plane_value(rec[0], PixelBounds { x0, y0, x1, y1 }, x, y)
+    }
+
+    /// The value at pixel `(x, y)` of the plane whose record is at modifier
+    /// word `plane`, or `None` outside `rect`.
     #[expect(
         clippy::cast_possible_wrap,
         reason = "plane rectangles lie on the page, whose extent fits i32"
     )]
-    pub(super) fn object_mask(&self, object: u32, x: i32, y: i32) -> Option<u16> {
-        let rec = &self.mod_words[object as usize..][..OBJECT_WORDS];
-        let [rx0, ry0, rx1, ry1] = [rec[1], rec[2], rec[3], rec[4]].map(u32::cast_signed);
-        if !(rx0..=rx1).contains(&x) || !(ry0..=ry1).contains(&y) {
+    pub(super) fn plane_value(&self, plane: u32, rect: PixelBounds, x: i32, y: i32) -> Option<u16> {
+        if !(rect.x0..=rect.x1).contains(&x) || !(rect.y0..=rect.y1).contains(&y) {
             return None;
         }
-        let p = &self.mod_words[rec[0] as usize..][..PLANE_WORDS];
+        let p = &self.mod_words[plane as usize..][..PLANE_WORDS];
         let [x0, y0, x1, y1] = [p[2], p[3], p[4], p[5]].map(|v| v as i32);
         if !(x0..=x1).contains(&x) || !(y0..=y1).contains(&y) {
             return Some(u16::try_from(p[6]).unwrap_or(u16::MAX));

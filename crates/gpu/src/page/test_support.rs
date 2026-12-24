@@ -3,9 +3,9 @@
 use color::SampleDepth;
 
 use super::{
-    AreaPath, ClipId, ClipRegionId, CoverageRows, ImageDraw, ImageLayout, ImageMask, MaskBits,
-    PAGE_TILE, PageCmd, PageCommands, PixelBounds, PlaneId, PlaneValues, SampleMap, Samples,
-    SamplesId,
+    AreaPath, ClipId, ClipRegionId, CoverageRows, GroupMask, ImageDraw, ImageLayout, ImageMask,
+    MaskBits, PAGE_TILE, PageCmd, PageCommands, PageCommandsError, PixelBounds, PlaneId,
+    PlaneValues, SampleMap, Samples, SamplesId,
 };
 
 /// `SplitMix64`.
@@ -420,6 +420,109 @@ pub(crate) fn push_fill(
     }
 }
 
+/// The clips and mask planes the random steps of a page choose among.
+struct StepInputs {
+    clips: Vec<Option<ClipId>>,
+    planes: Vec<PlaneId>,
+    /// The page's rectangle.
+    rect: raster::Clip,
+}
+
+/// Clips of 1, 3 and 9 regions and none, and two mask planes, held by
+/// `page`.
+fn step_inputs(rng: &mut Rng, page: &mut PageCommands) -> StepInputs {
+    let (width, height, depth) = (page.width(), page.height(), page.depth());
+    let clips = [1, 3, 9]
+        .into_iter()
+        .map(|k| {
+            let clip = random_clip(rng, width, height, k);
+            page_clip(page, &clip)
+        })
+        .chain([None])
+        .collect();
+    let planes = (0..2)
+        .map(|_| {
+            let values = random_plane(rng, width, height, depth);
+            page_plane(page, &values)
+        })
+        .collect();
+    StepInputs {
+        clips,
+        planes,
+        rect: raster::Clip::new(0.0, 0.0, f64::from(width), f64::from(height), true),
+    }
+}
+
+/// A random rectangle over a `width × height` page and a margin around it.
+fn random_bounds(rng: &mut Rng, width: u32, height: u32) -> PixelBounds {
+    let (x0, y0) = (rng.below(width + 8) - 8, rng.below(height + 8) - 8);
+    PixelBounds {
+        x0,
+        y0,
+        x1: x0 + rng.below(width + 8),
+        y1: y0 + rng.below(height + 8),
+    }
+}
+
+/// Push step `choice` of 0 to 9 onto `page`: a clip change (0), an object
+/// begun (1) or ended (2), a mask (3), an image (4), an opaque run (5) or
+/// a fill (an outline unless `tables`), painted in `rgb` at `alpha`.
+fn random_step(
+    rng: &mut Rng,
+    page: &mut PageCommands,
+    inputs: &StepInputs,
+    (rgb, alpha): ([u16; 3], u16),
+    choice: i32,
+    tables: bool,
+) {
+    let (width, height) = (page.width(), page.height());
+    match choice {
+        0 => page.set_clip(inputs.clips[usize::try_from(rng.below(4)).unwrap()]),
+        1 => {
+            let plane = inputs.planes[usize::try_from(rng.below(2)).unwrap()];
+            let bounds = random_bounds(rng, width, height);
+            page.begin_object(plane, bounds).expect("begin object");
+        }
+        2 => page.end_object(),
+        3 => {
+            let (mw, mh) = (
+                rng.below(40).unsigned_abs() + 1,
+                rng.below(30).unsigned_abs() + 1,
+            );
+            let data: Vec<u8> = (0..mw * mh).map(|_| rng.byte()).collect();
+            let mask = page
+                .add_mask(&data, mw, mh, MaskBits::Coverage)
+                .expect("add mask");
+            let origin = (rng.below(width + 20) - 20, rng.below(height + 20) - 20);
+            let bounds = PixelBounds {
+                x0: 0,
+                y0: 0,
+                x1: i32::try_from(width).unwrap() - 1,
+                y1: i32::try_from(height).unwrap() - 1,
+            };
+            page.push_mask(mask, origin, bounds, rgb, alpha)
+                .expect("push mask");
+        }
+        4 => push_random_images(rng, page, 1),
+        5 => {
+            let y = rng.below(height);
+            let x0 = rng.below(width + 5) - 5;
+            page.push_opaque_runs(&mut [(y, x0, x0 + rng.below(40))], rgb)
+                .expect("push runs");
+        }
+        _ => {
+            let path = random_path(rng, width, height);
+            push_fill(
+                page,
+                (&path, rng.below(2) == 0),
+                &inputs.rect,
+                (rgb, alpha),
+                tables,
+            );
+        }
+    }
+}
+
 /// Push `n` random steps onto `page`: clip changes among clips of 1, 3
 /// and 9 regions and none, soft-masked objects begun and ended over random
 /// planes and rectangles, and fills (outlines unless `tables`), masks,
@@ -429,82 +532,211 @@ pub(crate) fn push_fill(
     expect(dead_code, reason = "only the device tests use it")
 )]
 pub(crate) fn push_random_modified(rng: &mut Rng, page: &mut PageCommands, n: usize, tables: bool) {
-    let (width, height, depth) = (page.width(), page.height(), page.depth());
-    let max = depth.max_sample();
-    let clips: Vec<Option<ClipId>> = [1, 3, 9]
-        .into_iter()
-        .map(|k| {
-            let clip = random_clip(rng, width, height, k);
-            page_clip(page, &clip)
-        })
-        .chain([None])
-        .collect();
-    let planes: Vec<PlaneId> = (0..2)
-        .map(|_| {
-            let values = random_plane(rng, width, height, depth);
-            page_plane(page, &values)
-        })
-        .collect();
-    let rect = raster::Clip::new(0.0, 0.0, f64::from(width), f64::from(height), true);
-    let w = i32::try_from(width).unwrap();
-    let h = i32::try_from(height).unwrap();
+    let max = page.depth().max_sample();
+    let inputs = step_inputs(rng, page);
     for _ in 0..n {
         let alpha =
             [max, max, max / 2 + 1, 1, rng.sample(max)][usize::try_from(rng.below(5)).unwrap()];
         let rgb = [0; 3].map(|_| rng.sample(max));
-        match rng.below(10) {
-            0 => page.set_clip(clips[usize::try_from(rng.below(4)).unwrap()]),
-            1 => {
-                let plane = planes[usize::try_from(rng.below(2)).unwrap()];
-                let (x0, y0) = (rng.below(width + 8) - 8, rng.below(height + 8) - 8);
-                let bounds = PixelBounds {
-                    x0,
-                    y0,
-                    x1: x0 + rng.below(width + 8),
-                    y1: y0 + rng.below(height + 8),
-                };
-                page.begin_object(plane, bounds).expect("begin object");
+        let choice = rng.below(10);
+        random_step(rng, page, &inputs, (rgb, alpha), choice, tables);
+    }
+    page.end_object();
+}
+
+/// Push `n` random steps onto `page`: those of [`push_random_modified`],
+/// and transparency groups begun, nested and ended at random alphas, one
+/// in three of those begun on the page under a mask; no object begins
+/// inside a group and no group inside an object.
+pub(crate) fn push_random_grouped(rng: &mut Rng, page: &mut PageCommands, n: usize, tables: bool) {
+    let (width, height) = (page.width(), page.height());
+    let max = page.depth().max_sample();
+    let inputs = step_inputs(rng, page);
+    for _ in 0..n {
+        let alpha =
+            [max, max, max / 2 + 1, 1, rng.sample(max)][usize::try_from(rng.below(5)).unwrap()];
+        let rgb = [0; 3].map(|_| rng.sample(max));
+        match rng.below(14) {
+            1 if page.group_depth() > 0 => {}
+            10 | 11 => {
+                page.end_object();
+                let a_input = [0, 1, max / 2 + 1, max, rng.sample(max)]
+                    [usize::try_from(rng.below(5)).unwrap()];
+                let mask = (page.group_depth() == 0 && rng.below(3) == 0).then(|| GroupMask {
+                    plane: inputs.planes[usize::try_from(rng.below(2)).unwrap()],
+                    rect: random_bounds(rng, width, height),
+                });
+                match page.begin_group(a_input, mask) {
+                    Ok(()) | Err(PageCommandsError::GroupDepth) => {}
+                    Err(e) => panic!("begin group: {e}"),
+                }
             }
-            2 => page.end_object(),
-            3 => {
-                let (mw, mh) = (
-                    rng.below(40).unsigned_abs() + 1,
-                    rng.below(30).unsigned_abs() + 1,
-                );
-                let data: Vec<u8> = (0..mw * mh).map(|_| rng.byte()).collect();
-                let mask = page
-                    .add_mask(&data, mw, mh, MaskBits::Coverage)
-                    .expect("add mask");
-                let origin = (rng.below(width + 20) - 20, rng.below(height + 20) - 20);
-                let bounds = PixelBounds {
-                    x0: 0,
-                    y0: 0,
-                    x1: w - 1,
-                    y1: h - 1,
-                };
-                page.push_mask(mask, origin, bounds, rgb, alpha)
-                    .expect("push mask");
-            }
-            4 => push_random_images(rng, page, 1),
-            5 => {
-                let y = rng.below(height);
-                let x0 = rng.below(width + 5) - 5;
-                page.push_opaque_runs(&mut [(y, x0, x0 + rng.below(40))], rgb)
-                    .expect("push runs");
-            }
-            _ => {
-                let path = random_path(rng, width, height);
-                push_fill(
-                    page,
-                    (&path, rng.below(2) == 0),
-                    &rect,
-                    (rgb, alpha),
-                    tables,
-                );
-            }
+            12 | 13 => page.end_group(),
+            choice => random_step(rng, page, &inputs, (rgb, alpha), choice, tables),
         }
     }
     page.end_object();
+    while page.group_depth() > 0 {
+        page.end_group();
+    }
+}
+
+/// A step of a scene the CPU paints on bitmaps and a page holds as
+/// commands.
+pub(crate) enum Scene {
+    /// The antialiased fill of a path, even-odd or non-zero, in a colour
+    /// at an alpha.
+    Fill(raster::Path, bool, [u16; 3], u16),
+    /// Opaque runs over the columns `cols` of the rows `rows`, inclusive.
+    Runs {
+        rows: (i32, i32),
+        cols: (i32, i32),
+        rgb: [u16; 3],
+    },
+    /// An opaque outline covering every pixel of the page.
+    Square([u16; 3]),
+    /// A transparency group composited at an alpha.
+    Group(u16, Vec<Self>),
+}
+
+/// Push the opaque outline of the whole page in `rgb`.
+pub(crate) fn push_page_square(page: &mut PageCommands, rgb: [u16; 3]) {
+    let (width, height) = (i64::from(page.width()), i64::from(page.height()));
+    let square = polygon(&[
+        (0, 0),
+        (width * 256, 0),
+        (width * 256, height * 256),
+        (0, height * 256),
+    ]);
+    let window = PixelBounds {
+        x0: 0,
+        y0: 0,
+        x1: i32::try_from(width).unwrap() - 1,
+        y1: i32::try_from(height).unwrap() - 1,
+    };
+    let area = AreaPath {
+        segs: &square,
+        window,
+        even_odd: false,
+        weight: 255,
+    };
+    page.push_area_path(&area, rgb, page.depth().max_sample())
+        .expect("square");
+}
+
+/// Push `scene` onto `page`, its fills as outlines, or as tables when
+/// `tables`.
+pub(crate) fn push_scene(page: &mut PageCommands, scene: &[Scene], tables: bool) {
+    let rect = raster::Clip::new(
+        0.0,
+        0.0,
+        f64::from(page.width()),
+        f64::from(page.height()),
+        true,
+    );
+    for step in scene {
+        match step {
+            Scene::Fill(path, even_odd, rgb, alpha) => {
+                push_fill(page, (path, *even_odd), &rect, (*rgb, *alpha), tables);
+            }
+            Scene::Runs { rows, cols, rgb } => {
+                let mut runs: Vec<_> = (rows.0..=rows.1).map(|y| (y, cols.0, cols.1)).collect();
+                page.push_opaque_runs(&mut runs, *rgb).expect("runs");
+            }
+            Scene::Square(rgb) => push_page_square(page, *rgb),
+            Scene::Group(alpha, inner) => {
+                page.begin_group(*alpha, None).expect("begin group");
+                push_scene(page, inner, tables);
+                page.end_group();
+            }
+        }
+    }
+}
+
+/// The paper and the scene of [`groups_over_tiles`].
+pub(crate) fn groups_over_tiles_scene(depth: SampleDepth) -> ([u16; 3], Vec<Scene>) {
+    let max = depth.max_sample();
+    let scale = |v: u16| v * (max / 255);
+    let tile = PAGE_TILE.cast_signed();
+    let rows = (0, 2 * tile - 1);
+    let runs = |rows: (i32, i32), cols: (i32, i32), rgb: [u16; 3]| Scene::Runs {
+        rows,
+        cols,
+        rgb: rgb.map(scale),
+    };
+    let scene = vec![
+        runs(rows, (4, 3 * tile - 5), [10, 20, 30]),
+        Scene::Group(
+            max / 2 + 1,
+            vec![
+                runs(rows, (0, tile - 1), [255, 0, 0]),
+                Scene::Group(
+                    max / 3,
+                    vec![
+                        runs((2, tile + 3), (tile, 2 * tile - 1), [0, 255, 0]),
+                        Scene::Square([0, 0, 255].map(scale)),
+                    ],
+                ),
+                runs((5, 20), (2 * tile, 3 * tile - 1), [90, 80, 70]),
+            ],
+        ),
+        Scene::Group(
+            max,
+            vec![runs(
+                (tile - 2, tile + 1),
+                (tile + 3, 3 * tile - 2),
+                [7, 99, 201],
+            )],
+        ),
+        runs((3, 3), (tile, 2 * tile - 1), [1, 2, 3]),
+    ];
+    ([200, 100, 50].map(scale), scene)
+}
+
+/// A page of three by two tiles, its samples of `depth`: an opaque stripe
+/// over every tile; a group at half alpha of runs in the left tiles only,
+/// a nested group at a third alpha (runs in the middle tiles only, where
+/// its parent has no item, then an opaque square covering every tile) and
+/// runs in the right tiles only; a sibling group directly after it; then
+/// runs in the middle tiles only, after both.
+pub(crate) fn groups_over_tiles(depth: SampleDepth) -> PageCommands {
+    let (paper, scene) = groups_over_tiles_scene(depth);
+    let mut page = PageCommands::new(3 * PAGE_TILE, 2 * PAGE_TILE, depth, paper);
+    push_scene(&mut page, &scene, false);
+    page
+}
+
+/// A bitmap of `paper`.
+pub(crate) fn paper_bitmap<P: color::Pixel>(
+    width: u32,
+    height: u32,
+    paper: [u16; 3],
+) -> raster::Bitmap<P> {
+    use color::Sample;
+    let s = |v: u16| P::Sample::from_signed(i64::from(v));
+    let data = (0..width * height).flat_map(|_| paper.map(s)).collect();
+    raster::Bitmap::<P>::from_packed(width, height, data)
+}
+
+/// The samples of `bitmap` widened to 16 bits.
+pub(crate) fn widened<P: color::Pixel>(bitmap: &raster::Bitmap<P>) -> Vec<u16> {
+    use color::Sample;
+    bitmap
+        .data()
+        .iter()
+        .map(|&v| u16::try_from(v.signed()).unwrap())
+        .collect()
+}
+
+/// The `Normal` pipe at constant alpha `alpha`.
+pub(crate) fn normal_pipe<S: color::Sample>(alpha: u16) -> raster::PipeState<'static, S> {
+    raster::PipeState {
+        blend_mode: raster::types::BlendMode::Normal,
+        a_input: S::from_signed(i64::from(alpha)),
+        backdrop: None,
+        overprint: None,
+        gray: None,
+    }
 }
 
 /// A page of three by two tiles, its samples of `depth`: an opaque stripe
@@ -546,28 +778,7 @@ pub(crate) fn object_over_tiles(depth: SampleDepth) -> PageCommands {
         [255, 0, 0].map(scale),
     )
     .expect("runs");
-    let square = polygon(&[
-        (0, 0),
-        (i64::from(width) * 256, 0),
-        (i64::from(width) * 256, i64::from(height) * 256),
-        (0, i64::from(height) * 256),
-    ]);
-    page.push_area_path(
-        &AreaPath {
-            segs: &square,
-            window: PixelBounds {
-                x0: 0,
-                y0: 0,
-                x1: 3 * tile - 1,
-                y1: 2 * tile - 1,
-            },
-            even_odd: false,
-            weight: 255,
-        },
-        [0, 0, 255].map(scale),
-        depth.max_sample(),
-    )
-    .expect("square");
+    push_page_square(&mut page, [0, 0, 255].map(scale));
     page.end_object();
     // After the object, a member-free command in the middle tiles only.
     page.push_opaque_runs(&mut runs(3, 3, tile, 2 * tile - 1), [1, 2, 3].map(scale))

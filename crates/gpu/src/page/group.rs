@@ -38,6 +38,8 @@
 //! the word of its mask's plane, 0 for none; and the mask's inclusive
 //! rectangle `(x0, y0)–(x1, y1)`, `x1 < x0` without a mask.
 
+use super::path::TILE_PIXELS;
+use super::reference::div_max;
 use super::{
     Counts, PAGE_COMMANDS_MAX_BYTES, PageCommands, PageCommandsError, PixelBounds, PlaneId, index,
 };
@@ -175,6 +177,112 @@ impl PageCommands {
                 x1: x1.cast_signed(),
                 y1: y1.cast_signed(),
             },
+        }
+    }
+}
+
+impl PageCommands {
+    /// The value at pixel `(x, y)` of the mask of `group`, or `None`
+    /// without a mask or outside its rectangle.
+    pub(super) fn group_mask(&self, group: &GroupRecord, x: i32, y: i32) -> Option<u16> {
+        self.plane_value(group.plane.checked_sub(1)?, group.rect, x, y)
+    }
+}
+
+/// The source alpha of a paint of shape `shape` at constant alpha
+/// `a_input`, samples of `bits` bits.
+pub(super) const fn group_alpha(a_input: u32, shape: u32, bits: u32) -> u32 {
+    div_max(a_input * shape, bits)
+}
+
+/// Composite the colour `src` at source alpha `a_src`, samples of `bits`
+/// bits, into the group pixel `dst`, `[r, g, b, a]`.
+pub(super) fn composite_alpha(dst: &mut [u16; 4], src: [u32; 3], a_src: u32, bits: u32) {
+    let max = (1u32 << bits) - 1;
+    let sample = |v: u32| u16::try_from(v).expect("a composite is a sample");
+    let a_dst = u32::from(dst[3]);
+    if a_src == max {
+        let [r, g, b] = src.map(sample);
+        *dst = [r, g, b, sample(max)];
+        return;
+    }
+    if a_src == 0 && a_dst == 0 {
+        *dst = [0; 4];
+        return;
+    }
+    // At least max(a_src, a_dst), which is not 0 here.
+    let a = a_src + a_dst - div_max(a_src * a_dst, bits);
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = sample(((a - a_src) * u32::from(*d) + a_src * s) / a);
+    }
+    dst[3] = sample(a);
+}
+
+/// The group pixels of one tile, row-major.
+pub(super) type Layer = [[u16; 4]; TILE_PIXELS];
+
+/// The groups open at an item of a tile, outermost first, and their
+/// pixels.
+#[derive(Default)]
+pub(super) struct GroupStack {
+    /// One more than the word of each open group's record.
+    open: Vec<u32>,
+    layers: Vec<Layer>,
+}
+
+impl GroupStack {
+    /// The pixels of the innermost open group, `None` when none is open.
+    pub(super) fn top(&mut self) -> Option<&mut Layer> {
+        self.layers.last_mut()
+    }
+
+    /// Make `group` (one more than its record's word, 0 for none) the
+    /// innermost open group of `page`: the open groups that do not enclose
+    /// it close, innermost first, each compositing into the group below it
+    /// or, the outermost, through `onto_page`; then the groups enclosing it
+    /// that are not open open, transparent.
+    pub(super) fn switch(
+        &mut self,
+        page: &PageCommands,
+        group: u32,
+        bits: u32,
+        onto_page: &mut dyn FnMut(&GroupRecord, &Layer),
+    ) {
+        if self.open.last().copied().unwrap_or(0) == group {
+            return;
+        }
+        let mut chain = Vec::new();
+        let mut g = group;
+        while let Some(word) = g.checked_sub(1) {
+            chain.push(g);
+            g = page.group_record(word).parent;
+        }
+        chain.reverse();
+        let kept = self
+            .open
+            .iter()
+            .zip(&chain)
+            .take_while(|(a, b)| a == b)
+            .count();
+        while self.open.len() > kept {
+            let (Some(closing), Some(layer)) = (self.open.pop(), self.layers.pop()) else {
+                break;
+            };
+            let record = page.group_record(closing - 1);
+            let Some(below) = self.layers.last_mut() else {
+                onto_page(&record, &layer);
+                continue;
+            };
+            for (d, s) in below.iter_mut().zip(&layer) {
+                let [r, g, b, a] = s.map(u32::from);
+                if a != 0 {
+                    composite_alpha(d, [r, g, b], group_alpha(record.a_input, a, bits), bits);
+                }
+            }
+        }
+        for &g in &chain[kept..] {
+            self.open.push(g);
+            self.layers.push([[0; 4]; TILE_PIXELS]);
         }
     }
 }

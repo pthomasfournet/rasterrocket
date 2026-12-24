@@ -1,9 +1,10 @@
 //! The page raster on the host: the device kernel's algorithm, tile by
-//! tile, in the same integer arithmetic, clips and soft-masked objects
-//! included.  It is the oracle the device is
+//! tile, in the same integer arithmetic, clips, soft-masked objects and
+//! transparency groups included.  It is the oracle the device is
 //! tested against and the model a twin of the kernel on another device
 //! API reproduces.
 
+use super::group::{GroupRecord, GroupStack, Layer, composite_alpha, group_alpha};
 use super::image::{DIRECT, ImageModel};
 use super::path::{LIST_LEN, NO_BACKDROP, TILE_PIXELS, TileCells, UNIFORM_BACKDROP};
 use super::{
@@ -11,7 +12,7 @@ use super::{
 };
 
 /// `x / M` rounded to nearest for `x ≤ M²`, `M = 2^bits − 1`.
-const fn div_max(x: u32, bits: u32) -> u32 {
+pub(super) const fn div_max(x: u32, bits: u32) -> u32 {
     let t = x + (1 << (bits - 1));
     let v = (t + (t >> bits)) >> bits;
     let max = (1 << bits) - 1;
@@ -120,46 +121,36 @@ fn composite_direct(dst: &mut [u16], src: [u32; 3], shape: u32, bits: u32) {
     }
 }
 
-/// Paint the pixels of tile `(tx, ty)` of `out`, a `width × height` page,
-/// that the image command `c` covers.
+/// The pixels of tile `(tx, ty)` of a `width × height` page that the image
+/// command `c` paints: each its index in the tile, its colour and its
+/// shape, the clip's scaling applied, which is not 0.
 #[expect(
     clippy::cast_possible_wrap,
     clippy::cast_possible_truncation,
     reason = "pixel coordinates of a page within the push limit fit i32"
 )]
-fn paint_image(
-    page: &PageCommands,
-    model: &ImageModel<'_>,
-    c: &PageCmd,
+fn image_pixels<'a>(
+    page: &'a PageCommands,
+    model: &'a ImageModel<'a>,
+    c: &'a PageCmd,
     (tx, ty): (usize, usize),
     (width, height): (usize, usize),
-    out: &mut [u16],
-) {
+) -> impl Iterator<Item = (usize, [u32; 3], u32)> + 'a {
     let tile = PAGE_TILE as usize;
-    for i in 0..TILE_PIXELS {
+    (0..TILE_PIXELS).filter_map(move |i| {
         let (px, py) = (tx * tile + i % tile, ty * tile + i / tile);
         let (x, y) = (px as i32, py as i32);
         if px >= width || py >= height || !(c.x0..=c.x1).contains(&x) || !(c.y0..=c.y1).contains(&y)
         {
-            continue;
+            return None;
         }
-        let Some((src, mut shape)) = model.pixel(c, x, y) else {
-            continue;
-        };
+        let (src, mut shape) = model.pixel(c, x, y)?;
         if let Some(clip) = c.clip.checked_sub(1) {
             let s = u32::from(page.clip_scale(clip, x, y, u8::MAX));
             shape = div_max(shape * s * (((1 << model.bits) - 1) / 255), model.bits);
-            if shape == 0 {
-                continue;
-            }
         }
-        let o = (py * width + px) * 3;
-        if c.flags & DIRECT == 0 {
-            composite_pipe(&mut out[o..o + 3], src, shape, c.a_input, model.bits);
-        } else {
-            composite_direct(&mut out[o..o + 3], src, shape, model.bits);
-        }
-    }
+        (shape != 0).then_some((i, src, shape))
+    })
 }
 
 /// The pixels of `page`, RGB samples of its depth, row-major without
@@ -185,22 +176,28 @@ pub fn render_page(page: &PageCommands) -> Result<Vec<u16>, PageCommandsError> {
     };
     let mut out: Vec<u16> = (0..width * height).flat_map(|_| page.paper()).collect();
     let tile = PAGE_TILE as usize;
-    // The pixels of a tile on the page, as (x, y, sample offset).
+    // The pixels of a tile on the page, as (index in the tile, x, y,
+    // sample offset).
     let pixels = |tx: usize, ty: usize| {
         (0..TILE_PIXELS).filter_map(move |i| {
             let (px, py) = (tx * tile + i % tile, ty * tile + i / tile);
-            (px < width && py < height).then(|| (px as i32, py as i32, (py * width + px) * 3))
+            (px < width && py < height).then(|| (i, px as i32, py as i32, (py * width + px) * 3))
         })
     };
     for ty in 0..binned.tiles_y as usize {
         for tx in 0..binned.tiles_x as usize {
             let at = ty * binned.tiles_x as usize + tx;
+            // The open groups and their pixels.
+            let mut groups = GroupStack::default();
             // The object being painted, and the tile before its first item.
             let mut open = 0u32;
             let mut prior = Vec::new();
             for &item in &binned.items[binned.offsets[at] as usize..binned.offsets[at + 1] as usize]
             {
                 let c = &page.cmds[item[0] as usize];
+                groups.switch(page, c.group, bits, &mut |group, layer| {
+                    close_group(page, group, layer, pixels(tx, ty), bits, &mut out);
+                });
                 if c.object != open {
                     close_object(page, open, &prior, pixels(tx, ty), bits, &mut out);
                     open = c.object;
@@ -208,8 +205,26 @@ pub fn render_page(page: &PageCommands) -> Result<Vec<u16>, PageCommandsError> {
                         .map(|(.., o)| [out[o], out[o + 1], out[o + 2]])
                         .collect();
                 }
+                // The pixel `i` of the tile takes `src` at `shape`.
+                let mut paint = |i: usize, src: [u32; 3], shape: u32, direct: bool| {
+                    if let Some(layer) = groups.top() {
+                        let a_src = group_alpha(c.a_input, shape, bits);
+                        composite_alpha(&mut layer[i], src, a_src, bits);
+                        return;
+                    }
+                    let o = ((ty * tile + i / tile) * width + tx * tile + i % tile) * 3;
+                    if direct {
+                        composite_direct(&mut out[o..o + 3], src, shape, bits);
+                    } else {
+                        composite_pipe(&mut out[o..o + 3], src, shape, c.a_input, bits);
+                    }
+                };
                 if c.kind == KIND_IMAGE {
-                    paint_image(page, &model, c, (tx, ty), (width, height), &mut out);
+                    let direct = c.flags & DIRECT != 0;
+                    for (i, src, shape) in image_pixels(page, &model, c, (tx, ty), (width, height))
+                    {
+                        paint(i, src, shape, direct);
+                    }
                     continue;
                 }
                 let src = [c.rg & 0xFFFF, c.rg >> 16, c.b];
@@ -233,15 +248,52 @@ pub fn render_page(page: &PageCommands) -> Result<Vec<u16>, PageCommandsError> {
                     if cov == 0 {
                         continue;
                     }
-                    let o = (py * width + px) * 3;
-                    let shape = u32::from(cov) * shape_scale;
-                    composite_pipe(&mut out[o..o + 3], src, shape, c.a_input, bits);
+                    paint(i, src, u32::from(cov) * shape_scale, false);
                 }
             }
+            groups.switch(page, 0, bits, &mut |group, layer| {
+                close_group(page, group, layer, pixels(tx, ty), bits, &mut out);
+            });
             close_object(page, open, &prior, pixels(tx, ty), bits, &mut out);
         }
     }
     Ok(out)
+}
+
+/// Composite `layer`, the pixels of a tile painted by the outermost group
+/// `group`, into the tile's pixels `pixels` of `out`, and blend each back
+/// by the group's mask within its rectangle.
+fn close_group(
+    page: &PageCommands,
+    group: &GroupRecord,
+    layer: &Layer,
+    pixels: impl Iterator<Item = (usize, i32, i32, usize)>,
+    bits: u32,
+    out: &mut [u16],
+) {
+    for (i, x, y, o) in pixels {
+        let [r, g, b, a] = layer[i].map(u32::from);
+        if a == 0 {
+            continue;
+        }
+        let prior = [out[o], out[o + 1], out[o + 2]];
+        composite_pipe(&mut out[o..o + 3], [r, g, b], a, group.a_input, bits);
+        if let Some(m) = page.group_mask(group, x, y) {
+            blend_back(&mut out[o..o + 3], prior, u32::from(m), bits);
+        }
+    }
+}
+
+/// Blend the pixel `dst` back toward `prior` by the mask value `m`.
+fn blend_back(dst: &mut [u16], prior: [u16; 3], m: u32, bits: u32) {
+    let max = (1u32 << bits) - 1;
+    if m == max {
+        return;
+    }
+    for (d, b) in dst.iter_mut().zip(prior) {
+        let v = div_max(u32::from(*d) * m + u32::from(b) * (max - m), bits);
+        *d = u16::try_from(v).expect("a blend is a sample");
+    }
 }
 
 /// Blend the tile's pixels `pixels` of `out` back toward `prior`, their
@@ -251,24 +303,16 @@ fn close_object(
     page: &PageCommands,
     open: u32,
     prior: &[[u16; 3]],
-    pixels: impl Iterator<Item = (i32, i32, usize)>,
+    pixels: impl Iterator<Item = (usize, i32, i32, usize)>,
     bits: u32,
     out: &mut [u16],
 ) {
     let Some(object) = open.checked_sub(1) else {
         return;
     };
-    let max = (1u32 << bits) - 1;
-    for ((x, y, o), p) in pixels.zip(prior) {
-        let Some(m) = page.object_mask(object, x, y).map(u32::from) else {
-            continue;
-        };
-        if m == max {
-            continue;
-        }
-        for (d, &b) in out[o..o + 3].iter_mut().zip(p) {
-            let v = div_max(u32::from(*d) * m + u32::from(b) * (max - m), bits);
-            *d = u16::try_from(v).expect("a blend is a sample");
+    for ((_, x, y, o), &p) in pixels.zip(prior) {
+        if let Some(m) = page.object_mask(object, x, y) {
+            blend_back(&mut out[o..o + 3], p, u32::from(m), bits);
         }
     }
 }

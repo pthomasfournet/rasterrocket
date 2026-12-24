@@ -1,14 +1,12 @@
 //! Clips in the host model against the CPU's clip, fill and glyph blit.
 
 use color::{Pixel, Rgb8, Rgb16, Sample, SampleDepth};
-use raster::types::BlendMode;
-use raster::{
-    Bitmap, Clip, ClipRows, FillRule, FillShape, GlyphBitmap, PipeSrc, PipeState, RowClip,
-};
+use raster::{Clip, ClipRows, FillRule, FillShape, GlyphBitmap, PipeSrc, RowClip};
 
 use crate::page::reference::render_page;
 use crate::page::test_support::{
-    IDENTITY, Rng, binned_bytes, clip_bounds, page_clip, push_fill, random_clip, random_path,
+    IDENTITY, Rng, binned_bytes, clip_bounds, normal_pipe as pipe, page_clip, paper_bitmap,
+    push_fill, random_clip, random_path, widened,
 };
 use crate::page::{CoverageRows, MaskBits, PageCommands, PixelBounds};
 
@@ -30,31 +28,6 @@ fn assert_model_is(page: &PageCommands, want: &[u16], what: &str) {
             got[i],
             want[i]
         );
-    }
-}
-
-/// A bitmap of `paper` and its samples widened to 16 bits.
-fn paper_bitmap<P: Pixel>(width: u32, height: u32, paper: [u16; 3]) -> Bitmap<P> {
-    let s = |v: u16| P::Sample::from_signed(i64::from(v));
-    let data = (0..width * height).flat_map(|_| paper.map(s)).collect();
-    Bitmap::<P>::from_packed(width, height, data)
-}
-
-fn widened<P: Pixel>(bitmap: &Bitmap<P>) -> Vec<u16> {
-    bitmap
-        .data()
-        .iter()
-        .map(|&v| u16::try_from(v.signed()).unwrap())
-        .collect()
-}
-
-fn pipe<S: Sample>(alpha: u16) -> PipeState<'static, S> {
-    PipeState {
-        blend_mode: BlendMode::Normal,
-        a_input: S::from_signed(i64::from(alpha)),
-        backdrop: None,
-        overprint: None,
-        gray: None,
     }
 }
 
