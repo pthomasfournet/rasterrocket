@@ -22,6 +22,8 @@ mod cups;
 pub(crate) mod gdi;
 pub(crate) mod pdf_doc;
 #[cfg(any(windows, test))]
+mod route;
+#[cfg(any(windows, test))]
 mod ticket;
 #[cfg(windows)]
 mod windows;
