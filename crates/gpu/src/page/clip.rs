@@ -55,14 +55,19 @@ pub(super) struct Modifiers {
     pub(super) group: Option<u32>,
     /// The number of open groups.
     pub(super) group_depth: u8,
+    /// The blend mode's word.
+    pub(super) blend: u32,
 }
 
 impl Modifiers {
     /// Whether a command pushed now is neither clipped nor part of an
-    /// object or a group: only such an outline may hide the items below
-    /// it.
+    /// object or a group and composites under `Normal`: only such an
+    /// outline may hide the items below it.
     pub(super) const fn is_plain(self) -> bool {
-        self.clip.is_none() && self.object.is_none() && self.group.is_none()
+        self.clip.is_none()
+            && self.object.is_none()
+            && self.group.is_none()
+            && self.blend == super::blend::NORMAL
     }
 
     /// A command carrying these modifiers, its other fields zero.
@@ -71,6 +76,7 @@ impl Modifiers {
             clip: self.clip.map_or(0, |c| c.word + 1),
             object: self.object.map_or(0, |w| w + 1),
             group: self.group.map_or(0, |w| w + 1),
+            blend: self.blend,
             ..PageCmd::default()
         }
     }

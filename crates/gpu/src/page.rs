@@ -14,6 +14,10 @@
 //! before them by the mask's values (see [`PlaneId`]).  The commands of a
 //! transparency group paint a pixel of its own, which composites into the
 //! pixel below when the group ends (see [`PageCommands::begin_group`]).
+//! A command, and a group's composite, may blend with the pixel under it
+//! by a blend mode (see [`BlendMode`]), and a page may be painted as a
+//! page group composited onto its paper
+//! (see [`PageCommands::begin_page_group`]).
 //! Commands paint in the order they were pushed.  The tables, outlines, masks and samples of every command are
 //! copied into shared flat arrays.
 //!
@@ -32,6 +36,7 @@ use bytemuck::{Pod, Zeroable};
 use color::{Sample, SampleDepth};
 
 mod bins;
+mod blend;
 mod budget;
 mod clip;
 mod group;
@@ -47,6 +52,7 @@ mod table;
 pub(crate) mod test_support;
 
 pub use bins::TileBins;
+pub use blend::BlendMode;
 use budget::{Counts, index};
 pub use clip::{ClipId, ClipRegionId};
 pub use group::{GroupMask, PAGE_GROUP_DEPTH};
@@ -90,7 +96,7 @@ const KIND_IMAGE: u32 = 3;
 /// its width in `n_rows` and the offset of its bytes in `row_base`.
 /// `clip`, `object` and `group` are one more than the modifier words of
 /// the command's clip, soft-masked object and innermost transparency
-/// group, 0 for none.
+/// group, 0 for none; `blend` is the word of its [`BlendMode`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 #[repr(C)]
 pub(crate) struct PageCmd {
@@ -109,6 +115,7 @@ pub(crate) struct PageCmd {
     clip: u32,
     object: u32,
     group: u32,
+    blend: u32,
 }
 
 /// An inclusive rectangle of device pixels: `x0..=x1` × `y0..=y1`.
@@ -231,7 +238,8 @@ pub struct PageCommands {
     image_words: Vec<u32>,
     /// The records of clip regions, clips, mask planes and objects.
     mod_words: Vec<u32>,
-    /// The clip, object and group stamped on the commands pushed now.
+    /// The clip, object, group and blend mode stamped on the commands
+    /// pushed now.
     modifiers: clip::Modifiers,
     /// Per tile, the items [`Self::bin`] lists in it: those from the last
     /// that hides the items before it on.  Empty until the first push.

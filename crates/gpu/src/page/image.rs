@@ -332,8 +332,10 @@ impl PageCommands {
         };
         let [rg, b] = pack_rgb(draw.colour);
         // A group's pixel carries an alpha, which the direct composite
-        // does not maintain.
-        let direct = draw.direct && self.modifiers.group.is_none();
+        // does not maintain; nor does it blend.
+        let direct = draw.direct
+            && self.modifiers.group.is_none()
+            && self.modifiers.blend == super::blend::NORMAL;
         self.cmds.push(PageCmd {
             kind: KIND_IMAGE,
             flags: layout | if direct { DIRECT } else { 0 } | mask_mode << MASK_SHIFT,

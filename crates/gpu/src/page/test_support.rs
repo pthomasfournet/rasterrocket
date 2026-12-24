@@ -10,8 +10,8 @@ use super::{
 
 mod groups;
 pub(crate) use groups::{
-    Scene, alpha_division_sweep, groups_over_tiles, groups_over_tiles_scene, push_random_grouped,
-    push_scene,
+    Scene, alpha_division_sweep, blend_sweep, groups_over_tiles, groups_over_tiles_scene,
+    push_random_blended, push_random_grouped, push_scene,
 };
 
 /// `SplitMix64`.

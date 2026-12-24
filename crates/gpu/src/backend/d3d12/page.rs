@@ -70,10 +70,10 @@ const INPUT_STRIDES: [u32; 5] = [CMD_STRIDE, WORD, WORD, WORD, WORD];
 /// The bytes of one command, the element of the commands' view.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "a command is 60 bytes, checked below"
+    reason = "a command is 64 bytes, checked below"
 )]
 const CMD_STRIDE: u32 = size_of::<PageCmd>() as u32;
-const _: () = assert!(size_of::<PageCmd>() == 60);
+const _: () = assert!(size_of::<PageCmd>() == 64);
 
 /// The buffers of the page raster, kept between pages.
 #[derive(Default)]
@@ -459,8 +459,8 @@ mod tests {
 
     #[test]
     fn views_cover_whole_elements_of_at_least_one() {
-        assert_eq!(view_len(0, 60), 60);
-        assert_eq!(view_len(60 * 3, 60), 60 * 3);
+        assert_eq!(view_len(0, 64), 64);
+        assert_eq!(view_len(64 * 3, 64), 64 * 3);
         assert_eq!(view_len(0, 4), 4);
         assert_eq!(view_len(9, 4), 12);
     }
@@ -497,11 +497,11 @@ mod tests {
         );
     }
 
-    /// The commands' view holds 60-byte elements, the others words.
+    /// The commands' view holds 64-byte elements, the others words.
     #[test]
     fn input_views_are_checked_in_their_own_elements() {
-        assert!(super::check_view_elements("cmds", (MAX * 60) as u64, CMD_STRIDE).is_ok());
-        assert!(super::check_view_elements("cmds", (MAX * 60 + 60) as u64, CMD_STRIDE).is_err());
+        assert!(super::check_view_elements("cmds", (MAX * 64) as u64, CMD_STRIDE).is_ok());
+        assert!(super::check_view_elements("cmds", (MAX * 64 + 64) as u64, CMD_STRIDE).is_err());
         assert!(super::check_view_elements("table", (MAX * 4 + 4) as u64, 4).is_err());
     }
 

@@ -2,20 +2,21 @@
 //! CPU's groups.
 
 use color::{Pixel, Rgb8, Rgb16, Sample, SampleDepth};
-use raster::transparency::{GroupParams, begin_group, paint_group};
-use raster::{Bitmap, Clip, FillRule, FillShape, PipeSrc};
+use raster::transparency::{Backdrop, GroupParams, begin_group, paint_group};
+use raster::{Bitmap, Clip, FillRule, FillShape, PipeSrc, PipeState};
 
 use super::GroupMask;
+use crate::page::blend::tests::cpu_mode;
 use crate::page::image::DIRECT;
 use crate::page::reference::render_page;
 use crate::page::test_support::{
     IDENTITY, Rng, Scene, affine_tables, binned_bytes, groups_over_tiles, groups_over_tiles_scene,
-    normal_pipe, page_plane, paper_bitmap, push_page_square, push_random_grouped, push_scene,
-    random_path, random_plane, widened,
+    page_plane, paper_bitmap, push_page_square, push_random_grouped, push_scene, random_path,
+    random_plane, widened,
 };
 use crate::page::{
-    ImageDraw, ImageLayout, ImageMask, PAGE_GROUP_DEPTH, PAGE_TILE, PageCmd, PageCommands,
-    PageCommandsError, PixelBounds, SampleMap, Samples,
+    BlendMode, ImageDraw, ImageLayout, ImageMask, PAGE_GROUP_DEPTH, PAGE_TILE, PageCmd,
+    PageCommands, PageCommandsError, PixelBounds, SampleMap, Samples,
 };
 
 /// One opaque pixel run at the page's origin.
@@ -205,20 +206,42 @@ fn an_image_in_a_group_is_not_direct() {
 }
 
 #[test]
-fn a_command_is_sixty_bytes() {
-    assert_eq!(size_of::<PageCmd>(), 60);
+fn a_command_is_sixty_four_bytes() {
+    assert_eq!(size_of::<PageCmd>(), 64);
 }
 
 /// Paint `scene` on `target` as the CPU does: fills and runs through the
 /// pipe, each group on a transparent bitmap of the target's size that
-/// composites into the target when it ends.
-fn cpu_scene<P: Pixel>(target: &mut Bitmap<P>, clip: &Clip, scene: &[Scene]) {
+/// composites into the target when it ends.  `backdrop` is the backdrop
+/// of the group `target` holds, for a group that is not isolated; a paint
+/// under a blend mode other than `Normal` reads it.
+fn cpu_scene<P: Pixel>(
+    target: &mut Bitmap<P>,
+    clip: &Clip,
+    scene: &[Scene],
+    backdrop: Option<&Backdrop<P::Sample>>,
+) {
+    use raster::types::BlendMode as Cpu;
     let (width, height) = (target.width, target.height);
     let last = |v: u32| i32::try_from(v).unwrap() - 1;
     let colour = |rgb: &[u16; 3]| rgb.map(|v| P::Sample::from_signed(i64::from(v)));
-    let opaque = normal_pipe::<P::Sample>(u16::try_from(P::Sample::MAX.signed()).unwrap());
+    let max = u16::try_from(P::Sample::MAX.signed()).unwrap();
+    let pipe = |alpha: u16, mode: Cpu| PipeState {
+        blend_mode: mode,
+        a_input: P::Sample::from_signed(i64::from(alpha)),
+        backdrop: backdrop
+            .filter(|_| mode != Cpu::Normal)
+            .map(Backdrop::as_pipe_backdrop),
+        overprint: None,
+        gray: None,
+    };
+    let mut mode = Cpu::Normal;
     for step in scene {
-        match step {
+        let (alpha, blend, isolated, inner) = match step {
+            Scene::Mode(m) => {
+                mode = cpu_mode(*m);
+                continue;
+            }
             Scene::Fill(path, even_odd, rgb, alpha) => {
                 let rule = if *even_odd {
                     FillRule::EvenOdd
@@ -235,16 +258,17 @@ fn cpu_scene<P: Pixel>(target: &mut Bitmap<P>, clip: &Clip, scene: &[Scene]) {
                         antialias: true,
                         rule,
                     },
-                    &normal_pipe::<P::Sample>(*alpha),
+                    &pipe(*alpha, mode),
                     &PipeSrc::Solid(&colour(rgb)),
                 );
+                continue;
             }
             Scene::Runs { rows, cols, rgb } => {
                 let src = colour(rgb);
                 for y in rows.0..=rows.1 {
                     raster::pipe::render_bitmap_span::<P>(
                         target,
-                        &opaque,
+                        &pipe(max, mode),
                         &PipeSrc::Solid(&src),
                         None,
                         cols.0,
@@ -252,13 +276,14 @@ fn cpu_scene<P: Pixel>(target: &mut Bitmap<P>, clip: &Clip, scene: &[Scene]) {
                         y,
                     );
                 }
+                continue;
             }
             Scene::Square(rgb) => {
                 let src = colour(rgb);
                 for y in 0..=last(height) {
                     raster::pipe::render_bitmap_span::<P>(
                         target,
-                        &opaque,
+                        &pipe(max, mode),
                         &PipeSrc::Solid(&src),
                         None,
                         0,
@@ -266,19 +291,49 @@ fn cpu_scene<P: Pixel>(target: &mut Bitmap<P>, clip: &Clip, scene: &[Scene]) {
                         y,
                     );
                 }
+                continue;
             }
-            Scene::Group(alpha, inner) => {
-                let params = GroupParams {
-                    x_min: 0,
-                    y_min: 0,
-                    x_max: last(width),
-                    y_max: last(height),
-                    isolated: true,
-                };
-                let mut group =
-                    begin_group::<P>(target, clip, params, Bitmap::new(width, height, 1, true));
-                cpu_scene(&mut group.bitmap, clip, inner);
-                let _ = paint_group::<P>(target, group, &normal_pipe::<P::Sample>(*alpha));
+            Scene::PageGroup(inner) => {
+                let mut group = Bitmap::<P>::new(width, height, 1, true);
+                cpu_scene(&mut group, clip, inner, None);
+                onto_paper(target, &group);
+                continue;
+            }
+            Scene::Group(alpha, inner) => (*alpha, BlendMode::Normal, true, inner),
+            Scene::GroupUnder(alpha, blend, isolated, inner) => (*alpha, *blend, *isolated, inner),
+        };
+        let params = GroupParams {
+            x_min: 0,
+            y_min: 0,
+            x_max: last(width),
+            y_max: last(height),
+            isolated,
+        };
+        let own = (!isolated).then(|| Backdrop::copy(target, backdrop, (0, 0, width, height)));
+        let mut group = begin_group::<P>(target, clip, params, Bitmap::new(width, height, 1, true));
+        cpu_scene(&mut group.bitmap, clip, inner, own.as_ref());
+        let _ = paint_group::<P>(target, group, &pipe(alpha, cpu_mode(blend)));
+    }
+}
+
+/// Composite `group`, a page group's bitmap, onto `paper`, a bitmap of
+/// the paper: `(c · a + w · (M − a)) / M` at each painted pixel, the
+/// quotient truncated.
+fn onto_paper<P: Pixel>(paper: &mut Bitmap<P>, group: &Bitmap<P>) {
+    let max = P::Sample::MAX.signed();
+    let alpha = group.alpha_plane().expect("a group bitmap").to_vec();
+    let width = group.width as usize;
+    for y in 0..group.height {
+        let row = group.row_samples(y).to_vec();
+        let out = paper.row_samples_mut(y);
+        for x in 0..width {
+            let a = alpha[y as usize * width + x].signed();
+            if a == 0 {
+                continue;
+            }
+            for k in 0..3 {
+                let (c, w) = (row[x * 3 + k].signed(), out[x * 3 + k].signed());
+                out[x * 3 + k] = P::Sample::from_signed((c * a + w * (max - a)) / max);
             }
         }
     }
@@ -296,12 +351,12 @@ fn cpu_render(
     match depth {
         SampleDepth::Eight => {
             let mut bitmap = paper_bitmap::<Rgb8>(width, height, paper);
-            cpu_scene(&mut bitmap, &clip, scene);
+            cpu_scene(&mut bitmap, &clip, scene, None);
             widened(&bitmap)
         }
         SampleDepth::Sixteen => {
             let mut bitmap = paper_bitmap::<Rgb16>(width, height, paper);
-            cpu_scene(&mut bitmap, &clip, scene);
+            cpu_scene(&mut bitmap, &clip, scene, None);
             widened(&bitmap)
         }
     }
@@ -520,3 +575,5 @@ fn the_model_counts_group_bytes() {
         let _ = render_page(&page).expect("host model");
     }
 }
+
+mod blends;

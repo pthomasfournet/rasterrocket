@@ -4,7 +4,8 @@
 //! tested against and the model a twin of the kernel on another device
 //! API reproduces.
 
-use super::group::{GroupRecord, GroupStack, Layer, composite_alpha, group_alpha};
+use super::blend::{NORMAL, composite_opaque};
+use super::group::{GROUP_PAGE, GroupRecord, GroupStack, Layer, group_alpha};
 use super::image::{DIRECT, ImageModel};
 use super::path::{LIST_LEN, NO_BACKDROP, TILE_PIXELS, TileCells, UNIFORM_BACKDROP};
 use super::{
@@ -98,12 +99,7 @@ fn item_coverage(page: &PageCommands, item: [u32; 4], tx: usize, ty: usize) -> [
 /// Composite `src` with shape `shape > 0`, samples of `bits` bits, over
 /// the pixel `dst` as the antialiasing pipe at constant alpha `a_input`.
 fn composite_pipe(dst: &mut [u16], src: [u32; 3], shape: u32, a_input: u32, bits: u32) {
-    let max = (1u32 << bits) - 1;
-    let alpha = div_max(a_input * shape, bits);
-    for (d, s) in dst.iter_mut().zip(src) {
-        *d = u16::try_from(div_max((max - alpha) * u32::from(*d) + alpha * s, bits))
-            .expect("a composite is a sample");
-    }
+    composite_opaque(dst, src, div_max(a_input * shape, bits), NORMAL, bits);
 }
 
 /// Composite `src` with shape `shape > 0`, samples of `bits` bits, over
@@ -153,17 +149,93 @@ fn image_pixels<'a>(
     })
 }
 
+/// The pixels of one tile of a page being rendered.
+pub(super) struct TileOut<'a> {
+    pub page: &'a PageCommands,
+    /// Bits per sample.
+    pub bits: u32,
+    /// The page's samples.
+    out: &'a mut [u16],
+    /// Per pixel of the tile, row-major: its column, row and the offset of
+    /// its samples in `out`; `None` off the page.
+    at: &'a [Option<(i32, i32, usize)>; TILE_PIXELS],
+}
+
+impl TileOut<'_> {
+    /// The page's pixel at pixel `i` of the tile; `None` off the page.
+    pub(super) fn pixel(&self, i: usize) -> Option<[u16; 3]> {
+        self.at[i].map(|(.., o)| [self.out[o], self.out[o + 1], self.out[o + 2]])
+    }
+
+    /// Composite `layer`, the tile's pixels painted by the outermost group
+    /// `group`, into the page's pixels: the page group onto the paper;
+    /// any other under its blend mode at its alpha, each pixel then
+    /// blended back by the group's mask within its rectangle.
+    pub(super) fn close_group(&mut self, group: &GroupRecord, layer: &Layer) {
+        let bits = self.bits;
+        let max = (1u32 << bits) - 1;
+        for (at, pixel) in self.at.iter().zip(layer) {
+            let (Some((x, y, offset)), [rgb @ .., alpha]) = (*at, pixel.map(u32::from)) else {
+                continue;
+            };
+            if alpha == 0 {
+                continue;
+            }
+            let px = &mut self.out[offset..offset + 3];
+            if group.flags & GROUP_PAGE != 0 {
+                for ((d, c), w) in px.iter_mut().zip(rgb).zip(self.page.paper()) {
+                    *d = u16::try_from((c * alpha + u32::from(w) * (max - alpha)) / max)
+                        .expect("a composite is a sample");
+                }
+                continue;
+            }
+            let prior = [px[0], px[1], px[2]];
+            let a_src = group_alpha(group.a_input, alpha, bits);
+            composite_opaque(px, rgb, a_src, group.blend, bits);
+            if let Some(m) = self.page.group_mask(group, x, y) {
+                blend_back(px, prior, u32::from(m), bits);
+            }
+        }
+    }
+}
+
+/// Per pixel of tile `(tx, ty)` of a `width × height` page, row-major:
+/// its column, row and the offset of its samples in the page's; `None`
+/// off the page.
+#[expect(
+    clippy::cast_possible_wrap,
+    clippy::cast_possible_truncation,
+    reason = "pixel coordinates of a page within the push limit fit i32"
+)]
+fn tile_pixels(
+    (tx, ty): (usize, usize),
+    (width, height): (usize, usize),
+) -> [Option<(i32, i32, usize)>; TILE_PIXELS] {
+    let tile = PAGE_TILE as usize;
+    std::array::from_fn(|i| {
+        let (px, py) = (tx * tile + i % tile, ty * tile + i / tile);
+        (px < width && py < height).then(|| (px as i32, py as i32, (py * width + px) * 3))
+    })
+}
+
+/// The coverage `cov` of pixel `(x, y)` by the table, outline or mask
+/// command `c`, scaled by the command's clip.
+fn clipped_coverage(page: &PageCommands, c: &PageCmd, cov: u8, x: i32, y: i32) -> u8 {
+    match c.clip.checked_sub(1) {
+        None => cov,
+        Some(clip) if c.kind == KIND_MASK => {
+            color::convert::div255(u32::from(cov) * u32::from(page.clip_scale(clip, x, y, u8::MAX)))
+        }
+        Some(clip) => page.clip_scale(clip, x, y, cov),
+    }
+}
+
 /// The pixels of `page`, RGB samples of its depth, row-major without
 /// padding, as the device raster renders them.
 ///
 /// # Errors
 ///
 /// As [`PageCommands::bin`].
-#[expect(
-    clippy::cast_possible_wrap,
-    clippy::cast_possible_truncation,
-    reason = "pixel coordinates of a page within the push limit fit i32"
-)]
 pub fn render_page(page: &PageCommands) -> Result<Vec<u16>, PageCommandsError> {
     let binned = page.bin()?;
     let (width, height) = (page.width() as usize, page.height() as usize);
@@ -175,48 +247,58 @@ pub fn render_page(page: &PageCommands) -> Result<Vec<u16>, PageCommandsError> {
         bits,
     };
     let mut out: Vec<u16> = (0..width * height).flat_map(|_| page.paper()).collect();
-    let tile = PAGE_TILE as usize;
-    // The pixels of a tile on the page, as (index in the tile, x, y,
-    // sample offset).
-    let pixels = |tx: usize, ty: usize| {
-        (0..TILE_PIXELS).filter_map(move |i| {
-            let (px, py) = (tx * tile + i % tile, ty * tile + i / tile);
-            (px < width && py < height).then(|| (i, px as i32, py as i32, (py * width + px) * 3))
-        })
-    };
     for ty in 0..binned.tiles_y as usize {
         for tx in 0..binned.tiles_x as usize {
-            let at = ty * binned.tiles_x as usize + tx;
+            let at = tile_pixels((tx, ty), (width, height));
+            // The tile's pixels on the page, as (index in the tile, x, y,
+            // sample offset).
+            let pixels = || {
+                at.iter()
+                    .enumerate()
+                    .filter_map(|(i, at)| at.map(|(x, y, o)| (i, x, y, o)))
+            };
+            let slot = ty * binned.tiles_x as usize + tx;
             // The open groups and their pixels.
             let mut groups = GroupStack::default();
             // The object being painted, and the tile before its first item.
             let mut open = 0u32;
             let mut prior = Vec::new();
-            for &item in &binned.items[binned.offsets[at] as usize..binned.offsets[at + 1] as usize]
-            {
+            let items =
+                &binned.items[binned.offsets[slot] as usize..binned.offsets[slot + 1] as usize];
+            for &item in items {
                 let c = &page.cmds[item[0] as usize];
-                groups.switch(page, c.group, bits, &mut |group, layer| {
-                    close_group(page, group, layer, pixels(tx, ty), bits, &mut out);
-                });
+                groups.switch(
+                    c.group,
+                    &mut TileOut {
+                        page,
+                        bits,
+                        out: &mut out,
+                        at: &at,
+                    },
+                );
                 if c.object != open {
-                    close_object(page, open, &prior, pixels(tx, ty), bits, &mut out);
+                    close_object(page, open, &prior, pixels(), bits, &mut out);
                     open = c.object;
-                    prior = pixels(tx, ty)
+                    prior = pixels()
                         .map(|(.., o)| [out[o], out[o + 1], out[o + 2]])
                         .collect();
                 }
-                // The pixel `i` of the tile takes `src` at `shape`.
+                // The pixel `i` of the tile, on the page, takes `src` at
+                // `shape`.
                 let mut paint = |i: usize, src: [u32; 3], shape: u32, direct: bool| {
-                    if let Some(layer) = groups.top() {
-                        let a_src = group_alpha(c.a_input, shape, bits);
-                        composite_alpha(&mut layer[i], src, a_src, bits);
+                    let Some((.., o)) = at[i] else {
                         return;
-                    }
-                    let o = ((ty * tile + i / tile) * width + tx * tile + i % tile) * 3;
-                    if direct {
-                        composite_direct(&mut out[o..o + 3], src, shape, bits);
+                    };
+                    let px = &mut out[o..o + 3];
+                    let a_src = group_alpha(c.a_input, shape, bits);
+                    if !groups.is_empty() {
+                        groups.paint(i, src, a_src, c.blend, [px[0], px[1], px[2]], bits);
+                    } else if direct {
+                        composite_direct(px, src, shape, bits);
+                    } else if c.blend == NORMAL {
+                        composite_pipe(px, src, shape, c.a_input, bits);
                     } else {
-                        composite_pipe(&mut out[o..o + 3], src, shape, c.a_input, bits);
+                        composite_opaque(px, src, a_src, c.blend, bits);
                     }
                 };
                 if c.kind == KIND_IMAGE {
@@ -229,59 +311,33 @@ pub fn render_page(page: &PageCommands) -> Result<Vec<u16>, PageCommandsError> {
                 }
                 let src = [c.rg & 0xFFFF, c.rg >> 16, c.b];
                 for (i, &cov) in item_coverage(page, item, tx, ty).iter().enumerate() {
-                    let (px, py) = (tx * tile + i % tile, ty * tile + i / tile);
-                    let (x, y) = (px as i32, py as i32);
-                    let inside = px < width
-                        && py < height
-                        && (c.x0..=c.x1).contains(&x)
-                        && (c.y0..=c.y1).contains(&y);
+                    let Some((x, y, _)) = at[i] else {
+                        continue;
+                    };
+                    let inside = (c.x0..=c.x1).contains(&x) && (c.y0..=c.y1).contains(&y);
                     if !inside || cov == 0 {
                         continue;
                     }
-                    let cov = match c.clip.checked_sub(1) {
-                        None => cov,
-                        Some(clip) if c.kind == KIND_MASK => color::convert::div255(
-                            u32::from(cov) * u32::from(page.clip_scale(clip, x, y, u8::MAX)),
-                        ),
-                        Some(clip) => page.clip_scale(clip, x, y, cov),
-                    };
+                    let cov = clipped_coverage(page, c, cov, x, y);
                     if cov == 0 {
                         continue;
                     }
                     paint(i, src, u32::from(cov) * shape_scale, false);
                 }
             }
-            groups.switch(page, 0, bits, &mut |group, layer| {
-                close_group(page, group, layer, pixels(tx, ty), bits, &mut out);
-            });
-            close_object(page, open, &prior, pixels(tx, ty), bits, &mut out);
+            groups.switch(
+                0,
+                &mut TileOut {
+                    page,
+                    bits,
+                    out: &mut out,
+                    at: &at,
+                },
+            );
+            close_object(page, open, &prior, pixels(), bits, &mut out);
         }
     }
     Ok(out)
-}
-
-/// Composite `layer`, the pixels of a tile painted by the outermost group
-/// `group`, into the tile's pixels `pixels` of `out`, and blend each back
-/// by the group's mask within its rectangle.
-fn close_group(
-    page: &PageCommands,
-    group: &GroupRecord,
-    layer: &Layer,
-    pixels: impl Iterator<Item = (usize, i32, i32, usize)>,
-    bits: u32,
-    out: &mut [u16],
-) {
-    for (i, x, y, o) in pixels {
-        let [r, g, b, a] = layer[i].map(u32::from);
-        if a == 0 {
-            continue;
-        }
-        let prior = [out[o], out[o + 1], out[o + 2]];
-        composite_pipe(&mut out[o..o + 3], [r, g, b], a, group.a_input, bits);
-        if let Some(m) = page.group_mask(group, x, y) {
-            blend_back(&mut out[o..o + 3], prior, u32::from(m), bits);
-        }
-    }
 }
 
 /// Blend the pixel `dst` back toward `prior` by the mask value `m`.

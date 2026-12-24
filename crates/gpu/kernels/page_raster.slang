@@ -129,6 +129,7 @@ struct Cmd {
     uint clip;      // 1 + the word of its clip's record, 0 for none
     uint object;    // 1 + the word of its object's record, 0 for none
     uint group;     // 1 + the word of its group's record, 0 for none
+    uint blend;     // its blend mode (page_blend.slang), 0 for Normal
 };
 
 struct Params {
