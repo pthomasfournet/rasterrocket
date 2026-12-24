@@ -50,6 +50,14 @@ pub const PAGE_GROUP_DEPTH: usize = 4;
 /// Words of a group's record.
 const GROUP_WORDS: usize = 8;
 
+/// The rectangle of no pixel.
+const NO_RECT: PixelBounds = PixelBounds {
+    x0: 1,
+    y0: 0,
+    x1: 0,
+    y1: 0,
+};
+
 /// The soft mask a group composites under: the group's composite is
 /// blended back by `plane`'s values within the inclusive rectangle `rect`.
 #[derive(Clone, Copy, Debug)]
@@ -119,18 +127,7 @@ impl PageCommands {
         index(self.mod_words.len() + GROUP_WORDS).map(drop)?;
         self.mod_words.try_reserve(GROUP_WORDS)?;
         let depth = self.modifiers.group_depth + 1;
-        let (plane, rect) = mask.map_or(
-            (
-                0,
-                PixelBounds {
-                    x0: 1,
-                    y0: 0,
-                    x1: 0,
-                    y1: 0,
-                },
-            ),
-            |m| (m.plane.word + 1, m.rect),
-        );
+        let (plane, rect) = mask.map_or((0, NO_RECT), |m| (m.plane.word + 1, m.rect));
         self.mod_words.extend([
             open.map_or(0, |w| w + 1),
             u32::from(depth),
@@ -153,6 +150,25 @@ impl PageCommands {
         };
         self.modifiers.group = self.group_record(word).parent.checked_sub(1);
         self.modifiers.group_depth -= 1;
+    }
+
+    /// Set the rectangle the mask of the innermost open group applies to;
+    /// `None` leaves its composite unmasked.  Nothing for a group started
+    /// without a mask, and when no group is open.
+    pub fn set_group_mask_rect(&mut self, rect: Option<PixelBounds>) {
+        let Some(word) = self.modifiers.group else {
+            return;
+        };
+        if self.group_record(word).plane == 0 {
+            return;
+        }
+        let rect = rect.unwrap_or(NO_RECT);
+        self.mod_words[word as usize + GROUP_WORDS - 4..][..4].copy_from_slice(&[
+            rect.x0.cast_unsigned(),
+            rect.y0.cast_unsigned(),
+            rect.x1.cast_unsigned(),
+            rect.y1.cast_unsigned(),
+        ]);
     }
 
     /// The number of groups open now.

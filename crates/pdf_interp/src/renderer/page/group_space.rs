@@ -271,7 +271,7 @@ impl<'doc> PageRenderer<'doc> {
     /// How a group of colour space `space` is painted over the current
     /// canvas.  A device space resolves through the default colour spaces
     /// of the resources in effect, the group's own.
-    fn group_target(&mut self, space: Option<GroupSpace>) -> GroupTarget {
+    pub(super) fn group_target(&mut self, space: Option<GroupSpace>) -> GroupTarget {
         let parent = self.canvas_space();
         let space = space.map(|s| self.resolve_group_space(s));
         let target = match space {

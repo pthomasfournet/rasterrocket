@@ -41,7 +41,7 @@ thread_local! {
 
 /// Where a form's operators come from.
 #[derive(Clone, Copy)]
-enum FormContent<'a> {
+pub(super) enum FormContent<'a> {
     /// Parsed from its content, then kept at the key once repeated.
     Stream(FormKey),
     /// Parsed from its content and not kept: a form without a stream of
@@ -379,11 +379,6 @@ impl PageRenderer<'_> {
     /// [`Self::do_form_xobject`], with the form's operators taken from
     /// `source`.
     fn run_form_xobject(&mut self, form: &FormXObject, source: FormContent<'_>) {
-        #[cfg(device_pages)]
-        if self.device_recording() && form.transparency.is_some() {
-            self.refuse_device("transparency group");
-            return;
-        }
         if self.stream.form_depth >= MAX_FORM_DEPTH {
             self.record_form_too_deep(form.resources_id);
             return;
@@ -430,6 +425,38 @@ impl PageRenderer<'_> {
             self.clip_to_user_rect(&bbox, true);
         }
 
+        let parent = (parent_fill_alpha, parent_blend_mode);
+        #[cfg(device_pages)]
+        let recorded = match form.transparency {
+            Some(tg) if self.device_recording() => {
+                self.record_form_group(form, tg, source, parent);
+                true
+            }
+            _ => false,
+        };
+        #[cfg(not(device_pages))]
+        let recorded = false;
+        if !recorded {
+            self.paint_form_group(form, source, parent);
+        }
+
+        // Restore the parent's stream context and graphics state.
+        self.stream = parent_stream;
+        self.gstate.restore();
+        self.trace_close(Some("form end"));
+    }
+
+    /// Execute the content of `form`, in the stream context and graphics
+    /// state already set up for it, from `source`: into an intermediate
+    /// group bitmap composited back at the alpha and under the blend mode
+    /// `parent`, those in effect at the `Do`, when the form is a
+    /// transparency group; directly otherwise.
+    fn paint_form_group(
+        &mut self,
+        form: &FormXObject,
+        source: FormContent<'_>,
+        (parent_fill_alpha, parent_blend_mode): (u8, BlendMode),
+    ) {
         // Transparency group: render into an intermediate bitmap, then
         // composite it back onto the page.  A group bitmap the allocator
         // refuses stops the render, so the form's content executes nothing.
@@ -520,18 +547,13 @@ impl PageRenderer<'_> {
                 None => composite(r),
             });
         }
-
-        // Restore the parent's stream context and graphics state.
-        self.stream = parent_stream;
-        self.gstate.restore();
-        self.trace_close(Some("form end"));
     }
 
     /// Execute the operators of `form` from `source`, in the resources and
     /// graphics state already set up for it; a stream form parsed for the
     /// second time is kept in the page's form memo when its operators fit
     /// there.  A form that is not kept is executed as it is parsed.
-    fn execute_form_content(&mut self, form: &FormXObject, source: FormContent<'_>) {
+    pub(super) fn execute_form_content(&mut self, form: &FormXObject, source: FormContent<'_>) {
         if let FormContent::Kept(ops) = source {
             self.execute_content_stream(ops);
             return;

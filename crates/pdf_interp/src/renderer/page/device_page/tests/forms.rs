@@ -204,7 +204,7 @@ fn forms_the_device_does_not_take_refuse_the_recording() {
         DeviceRecording::Recorded(_) => "",
     };
     assert_eq!(refused(b"/F Do /N Do /E Do /R Do"), "");
-    assert_eq!(refused(b"/G Do"), "transparency group");
+    assert_eq!(refused(b"/G Do"), "");
     // A box under a rotated matrix clips by a path.
     assert_eq!(refused(b"0.8 0.6 -0.6 0.8 30 10 cm /F Do"), "");
     assert_eq!(refused(b"/SM gs 0 0 10 10 re f"), "");

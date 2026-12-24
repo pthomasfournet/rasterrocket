@@ -6,8 +6,9 @@
 //! blends back as one: its paints are recorded as one device object over
 //! the rectangle the CPU blends, the object's region within the clip
 //! rectangle; a paint the CPU leaves unmasked (no region, or a mask of
-//! another size) is recorded unmasked.  The planes are kept alive with
-//! the recording, so no address names two planes.
+//! another size) is recorded unmasked.  An object the CPU would mask
+//! inside a transparency group refuses the recording.  The planes are kept
+//! alive with the recording, so no address names two planes.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,6 +21,10 @@ use super::super::pixel_rect::PixelRect;
 use super::{Recording, command_refusal};
 use crate::renderer::gstate::SoftMaskPlane;
 
+/// The refusal of a soft mask that applies inside a transparency group:
+/// its blend onto a pixel with an alpha is not the device's.
+pub(super) const MASK_IN_GROUP: &str = "soft mask in transparency group";
+
 /// The mask planes a page's recording holds, by the plane each copies.
 #[derive(Default)]
 pub(super) struct HeldPlanes {
@@ -29,7 +34,7 @@ pub(super) struct HeldPlanes {
 
 impl Recording {
     /// The plane copying `mask`, held on first use.
-    fn plane_of(&mut self, mask: &Arc<SoftMaskPlane>) -> Result<PlaneId, &'static str> {
+    pub(super) fn plane_of(&mut self, mask: &Arc<SoftMaskPlane>) -> Result<PlaneId, &'static str> {
         if let Some(&plane) = self.planes.by_plane.get(&Arc::as_ptr(mask)) {
             return Ok(plane);
         }
@@ -69,6 +74,9 @@ impl PageRenderer<'_> {
         let Some(recording) = self.device_page.as_mut() else {
             return;
         };
+        if recording.commands.group_depth() > 0 {
+            return self.refuse_device(MASK_IN_GROUP);
+        }
         let begun = recording.plane_of(mask).and_then(|plane| {
             let bounds = pixel_bounds(rect).ok_or("soft mask range")?;
             recording
@@ -87,7 +95,7 @@ impl PageRenderer<'_> {
 }
 
 /// `rect`'s pixels as inclusive bounds; `None` past the `i32` range.
-fn pixel_bounds(rect: PixelRect) -> Option<PixelBounds> {
+pub(super) fn pixel_bounds(rect: PixelRect) -> Option<PixelBounds> {
     let at = |v: u32| i32::try_from(v).ok();
     Some(PixelBounds {
         x0: at(rect.x0)?,

@@ -14,8 +14,12 @@
 //! An image is appended as an image command sampling the samples the CPU
 //! would sample, through the CPU's sampling tables (see [`images`]).  A
 //! form `XObject` records the paints of its content; one that is a
-//! transparency group refuses the recording, and a soft mask's group
-//! paints its own canvas with the recording set aside.  A path clip is
+//! transparency group records them as a device group (see [`groups`]),
+//! unless it is a knockout group, a gray group, a group of another colour
+//! space than the canvas's, one composited under a blend mode, one nested
+//! past the device's depth or one a soft mask applies inside of, which
+//! refuse the recording.  A soft mask's group paints its own canvas with
+//! the recording set aside.  A path clip is
 //! recorded as the coverage tables of its regions (see [`clips`]), and the
 //! paints of an object under a soft mask as one device object blended back
 //! by the mask's plane (see [`soft_masks`]).
@@ -58,6 +62,7 @@ use soft_masks::HeldPlanes;
 
 mod clips;
 mod glyphs;
+mod groups;
 mod images;
 mod soft_masks;
 

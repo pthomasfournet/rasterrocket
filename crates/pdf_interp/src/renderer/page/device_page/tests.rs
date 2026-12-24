@@ -319,6 +319,7 @@ fn recorded_pages_match_the_cpu_render(backend: Option<&VulkanBackend>, paths: b
 
 mod clips;
 mod forms;
+mod groups;
 mod images;
 mod soft_masks;
 mod text;

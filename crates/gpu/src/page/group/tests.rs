@@ -123,8 +123,28 @@ fn a_fifth_level_and_a_mask_inside_a_group_are_errors() {
 
     page.begin_group(255, Some(mask))
         .expect("a masked group on the page");
-    let record = page.group_record(page.modifiers.group.expect("open"));
+    let open = page.modifiers.group.expect("open");
+    let record = page.group_record(open);
     assert_eq!((record.plane, record.rect), (plane.word + 1, rect));
+    let narrow = PixelBounds { x0: 2, ..rect };
+    let bytes = page.bytes();
+    page.set_group_mask_rect(Some(narrow));
+    assert_eq!(page.group_record(open).rect, narrow);
+    page.set_group_mask_rect(None);
+    let record = page.group_record(open);
+    assert!(record.rect.x1 < record.rect.x0 && record.plane == plane.word + 1);
+    assert_eq!(page.bytes(), bytes);
+    page.end_group();
+    page.set_group_mask_rect(Some(rect));
+    assert_eq!(page.group_record(open), record, "no group is open");
+    page.begin_group(255, None).expect("an unmasked group");
+    let unmasked = page.group_record(page.modifiers.group.expect("open"));
+    page.set_group_mask_rect(Some(rect));
+    assert_eq!(
+        page.group_record(page.modifiers.group.expect("open")),
+        unmasked,
+        "a group without a mask takes no rectangle"
+    );
 }
 
 #[test]
