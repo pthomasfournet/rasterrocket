@@ -422,7 +422,7 @@ The CLI crate forwards each of these feature names to the library.
 
 ### Dependencies
 
-**To build:** a Rust toolchain (1.100 or newer, edition 2024), the platform's C linker
+**To build:** a Rust toolchain (1.101 or newer, edition 2024), the platform's C linker
 (`build-essential` on Debian/Ubuntu, the Xcode Command Line Tools on macOS).
 `--features av1-asm` adds the AV1 decoder's assembly kernels for AVIF comic pages (about six
 times faster; a damaged picture can decode differently per CPU), which on x86 need the `nasm`

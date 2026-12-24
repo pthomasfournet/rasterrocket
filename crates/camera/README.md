@@ -3,7 +3,7 @@
 Cleanup of camera-captured pages, measured on 8-bit grayscale images: page crop,
 perspective rectification, double-page spread splitting and an experimental
 dewarp. It has no dependencies beyond `std`, runs on the calling thread, keeps
-no global state and returns on any input without panicking (MSRV 1.100).
+no global state and returns on any input without panicking (MSRV 1.101).
 
 Three OCR-preparation operations work on scanned pages outside that
 pipeline, in integer arithmetic so their output is identical on every

@@ -442,15 +442,15 @@ jobs:
         run: cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
 
   # ── Minimum supported toolchain ───────────────────────────────────────────
-  # The repository's own crates declare rust-version 1.100, and each vendored
+  # The repository's own crates declare rust-version 1.101, and each vendored
   # fork its upstream's floor or the higher one its changes need; the other
   # jobs build with the latest stable, so this one holds the declared floors.
   msrv:
-    name: Minimum toolchain (Rust 1.100)
+    name: Minimum toolchain (Rust 1.101)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.100
+      - uses: dtolnay/rust-toolchain@1.101
       - name: Install nasm
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends nasm
       - name: Cache Cargo registry

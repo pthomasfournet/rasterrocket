@@ -15,7 +15,7 @@ release). It is not published and changes are not sent upstream.
 - `Cargo.toml`: `rust-version` is 1.88: upstream's 1.85, raised to the floor
   of the read-fonts fork it builds on, so clippy's MSRV-gated lints judge
   upstream's code by about the toolchain it was written for (the
-  repository's own crates declare 1.100); the other workspace-inherited
+  repository's own crates declare 1.101); the other workspace-inherited
   fields and dependencies are resolved to values; `publish = false`;
   `read-fonts` is the fork in `crates/read_fonts` and `font-test-data` the
   registry release `=0.10.1`. `[package.metadata.release] release = false`

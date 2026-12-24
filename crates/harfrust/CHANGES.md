@@ -18,7 +18,7 @@ read-fonts 0.46), and the two are rebased together.
 - `Cargo.toml`: `rust-version` is 1.88: upstream's 1.85, raised to the floor
   of the read-fonts fork it builds on, so clippy's MSRV-gated lints judge
   upstream's code by about the toolchain it was written for (the
-  repository's own crates declare 1.100); the other workspace-inherited
+  repository's own crates declare 1.101); the other workspace-inherited
   fields are resolved to values; `publish = false`; `read-fonts` is the fork
   in `crates/read_fonts`. The benchmarks and the dev-dependencies of
   upstream's test suite and comparison tools are dropped. `[lints] workspace

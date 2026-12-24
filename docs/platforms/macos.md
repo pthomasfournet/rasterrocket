@@ -28,7 +28,7 @@ on one A-series machine only; M-series Macs are untested (see
    xcode-select --install
    ```
 
-2. Install Rust 1.100 or newer, from [rustup.rs](https://rustup.rs). With
+2. Install Rust 1.101 or newer, from [rustup.rs](https://rustup.rs). With
    Homebrew instead, run `brew install rustup`, put
    `/opt/homebrew/opt/rustup/bin` on your `PATH` (Homebrew prints the line
    to add to `~/.zshrc`), and run `rustup default stable`.

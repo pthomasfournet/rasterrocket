@@ -42,7 +42,7 @@ unless the entry says otherwise.
 
 - `Cargo.toml`: `rust-version` is upstream's, 1.85, so clippy's MSRV-gated
   lints judge upstream's code by the toolchain it was written for (the
-  repository's own crates declare 1.100); `publish = false`; the workspace
+  repository's own crates declare 1.101); `publish = false`; the workspace
   declaration (the crate was its own workspace root, with `tools`), the
   `exclude` list and the build profiles are gone, a member's profiles being
   ignored; the library is an `rlib` alone (upstream also builds a

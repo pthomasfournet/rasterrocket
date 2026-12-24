@@ -17,7 +17,7 @@ unless the entry says otherwise.
 
 - `Cargo.toml`: `rust-version` is upstream's, 1.92, so clippy's MSRV-gated
   lints judge upstream's code by the toolchain it was written for (the
-  repository's own crates declare 1.100); the other workspace-inherited
+  repository's own crates declare 1.101); the other workspace-inherited
   fields are resolved to values; `publish = false`; `hayro-ccitt` resolved
   to the local fork in `crates/ccitt`; upstream's workspace lint set is not
   inherited, so the crate is linted with clippy's defaults plus upstream's

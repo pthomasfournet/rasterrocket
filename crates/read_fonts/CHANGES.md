@@ -15,7 +15,7 @@ release). It is not published and changes are not sent upstream.
 - `Cargo.toml`: `rust-version` is 1.88: upstream's 1.85, raised by this
   fork's `slice::as_chunks` reads (below), so clippy's MSRV-gated lints
   judge upstream's code by about the toolchain it was written for (the
-  repository's own crates declare 1.100); the other workspace-inherited
+  repository's own crates declare 1.101); the other workspace-inherited
   fields and dependencies are resolved to values; `publish = false`;
   `font-test-data` is the registry release `=0.10.1` (the test data of the
   upstream base). The benchmarks and their `criterion` / `rand`

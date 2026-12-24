@@ -37,7 +37,7 @@ cd rasterrocket
 cargo build --release -p rasterrocket-cli
 ```
 
-You also need Rust 1.100 or newer, from [rustup.rs](https://rustup.rs). The
+You also need Rust 1.101 or newer, from [rustup.rs](https://rustup.rs). The
 binary is `target/release/rrocket`; it runs on any CPU of the architecture.
 `RUSTFLAGS="-C target-cpu=native"` before the command ties it to the build
 host's CPU instead. `--features av1-asm` adds the assembly

@@ -87,7 +87,7 @@ decoded without a panic. Left out, none of them changing a decoded row:
 
 - `Cargo.toml`: `rust-version` is upstream's, 1.92, so clippy's MSRV-gated
   lints judge upstream's code by the toolchain it was written for (the
-  repository's own crates declare 1.100); the other workspace-inherited
+  repository's own crates declare 1.101); the other workspace-inherited
   fields are resolved to values; `publish = false`; upstream's workspace
   lint set is not inherited (an empty `[lints]` table states it), so the
   crate is linted with clippy's defaults.
