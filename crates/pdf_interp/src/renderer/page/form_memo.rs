@@ -96,21 +96,11 @@ impl FormMemo {
         key: FormKey,
         ops: impl Iterator<Item = Operator<'o>>,
     ) -> Option<Vec<Operator<'static>>> {
-        let left = self.budget - self.bytes;
-        let mut bytes = 0_usize;
-        let mut owned = Vec::new();
-        for op in ops {
-            let op = op.into_owned();
-            bytes = bytes
-                .saturating_add(size_of::<Operator<'static>>())
-                .saturating_add(op.heap_bytes());
-            if bytes > left {
-                let _ = self.oversized.insert(key);
-                return None;
-            }
-            owned.push(op);
+        let collected = crate::content::collect_owned(ops, self.budget - self.bytes);
+        if collected.is_none() {
+            let _ = self.oversized.insert(key);
         }
-        Some(owned)
+        collected.map(|(owned, _)| owned)
     }
 
     /// Keep `form` at `key` when its owned operators fit the budget left,

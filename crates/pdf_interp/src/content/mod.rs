@@ -110,9 +110,42 @@ pub fn parse_with<'a>(
         .collect()
 }
 
+/// The operators `ops` yields, owned, and the bytes they hold (each its
+/// `size_of` and its heap), when those are at most `limit`; `None` once
+/// they exceed it.  Nothing past the limit is collected.
+pub(crate) fn collect_owned<'o>(
+    ops: impl Iterator<Item = Operator<'o>>,
+    limit: usize,
+) -> Option<(Vec<Operator<'static>>, usize)> {
+    let mut bytes = 0_usize;
+    let mut owned = Vec::new();
+    for op in ops {
+        let op = op.into_owned();
+        bytes = bytes
+            .saturating_add(size_of::<Operator<'static>>())
+            .saturating_add(op.heap_bytes());
+        if bytes > limit {
+            return None;
+        }
+        owned.push(op);
+    }
+    Some((owned, bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collect_owned_stops_at_its_limit() {
+        let one = size_of::<Operator<'static>>();
+        let (ops, bytes) = collect_owned(Operators::new(b"n n n"), 3 * one).expect("fits");
+        assert_eq!((ops.len(), bytes), (3, 3 * one));
+        assert!(collect_owned(Operators::new(b"n n n"), 3 * one - 1).is_none());
+        // An operand buffer counts beyond the operator itself.
+        let (_, text) = collect_owned(Operators::new(b"(abc) Tj"), usize::MAX).expect("fits");
+        assert!(text > one);
+    }
 
     /// Operands before the last of a run are dropped as the run is read;
     /// the operator takes the last of them.

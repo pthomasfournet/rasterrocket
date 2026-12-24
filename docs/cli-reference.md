@@ -186,7 +186,8 @@ demand. None of these bounds fails the page; the rest of the page renders:
 | Dashes in one stroke | 2²⁰ | the stroke is drawn solid |
 | `CMap` stream | 16 MiB | the stream is ignored and codes map by identity (warning) |
 | Mappings of one `CMap` | 2¹⁸ | the rest are ignored (warning) |
-| Type 3 `CharProc` | 4 MiB each, 64 MiB per font | the glyph is skipped (warning) |
+| Type 3 `CharProc` | 4 MiB of content each and 64 MiB per font; 16 MiB of parsed operators each and 64 MiB per font | the glyph is skipped (warning) |
+| Parsed operators of one tiling pattern's cell | 64 MiB | the pattern is not painted (warning) |
 | Tint-transform work of one image (`Separation`, `DeviceN` and the other spaces converted colour by colour) | 2²⁸ interpreted operations, and 2³² for the images of a page together | the image converts through a lattice of exact conversions with multilinear interpolation (warning); when no lattice fits what is left, the image is not drawn (warning) |
 | Tokens of one Type 4 (PostScript calculator) function | 100 000; procedures nest to any depth within it | the function is refused |
 | One run of a Type 4 (PostScript calculator) function | 2²⁰ operations, `copy` and `roll` counting each entry they move | the evaluation fails (one warning per function) |

@@ -76,6 +76,23 @@ const MAX_CHARPROC_BYTES: usize = 4 << 20;
 /// inline-image operators.
 const MAX_CHARPROCS_BYTES: usize = 64 << 20;
 
+/// Greatest size of one `CharProc`'s parsed operators.  An operator of two
+/// content bytes holds [`size_of::<Operator>`], so the content limits alone
+/// leave the operators some thirty times larger.
+const MAX_CHARPROC_OPERATOR_BYTES: usize = 16 << 20;
+
+/// Greatest size of the parsed operators of one font's `CharProcs`
+/// together.
+const MAX_CHARPROCS_OPERATOR_BYTES: usize = 64 << 20;
+
+/// What the `CharProcs` of one font may still take.
+struct Budget {
+    /// Decompressed content bytes.
+    content: usize,
+    /// Bytes of parsed operators.
+    operators: usize,
+}
+
 /// Extract [`FontDescriptor`] for a Type 3 font.
 ///
 /// Type 3 fonts have no embedded font program — each glyph is a PDF content
@@ -159,7 +176,8 @@ pub(super) fn resolve_type3_font(
 /// The glyph of each code 0–255 from the `CharProcs` dictionary
 /// `charprocs`: the procedure its glyph name selects.  Each distinct
 /// procedure is parsed once and shared by every code that names it, and
-/// the procedures together decompress to at most [`MAX_CHARPROCS_BYTES`].
+/// the procedures together decompress to at most [`MAX_CHARPROCS_BYTES`]
+/// and parse to at most [`MAX_CHARPROCS_OPERATOR_BYTES`] of operators.
 fn charproc_glyphs(
     doc: &Document,
     charprocs: &Dictionary,
@@ -167,7 +185,10 @@ fn charproc_glyphs(
     base_encoding: BaseEncoding,
 ) -> Vec<Option<Type3Glyph>> {
     let mut by_name: HashMap<&str, Option<Type3Glyph>> = HashMap::new();
-    let mut budget = MAX_CHARPROCS_BYTES;
+    let mut budget = Budget {
+        content: MAX_CHARPROCS_BYTES,
+        operators: MAX_CHARPROCS_OPERATOR_BYTES,
+    };
     let mut glyphs = Vec::with_capacity(256);
     for code in 0..256 {
         let glyph = glyph_name_for_code(differences, base_encoding, code).and_then(|name| {
@@ -186,9 +207,10 @@ fn charproc_glyphs(
 
 /// The procedure of glyph `name`, parsed from the stream `obj` (direct or
 /// indirect); `None`, logged, when it does not decompress or exceeds
-/// [`MAX_CHARPROC_BYTES`] or the font's remaining `budget`, which it
-/// draws down.
-fn charproc(doc: &Document, obj: &Object, name: &str, budget: &mut usize) -> Option<Type3Glyph> {
+/// [`MAX_CHARPROC_BYTES`], parses to more than
+/// [`MAX_CHARPROC_OPERATOR_BYTES`] of operators, or exceeds what is left of
+/// the font's `budget`, which it draws down.
+fn charproc(doc: &Document, obj: &Object, name: &str, budget: &mut Budget) -> Option<Type3Glyph> {
     let content = match obj {
         Object::Stream(s) => s.decompressed_content(),
         Object::Reference(id) => doc
@@ -201,7 +223,7 @@ fn charproc(doc: &Document, obj: &Object, name: &str, budget: &mut usize) -> Opt
     let content = content
         .inspect_err(|e| log::warn!("font/type3: CharProc /{name} does not decompress: {e}"))
         .ok()?;
-    let limit = MAX_CHARPROC_BYTES.min(*budget);
+    let limit = MAX_CHARPROC_BYTES.min(budget.content);
     if content.len() > limit {
         log::warn!(
             "font/type3: CharProc /{name} is {} bytes, over the {limit}-byte limit — skipping it",
@@ -209,13 +231,18 @@ fn charproc(doc: &Document, obj: &Object, name: &str, budget: &mut usize) -> Opt
         );
         return None;
     }
-    *budget -= content.len();
-    Some(Type3Glyph {
-        ops: crate::content::parse(&content)
-            .into_iter()
-            .map(Operator::into_owned)
-            .collect(),
-    })
+    budget.content -= content.len();
+    let limit = MAX_CHARPROC_OPERATOR_BYTES.min(budget.operators);
+    let Some((ops, bytes)) =
+        crate::content::collect_owned(crate::content::Operators::new(&content), limit)
+    else {
+        log::warn!(
+            "font/type3: CharProc /{name} parses to more than {limit} bytes of operators — skipping it"
+        );
+        return None;
+    };
+    budget.operators -= bytes;
+    Some(Type3Glyph { ops: ops.into() })
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -253,6 +280,82 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&a.ops, &b.ops));
         assert!(!a.ops.is_empty());
         assert!(t3.glyph(67).is_none(), "no CharProc of that name");
+    }
+
+    /// A Type 3 font whose codes from 65 name the `CharProc` streams
+    /// `procs`, in order.
+    fn font_of(procs: &[Vec<u8>]) -> super::Type3Data {
+        let objects: Vec<(u32, Vec<u8>)> = procs
+            .iter()
+            .zip(4..)
+            .map(|(content, id)| {
+                let mut object = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+                object.extend_from_slice(content);
+                object.extend_from_slice(b"\nendstream");
+                (id, object)
+            })
+            .collect();
+        let doc = crate::test_helpers::make_doc_with_objects(&objects);
+        let mut charprocs = pdf::Dictionary::new();
+        let mut differences = vec![Object::Integer(65)];
+        for (id, _) in &objects {
+            let name = format!("g{id}").into_bytes();
+            charprocs.set(&name, Object::Reference((*id, 0)));
+            differences.push(Object::Name(name));
+        }
+        let encoding = make_dict(&[(b"Differences", Object::Array(differences))]);
+        let d = make_dict(&[
+            (b"Subtype", Object::Name(b"Type3".to_vec())),
+            (b"CharProcs", Object::Dictionary(charprocs)),
+            (b"Encoding", Object::Dictionary(encoding)),
+        ]);
+        resolve_font(&doc, &d, None).type3.expect("Type 3 data")
+    }
+
+    /// Content of `operators` operators of two bytes each.
+    fn dense(operators: usize) -> Vec<u8> {
+        b"n ".repeat(operators)
+    }
+
+    /// A `CharProc` within the content limit whose operators exceed
+    /// theirs is skipped; its neighbours are kept.
+    #[test]
+    fn a_charproc_of_too_many_operators_is_skipped() {
+        let one = size_of::<crate::content::Operator<'static>>();
+        let over = super::MAX_CHARPROC_OPERATOR_BYTES / one + 1;
+        assert!(
+            over * 2 <= super::MAX_CHARPROC_BYTES,
+            "within the content limit"
+        );
+        let t3 = font_of(&[dense(over), dense(over - 1), dense(3)]);
+        assert!(t3.glyph(65).is_none(), "one operator past the limit");
+        assert_eq!(t3.glyph(66).expect("at the limit").ops.len(), over - 1);
+        assert_eq!(t3.glyph(67).expect("small").ops.len(), 3);
+    }
+
+    /// The operators of a font's `CharProcs` together stay within the
+    /// font's limit: the procedure that would pass it is skipped, a
+    /// smaller one after it is kept.
+    #[test]
+    fn a_fonts_charprocs_share_one_operator_limit() {
+        let one = size_of::<crate::content::Operator<'static>>();
+        // Two operators short of a procedure's limit, so that what the
+        // fitting procedures leave holds the small one.
+        let each = super::MAX_CHARPROC_OPERATOR_BYTES / one - 2;
+        let fit = super::MAX_CHARPROCS_OPERATOR_BYTES / (each * one);
+        let mut procs = vec![dense(each); fit + 1];
+        procs.push(dense(3));
+        let t3 = font_of(&procs);
+        for k in 0..fit {
+            let code = u8::try_from(65 + k).unwrap();
+            assert!(t3.glyph(code).is_some(), "procedure {k} fits");
+        }
+        let past = u8::try_from(65 + fit).unwrap();
+        assert!(t3.glyph(past).is_none(), "past the font's limit");
+        assert!(
+            t3.glyph(past + 1).is_some(),
+            "what is left takes a small one"
+        );
     }
 
     /// The fractional widths of a Type 3 font drawn under a unit

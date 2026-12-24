@@ -37,7 +37,8 @@ use crate::resources::tiling::TilingDescriptor;
 use crate::resources::{ResourceIdentity, ResourceKey, ShadingPattern};
 use crate::separation::{InkSetup, Separator};
 
-/// Host bytes of meshes and cell rasters the memo holds at most.  An entry
+/// Host bytes of meshes, cell contents and cell rasters the memo holds at
+/// most, and of one cell's parsed operators.  An entry
 /// that would exceed it is used without being kept.
 const BUDGET_BYTES: usize = 64 << 20;
 
@@ -144,6 +145,8 @@ impl RasterKey {
 pub(super) struct TilingCell {
     pub(super) desc: TilingDescriptor,
     pub(super) ops: Vec<Operator<'static>>,
+    /// Host bytes of the content and its operators.
+    bytes: usize,
     /// The rendering intents the content marks under (see
     /// [`crate::PageDiagnostics::content_intents`]), once it has run.
     pub(super) intents: Cell<Option<crate::IntentSet>>,
@@ -187,7 +190,7 @@ pub(super) struct PatternMemo {
     budget: Budget,
 }
 
-/// Host bytes held by the kept meshes and rasters, against a limit.
+/// Host bytes held by the kept meshes, cells and rasters, against a limit.
 struct Budget {
     used: usize,
     limit: usize,
@@ -298,7 +301,8 @@ impl PatternMemo {
     /// The descriptor and content of tiling pattern `id` used under the
     /// resources `context` identifies, kept or from `resolve`.  A pattern
     /// with resources of its own, or one that does not resolve, is kept
-    /// for every context.
+    /// for every context; a cell whose bytes do not fit the budget is
+    /// returned without being kept.
     pub(super) fn cell(
         &mut self,
         id: ObjectId,
@@ -313,9 +317,11 @@ impl PatternMemo {
         }
         let cell = resolve();
         let inherits = cell.as_ref().is_some_and(|c| !c.desc.has_own_resources);
-        let _ = self
-            .cells
-            .insert((id, inherits.then_some(context)), cell.clone());
+        if self.budget.reserve(cell.as_ref().map_or(0, |c| c.bytes)) {
+            let _ = self
+                .cells
+                .insert((id, inherits.then_some(context)), cell.clone());
+        }
         cell
     }
 
@@ -514,16 +520,22 @@ impl PageRenderer<'_> {
                     self.stream.resources.inherited()
                 };
                 let components = |name: &[u8]| cell_resources.inline_image_components(name);
-                let ops = crate::content::parse_with(&desc.content, Some(&components))
-                    .into_iter()
-                    .map(Operator::into_owned)
-                    .collect();
-                Rc::new(TilingCell {
+                let operators = crate::content::Operators::new(&desc.content)
+                    .with_inline_components(Some(&components));
+                let Some((ops, bytes)) = crate::content::collect_owned(operators, BUDGET_BYTES) else {
+                    log::warn!(
+                        "rasterrocket-interp: Pattern /{} parses to more than {BUDGET_BYTES} bytes of operators — skipping",
+                        String::from_utf8_lossy(name)
+                    );
+                    return None;
+                };
+                Some(Rc::new(TilingCell {
+                    bytes: bytes.saturating_add(desc.content.len()),
                     desc,
                     ops,
                     intents: Cell::new(None),
-                })
-            })
+                }))
+            })?
         })
     }
 
@@ -671,6 +683,64 @@ mod tests {
         assert_eq!(image_len(&renderer), 1);
         renderer.stream.resources = page.with_resources((0, 0), rgb.as_dict().unwrap());
         assert_eq!(image_len(&renderer), 3);
+    }
+
+    /// A page renderer over a document whose pattern `P` (object 5) has
+    /// the content `cell`.
+    fn with_cell(cell: &[u8], run: impl FnOnce(&mut PageRenderer<'_>)) {
+        let mut pattern = format!(
+            "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] \
+             /XStep 1 /YStep 1 /Resources << >> /Length {} >>\nstream\n",
+            cell.len()
+        )
+        .into_bytes();
+        pattern.extend_from_slice(cell);
+        pattern.extend_from_slice(b"\nendstream");
+        let doc = crate::test_helpers::make_doc_with_objects(&[
+            (4, b"<< /Type /Page >>".to_vec()),
+            (5, pattern),
+        ]);
+        let resources = pdf::parse_object(b"<< /Pattern << /P 5 0 R >> >>", &mut 0).unwrap();
+        let mut renderer = PageRenderer::new(1, 1, &doc, (4, 0));
+        let page = renderer.stream.resources.inherited();
+        renderer.stream.resources = page.with_resources((10, 0), resources.as_dict().unwrap());
+        run(&mut renderer);
+    }
+
+    /// A cell is kept while its content and operators fit the budget, and
+    /// parsed again at each use once they do not.
+    #[test]
+    fn a_cell_over_the_budget_is_not_kept() {
+        with_cell(b"0 0 1 1 re f", |renderer| {
+            let cell = |r: &PageRenderer<'_>| r.memo_tiling_cell(b"P").expect("cell");
+            let kept = cell(renderer);
+            assert!(kept.bytes > kept.desc.content.len());
+            assert!(Rc::ptr_eq(&kept, &cell(renderer)), "kept");
+            let used = renderer.page.memos.pattern.borrow().budget.used;
+            assert_eq!(used, kept.bytes);
+        });
+        with_cell(b"0 0 1 1 re f", |renderer| {
+            renderer.page.memos.pattern.borrow_mut().budget.limit = 0;
+            let cell = |r: &PageRenderer<'_>| r.memo_tiling_cell(b"P").expect("cell");
+            assert!(
+                !Rc::ptr_eq(&cell(renderer), &cell(renderer)),
+                "parsed twice"
+            );
+            assert_eq!(renderer.page.memos.pattern.borrow().budget.used, 0);
+        });
+    }
+
+    /// A cell whose operators exceed the limit does not resolve.
+    #[test]
+    fn a_cell_of_too_many_operators_does_not_resolve() {
+        let over = BUDGET_BYTES / size_of::<Operator<'static>>() + 1;
+        with_cell(&b"n ".repeat(over), |renderer| {
+            assert!(renderer.memo_tiling_cell(b"P").is_none());
+        });
+        with_cell(&b"n ".repeat(over - 1), |renderer| {
+            let cell = renderer.memo_tiling_cell(b"P").expect("at the limit");
+            assert_eq!(cell.ops.len(), over - 1);
+        });
     }
 
     #[test]
