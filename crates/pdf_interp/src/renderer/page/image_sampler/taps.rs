@@ -89,12 +89,17 @@ fn vertical_blend<S: Sample, const N: usize>(
     bottom: &[S::Wide; N],
     wy: u32,
 ) -> [S; N] {
+    std::array::from_fn(|ch| vertical_sample(top[ch], bottom[ch], wy))
+}
+
+/// One channel of [`vertical_blend`].
+#[expect(clippy::inline_always, reason = "inlined into the vector tier")]
+#[inline(always)]
+fn vertical_sample<S: Sample>(top: S::Wide, bottom: S::Wide, wy: u32) -> S {
     let w = <S::Wide as Wide>::of;
     let one = 1 << WEIGHT_BITS;
-    std::array::from_fn(|ch| {
-        let sum = top[ch] * w(one - wy) + bottom[ch] * w(wy);
-        S::from_wide((sum + w(1 << (2 * WEIGHT_BITS - 1))) >> (2 * WEIGHT_BITS))
-    })
+    let sum = top * w(one - wy) + bottom * w(wy);
+    S::from_wide((sum + w(1 << (2 * WEIGHT_BITS - 1))) >> (2 * WEIGHT_BITS))
 }
 
 /// The taps of one axis: the two samples and the weight of the second.
@@ -245,6 +250,12 @@ impl<'a, const N: usize, S: Sample> BlendedRows<'a, N, S> {
 /// The vertical blend of the horizontally blended rows `top` and
 /// `bottom`, `bottom` weighted `wy`, into `out`; with `alpha`, only at the
 /// columns whose alpha is not 0.  A kernel of the host's vector tier.
+///
+/// The blend of a channel reads that channel alone, so without `alpha` the
+/// three rows are walked as flat runs of samples, with no channel to
+/// deinterleave: whole vectors of sums are loaded, blended and narrowed to
+/// samples.  A sum before the shift reaches `MAX · 2^(2·WEIGHT_BITS)`, 24
+/// bits for an 8-bit sample, so the lanes are those of [`Sample::Wide`].
 struct VerticalRow<'a, const N: usize, S: Sample, A> {
     out: &'a mut [[S; N]],
     top: &'a [[S::Wide; N]],
@@ -258,14 +269,16 @@ impl<const N: usize, S: Sample, A: Sample> raster::Kernel for VerticalRow<'_, N,
     #[expect(clippy::inline_always, reason = "inlined into the vector tier")]
     #[inline(always)]
     fn run(self) {
-        let rows = self.out.iter_mut().zip(self.top).zip(self.bottom);
         match self.alpha {
             None => {
-                for ((o, t), b) in rows {
-                    *o = vertical_blend(t, b, self.wy);
+                let out = self.out.as_flattened_mut();
+                let (top, bottom) = (self.top.as_flattened(), self.bottom.as_flattened());
+                for ((o, &t), &b) in out.iter_mut().zip(top).zip(bottom) {
+                    *o = vertical_sample(t, b, self.wy);
                 }
             }
             Some(alpha) => {
+                let rows = self.out.iter_mut().zip(self.top).zip(self.bottom);
                 for (((o, t), b), &a) in rows.zip(alpha) {
                     if a != A::ZERO {
                         *o = vertical_blend(t, b, self.wy);
@@ -503,6 +516,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The vertical row kernel equals [`vertical_blend`] of each column, at
+    /// one and three channels and both depths, over random rows of every
+    /// length across four vectors and every weight; under an alpha it
+    /// writes the columns whose alpha is not 0 and no other.
+    #[test]
+    fn vertical_rows_equal_per_pixel_blends() {
+        fn check<S: Sample, const N: usize>(seed: &mut u32) {
+            let mut next = || {
+                *seed ^= *seed << 13;
+                *seed ^= *seed >> 17;
+                *seed ^= *seed << 5;
+                *seed
+            };
+            // A horizontal blend is at most the largest sample times
+            // `1 << WEIGHT_BITS`.
+            let limit = (1u64 << (S::BITS + WEIGHT_BITS)) - (1 << WEIGHT_BITS) + 1;
+            for n in 0..=70_usize {
+                let mut row = || -> Vec<[S::Wide; N]> {
+                    (0..n)
+                        .map(|_| {
+                            std::array::from_fn(|_| {
+                                <S::Wide as Wide>::of_u64(u64::from(next()) % limit)
+                            })
+                        })
+                        .collect()
+                };
+                let (top, bottom) = (row(), row());
+                let alpha: Vec<u8> = (0..n).map(|i| u8::from(i % 3 != 1)).collect();
+                for wy in (0..1 << WEIGHT_BITS).step_by(if n < 40 { 1 } else { 17 }) {
+                    let want: Vec<[S; N]> = top
+                        .iter()
+                        .zip(&bottom)
+                        .map(|(t, b)| vertical_blend(t, b, wy))
+                        .collect();
+                    let mut out = vec![[S::ZERO; N]; n];
+                    raster::vectorised(VerticalRow::<N, S, u8> {
+                        out: &mut out,
+                        top: &top,
+                        bottom: &bottom,
+                        wy,
+                        alpha: None,
+                    });
+                    assert_eq!(out, want, "{n} columns, weight {wy}");
+                    let mut out = vec![[S::MAX; N]; n];
+                    raster::vectorised(VerticalRow {
+                        out: &mut out,
+                        top: &top,
+                        bottom: &bottom,
+                        wy,
+                        alpha: Some(&alpha[..]),
+                    });
+                    for ((o, w), &a) in out.iter().zip(&want).zip(&alpha) {
+                        assert_eq!(*o, if a == 0 { [S::MAX; N] } else { *w });
+                    }
+                }
+            }
+        }
+        let mut seed = 0x2545_f491_u32;
+        check::<u8, 1>(&mut seed);
+        check::<u8, 3>(&mut seed);
+        check::<u16, 1>(&mut seed);
+        check::<u16, 3>(&mut seed);
     }
 
     /// Every sample [`BlendedRows`] produces equals [`Taps::blend_px`] of
