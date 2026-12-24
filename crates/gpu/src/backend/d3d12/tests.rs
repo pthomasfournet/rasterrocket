@@ -28,14 +28,27 @@ fn test_backend_with_int64() -> Option<D3d12Backend> {
 #[test]
 fn d3d12_floor_div_matches_the_host_model() {
     use crate::backend::kernel_status::{FLOOR_DIV_STEPS, floor_div_cases};
+    use crate::page::path::floor_div;
     let Some(b) = test_backend_with_int64() else {
         return;
     };
-    let cases = floor_div_cases(&mut crate::page::test_support::Rng(0x5eed));
-    let (q, fault) = b.floor_div_probe(&cases, FLOOR_DIV_STEPS).unwrap();
+    let mut cases = floor_div_cases(&mut crate::page::test_support::Rng(0x5eed));
+    let (mut q, mut fault) = b.floor_div_probe(&cases, FLOOR_DIV_STEPS).unwrap();
+    if let Some(operands) = fault {
+        // WARP 10.0.26100.9818 converts a float of magnitude 2^31 or more
+        // to a 64-bit integer wrongly in odd lanes, so a quotient that
+        // large can exhaust the correction steps there, which the kernel
+        // reports.  The raster divides coordinates below 2^30, whose
+        // quotients are below 2^31: those hold on every device.
+        assert!(b.is_warp(), "{operands:?} faulted on a hardware adapter");
+        eprintln!("quotients from 2^31 fault on this WARP ({operands:?}); checking those below");
+        cases.retain(|&(a, d)| floor_div(a, d).unsigned_abs() < 1 << 31);
+        (q, fault) = b.floor_div_probe(&cases, FLOOR_DIV_STEPS).unwrap();
+    }
     assert_eq!(fault, None);
+    assert!(cases.len() > 32_768, "{} cases", cases.len());
     for (&(a, d), q) in cases.iter().zip(q) {
-        assert_eq!(q, crate::page::path::floor_div(a, d), "{a} / {d}");
+        assert_eq!(q, floor_div(a, d), "{a} / {d}");
     }
 }
 
