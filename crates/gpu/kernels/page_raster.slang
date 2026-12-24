@@ -19,7 +19,8 @@
 //                 each; from images_base on, the image commands'
 //                 records and sampling tables (page_image.slang); from
 //                 mods_base on, the records of clips, mask planes and
-//                 objects (page_modifiers.slang).  The
+//                 objects (page_modifiers.slang) and of transparency
+//                 groups (page_groups.slang).  The
 //                 pixels x0..x1 (inclusive) of a span are
 //                 covered fully when offset is -1, else by byte offset +
 //                 (x - x0).
@@ -62,7 +63,10 @@
 // which lie on the page and inside the command's clip rectangle.  A
 // clipped command's coverage is scaled by its clip, and the commands of an
 // object painted under a soft mask are blended back by its mask once the
-// object's last item in the tile has painted (page_modifiers.slang).
+// object's last item in the tile has painted (page_modifiers.slang).  The
+// commands of a transparency group paint a pixel of the group's own, with
+// an alpha, which composites into the pixel below it once the group's
+// last item in the tile has painted (page_groups.slang).
 //
 // A table command's coverage of a pixel is read from its table: the span
 // of the pixel's row holding it, found by binary search.
@@ -93,7 +97,7 @@
 //
 // With M = 2^bits - 1, the coverage byte becomes the shape cov * M / 255
 // (exact: cov at 8 bits, 257 * cov at 16), and the command composites over
-// the opaque pixel as the CPU's AA pipe does at that depth:
+// the page's opaque pixel as the CPU's AA pipe does at that depth:
 //   a = div_max(a_input * shape),
 //   c = div_max((M - a) * c_dst + a * c_src),
 // a_input, c_src and c_dst being samples of the page's depth.  Every
@@ -233,6 +237,8 @@ void composite(Cmd c, uint cov, inout uint r, inout uint g, inout uint b)
     g = div_max(inv * g + a * (c.rg >> 16), bits);
     b = div_max(inv * b + a * c.b, bits);
 }
+
+#include "page_groups.slang"
 
 #ifdef PAGE_PATHS
 
@@ -598,6 +604,8 @@ void raster(uint3 lid, uint3 wid)
     uint pr = r;
     uint pg = g;
     uint pb = b;
+    // The open transparency groups and their pixels.
+    Groups gs = no_groups();
 #ifdef PAGE_PATHS
     uint li = lid.y * TILE + lid.x;
     for (uint k0 = begin; k0 < end; k0 += BATCH) {
@@ -613,11 +621,12 @@ void raster(uint3 lid, uint3 wid)
         for (uint s = 0; s < n; s++) {
             uint4 item = load_item(k0 + s);
             Cmd c = cmds[item.x];
+            switch_group(c.group, x, y, gs, r, g, b);
             switch_object(c.object, x, y, open, pr, pg, pb, r, g, b);
             bool inside = on_page && x >= c.x0 && x <= c.x1 && y >= c.y0 && y <= c.y1;
             if (!inside) continue;
             if (c.kind == KIND_IMAGE) {
-                image_paint(c, x, y, r, g, b);
+                paint_image(c, x, y, gs, r, g, b);
                 continue;
             }
             uint cov = c.kind == KIND_PATH ? path_coverage(c, item, s, lid.x, lid.y)
@@ -625,26 +634,28 @@ void raster(uint3 lid, uint3 wid)
             if (cov == 0) continue;
             cov = clipped_coverage(c, cov, x, y);
             if (cov == 0) continue;
-            composite(c, cov, r, g, b);
+            paint_solid(c, cov, gs, r, g, b);
         }
     }
 #else
     for (uint k = begin; k < end; k++) {
         Cmd c = cmds[tile_items[k * 4]];
+        switch_group(c.group, x, y, gs, r, g, b);
         switch_object(c.object, x, y, open, pr, pg, pb, r, g, b);
         bool inside = on_page && x >= c.x0 && x <= c.x1 && y >= c.y0 && y <= c.y1;
         if (!inside) continue;
         if (c.kind == KIND_IMAGE) {
-            image_paint(c, x, y, r, g, b);
+            paint_image(c, x, y, gs, r, g, b);
             continue;
         }
         uint cov = flat_coverage(c, x, y);
         if (cov == 0) continue;
         cov = clipped_coverage(c, cov, x, y);
         if (cov == 0) continue;
-        composite(c, cov, r, g, b);
+        paint_solid(c, cov, gs, r, g, b);
     }
 #endif
+    close_groups(gs, x, y, r, g, b);
     switch_object(0, x, y, open, pr, pg, pb, r, g, b);
 
     uint here = lid.y * TILE + lid.x;

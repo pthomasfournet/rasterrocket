@@ -29,7 +29,8 @@
 // by the clip's scaling s of 255 as div_max(shape * s * M / 255); 0 leaves
 // the pixel unchanged.  The direct composite writes the colour at shape M
 // and (c s + d (M - s)) / M, truncated, otherwise; the pipe composite is
-// composite_shape.
+// composite_shape.  Inside a transparency group the colour and shape
+// (image_source) composite into the group's pixel (page_groups.slang).
 
 static const uint KIND_IMAGE = 3;
 static const uint SAMPLER_WORDS = 10;
@@ -156,17 +157,23 @@ void composite_shape(Cmd c, uint s, uint cr, uint cg, uint cb, inout uint r, ino
     b = div_max(inv * b + a * cb, bits);
 }
 
-// Paint pixel (x, y), inside its bounds, by the image command c.
-void image_paint(Cmd c, int x, int y, inout uint r, inout uint g, inout uint b)
+// The colour (cr, cg, cb) and the shape, the clip's scaling applied, the
+// image command c paints pixel (x, y), inside its bounds, with; false
+// where it paints nothing.
+bool image_source(Cmd c, int x, int y, out uint shape, out uint cr, out uint cg, out uint cb)
 {
+    shape = 0;
+    cr = 0;
+    cg = 0;
+    cb = 0;
     uint max_sample = (1u << pc.bits) - 1;
     uint s = c.row_base;
     uint m = s + SAMPLER_WORDS;
     Taps t;
-    if (!sampler_taps(s, x, y, false, t)) return;
+    if (!sampler_taps(s, x, y, false, t)) return false;
     uint layout = c.flags & 3u;
     uint mask = (c.flags >> 4) & 3u;
-    uint shape = max_sample;
+    shape = max_sample;
     if (layout == LAYOUT_STENCIL) {
         shape = max_sample - blend_sample(s, t, 0, 1);
     } else if (mask == MASK_TAPS) {
@@ -176,12 +183,11 @@ void image_paint(Cmd c, int x, int y, inout uint r, inout uint g, inout uint b)
         sampler_taps(m, x, y, true, tm);
         shape = blend_sample(m, tm, 0, 1);
     }
-    if (shape == 0) return;
+    if (shape == 0) return false;
     if (c.clip != 0) {
         shape = div_max(shape * (clip_scale(c.clip - 1, x, y, 255u) * (max_sample / 255)), pc.bits);
-        if (shape == 0) return;
+        if (shape == 0) return false;
     }
-    uint cr, cg, cb;
     if (layout == LAYOUT_RGB) {
         cr = blend_sample(s, t, 0, 3);
         cg = blend_sample(s, t, 1, 3);
@@ -195,6 +201,16 @@ void image_paint(Cmd c, int x, int y, inout uint r, inout uint g, inout uint b)
         cg = cr;
         cb = cr;
     }
+    return true;
+}
+
+// Paint pixel (x, y), inside its bounds, by the image command c over the
+// page pixel (r, g, b).
+void image_paint(Cmd c, int x, int y, inout uint r, inout uint g, inout uint b)
+{
+    uint max_sample = (1u << pc.bits) - 1;
+    uint shape, cr, cg, cb;
+    if (!image_source(c, x, y, shape, cr, cg, cb)) return;
     if ((c.flags & IMAGE_DIRECT) == 0) {
         composite_shape(c, shape, cr, cg, cb, r, g, b);
     } else if (shape == max_sample) {

@@ -62,7 +62,7 @@ fn render_in_bands<B: PageDevice>(
 /// `page` renders identically whole and in bands of one, two and three
 /// tile rows, each band count the page's rows over the band's, and equal
 /// to the host model.
-fn assert_bands_match<B: PageDevice>(backend: &B, page: &PageCommands, what: &str) {
+pub(super) fn assert_bands_match<B: PageDevice>(backend: &B, page: &PageCommands, what: &str) {
     let want = render_page(page).expect("host model");
     let (whole, bands) = render_in_bands(backend, page, 0);
     assert_eq!(

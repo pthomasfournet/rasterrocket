@@ -3,9 +3,15 @@
 use color::SampleDepth;
 
 use super::{
-    AreaPath, ClipId, ClipRegionId, CoverageRows, GroupMask, ImageDraw, ImageLayout, ImageMask,
-    MaskBits, PAGE_TILE, PageCmd, PageCommands, PageCommandsError, PixelBounds, PlaneId,
-    PlaneValues, SampleMap, Samples, SamplesId,
+    AreaPath, ClipId, ClipRegionId, CoverageRows, ImageDraw, ImageLayout, ImageMask, MaskBits,
+    PAGE_TILE, PageCmd, PageCommands, PixelBounds, PlaneId, PlaneValues, SampleMap, Samples,
+    SamplesId,
+};
+
+mod groups;
+pub(crate) use groups::{
+    Scene, alpha_division_sweep, groups_over_tiles, groups_over_tiles_scene, push_random_grouped,
+    push_scene,
 };
 
 /// `SplitMix64`.
@@ -544,61 +550,6 @@ pub(crate) fn push_random_modified(rng: &mut Rng, page: &mut PageCommands, n: us
     page.end_object();
 }
 
-/// Push `n` random steps onto `page`: those of [`push_random_modified`],
-/// and transparency groups begun, nested and ended at random alphas, one
-/// in three of those begun on the page under a mask; no object begins
-/// inside a group and no group inside an object.
-pub(crate) fn push_random_grouped(rng: &mut Rng, page: &mut PageCommands, n: usize, tables: bool) {
-    let (width, height) = (page.width(), page.height());
-    let max = page.depth().max_sample();
-    let inputs = step_inputs(rng, page);
-    for _ in 0..n {
-        let alpha =
-            [max, max, max / 2 + 1, 1, rng.sample(max)][usize::try_from(rng.below(5)).unwrap()];
-        let rgb = [0; 3].map(|_| rng.sample(max));
-        match rng.below(14) {
-            1 if page.group_depth() > 0 => {}
-            10 | 11 => {
-                page.end_object();
-                let a_input = [0, 1, max / 2 + 1, max, rng.sample(max)]
-                    [usize::try_from(rng.below(5)).unwrap()];
-                let mask = (page.group_depth() == 0 && rng.below(3) == 0).then(|| GroupMask {
-                    plane: inputs.planes[usize::try_from(rng.below(2)).unwrap()],
-                    rect: random_bounds(rng, width, height),
-                });
-                match page.begin_group(a_input, mask) {
-                    Ok(()) | Err(PageCommandsError::GroupDepth) => {}
-                    Err(e) => panic!("begin group: {e}"),
-                }
-            }
-            12 | 13 => page.end_group(),
-            choice => random_step(rng, page, &inputs, (rgb, alpha), choice, tables),
-        }
-    }
-    page.end_object();
-    while page.group_depth() > 0 {
-        page.end_group();
-    }
-}
-
-/// A step of a scene the CPU paints on bitmaps and a page holds as
-/// commands.
-pub(crate) enum Scene {
-    /// The antialiased fill of a path, even-odd or non-zero, in a colour
-    /// at an alpha.
-    Fill(raster::Path, bool, [u16; 3], u16),
-    /// Opaque runs over the columns `cols` of the rows `rows`, inclusive.
-    Runs {
-        rows: (i32, i32),
-        cols: (i32, i32),
-        rgb: [u16; 3],
-    },
-    /// An opaque outline covering every pixel of the page.
-    Square([u16; 3]),
-    /// A transparency group composited at an alpha.
-    Group(u16, Vec<Self>),
-}
-
 /// Push the opaque outline of the whole page in `rgb`.
 pub(crate) fn push_page_square(page: &mut PageCommands, rgb: [u16; 3]) {
     let (width, height) = (i64::from(page.width()), i64::from(page.height()));
@@ -622,88 +573,6 @@ pub(crate) fn push_page_square(page: &mut PageCommands, rgb: [u16; 3]) {
     };
     page.push_area_path(&area, rgb, page.depth().max_sample())
         .expect("square");
-}
-
-/// Push `scene` onto `page`, its fills as outlines, or as tables when
-/// `tables`.
-pub(crate) fn push_scene(page: &mut PageCommands, scene: &[Scene], tables: bool) {
-    let rect = raster::Clip::new(
-        0.0,
-        0.0,
-        f64::from(page.width()),
-        f64::from(page.height()),
-        true,
-    );
-    for step in scene {
-        match step {
-            Scene::Fill(path, even_odd, rgb, alpha) => {
-                push_fill(page, (path, *even_odd), &rect, (*rgb, *alpha), tables);
-            }
-            Scene::Runs { rows, cols, rgb } => {
-                let mut runs: Vec<_> = (rows.0..=rows.1).map(|y| (y, cols.0, cols.1)).collect();
-                page.push_opaque_runs(&mut runs, *rgb).expect("runs");
-            }
-            Scene::Square(rgb) => push_page_square(page, *rgb),
-            Scene::Group(alpha, inner) => {
-                page.begin_group(*alpha, None).expect("begin group");
-                push_scene(page, inner, tables);
-                page.end_group();
-            }
-        }
-    }
-}
-
-/// The paper and the scene of [`groups_over_tiles`].
-pub(crate) fn groups_over_tiles_scene(depth: SampleDepth) -> ([u16; 3], Vec<Scene>) {
-    let max = depth.max_sample();
-    let scale = |v: u16| v * (max / 255);
-    let tile = PAGE_TILE.cast_signed();
-    let rows = (0, 2 * tile - 1);
-    let runs = |rows: (i32, i32), cols: (i32, i32), rgb: [u16; 3]| Scene::Runs {
-        rows,
-        cols,
-        rgb: rgb.map(scale),
-    };
-    let scene = vec![
-        runs(rows, (4, 3 * tile - 5), [10, 20, 30]),
-        Scene::Group(
-            max / 2 + 1,
-            vec![
-                runs(rows, (0, tile - 1), [255, 0, 0]),
-                Scene::Group(
-                    max / 3,
-                    vec![
-                        runs((2, tile + 3), (tile, 2 * tile - 1), [0, 255, 0]),
-                        Scene::Square([0, 0, 255].map(scale)),
-                    ],
-                ),
-                runs((5, 20), (2 * tile, 3 * tile - 1), [90, 80, 70]),
-            ],
-        ),
-        Scene::Group(
-            max,
-            vec![runs(
-                (tile - 2, tile + 1),
-                (tile + 3, 3 * tile - 2),
-                [7, 99, 201],
-            )],
-        ),
-        runs((3, 3), (tile, 2 * tile - 1), [1, 2, 3]),
-    ];
-    ([200, 100, 50].map(scale), scene)
-}
-
-/// A page of three by two tiles, its samples of `depth`: an opaque stripe
-/// over every tile; a group at half alpha of runs in the left tiles only,
-/// a nested group at a third alpha (runs in the middle tiles only, where
-/// its parent has no item, then an opaque square covering every tile) and
-/// runs in the right tiles only; a sibling group directly after it; then
-/// runs in the middle tiles only, after both.
-pub(crate) fn groups_over_tiles(depth: SampleDepth) -> PageCommands {
-    let (paper, scene) = groups_over_tiles_scene(depth);
-    let mut page = PageCommands::new(3 * PAGE_TILE, 2 * PAGE_TILE, depth, paper);
-    push_scene(&mut page, &scene, false);
-    page
 }
 
 /// A bitmap of `paper`.

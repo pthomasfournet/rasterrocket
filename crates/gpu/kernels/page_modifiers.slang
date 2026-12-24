@@ -1,6 +1,6 @@
 // Clips and soft-masked objects of the page raster, included by
 // page_raster.slang.  Their records are words of the table from word
-// pc.mods_base on:
+// pc.mods_base on (a transparency group's: page_groups.slang):
 //   clip region  y_min, n_rows, row_base: a coverage table, its rows in
 //                row_starts as a table command's;
 //   clip         n, then the words of its n regions, newest first;
@@ -61,23 +61,32 @@ uint plane_value(uint w, int x, int y)
     return coverage_byte(at + i);
 }
 
-// Blend pixel (x, y) back toward (pr, pg, pb) by the mask of the object
-// whose record is word w.
-void close_object(uint w, int x, int y, uint pr, uint pg, uint pb, inout uint r, inout uint g,
-                  inout uint b)
+// Blend pixel (x, y) back toward (pr, pg, pb) by the mask plane whose
+// record is word plane, inside the inclusive rectangle x0, y0, x1, y1 held
+// from word rect on.
+void mask_blend(uint plane, uint rect, int x, int y, uint pr, uint pg, uint pb, inout uint r,
+                inout uint g, inout uint b)
 {
-    if (x < int(mod_word(w + 1)) || x > int(mod_word(w + 3)) || y < int(mod_word(w + 2))
-        || y > int(mod_word(w + 4))) {
+    if (x < int(mod_word(rect)) || x > int(mod_word(rect + 2)) || y < int(mod_word(rect + 1))
+        || y > int(mod_word(rect + 3))) {
         return;
     }
     uint bits = pc.bits;
     uint max_sample = (1u << bits) - 1;
-    uint m = plane_value(mod_word(w), x, y);
+    uint m = plane_value(plane, x, y);
     if (m == max_sample) return;
     uint im = max_sample - m;
     r = div_max(r * m + pr * im, bits);
     g = div_max(g * m + pg * im, bits);
     b = div_max(b * m + pb * im, bits);
+}
+
+// Blend pixel (x, y) back toward (pr, pg, pb) by the mask of the object
+// whose record is word w.
+void close_object(uint w, int x, int y, uint pr, uint pg, uint pb, inout uint r, inout uint g,
+                  inout uint b)
+{
+    mask_blend(mod_word(w), w + 1, x, y, pr, pg, pb, r, g, b);
 }
 
 // Before an item of object `object` (1 + its record's word, 0 for none):
