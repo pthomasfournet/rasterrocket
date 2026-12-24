@@ -21,6 +21,8 @@ mod cups;
 #[cfg(any(windows, test))]
 pub(crate) mod gdi;
 pub(crate) mod pdf_doc;
+#[cfg(any(windows, test))]
+mod ticket;
 #[cfg(windows)]
 mod windows;
 
