@@ -1195,19 +1195,21 @@ mod tests {
         }
     }
 
-    /// Every test stream declined for a marker or structure the library's
+    /// Every kind of decline for a marker or structure the library's
     /// parser refuses or fails on (the variants of [`Decline`] from
-    /// [`Decline::SopMarkers`] on) fails on the device, or decodes to
-    /// samples other than the CPU's: no such decline gives up a device
-    /// decode equal to the CPU's.  The outcome of each is printed with its
+    /// [`Decline::SopMarkers`] on) has a test stream that fails on the
+    /// device, or decodes to samples other than the CPU's: a kind whose
+    /// streams all decode equal to the CPU gives up device decodes for
+    /// nothing.  A library version may decode some streams of a kind and
+    /// fail on others.  The outcome of each stream is printed with its
     /// decline.  Needs a CUDA device.
     #[cfg(feature = "gpu-validation")]
     #[test]
     fn every_structure_decline_fails_on_the_device() {
         use crate::resources::image::ImageData;
         let mut decoder = NvJpeg2kDecoder::new(0).expect("gpu-validation needs a CUDA device");
-        let mut tally = std::collections::BTreeMap::<String, usize>::new();
-        let mut equal = Vec::new();
+        // Per kind: its streams, and those of them that decoded equal.
+        let mut tally = std::collections::BTreeMap::<String, (usize, usize)>::new();
         for (name, bytes) in decoder_test_streams() {
             let settings = hayro_jpeg2000::DecodeSettings::default();
             let Ok(img) = hayro_jpeg2000::Image::new(&bytes, &settings) else {
@@ -1236,7 +1238,7 @@ mod tests {
                             _ => false,
                         };
                     if same {
-                        equal.push(format!("{name}: {why}"));
+                        tally.entry(why.to_string()).or_default().1 += 1;
                         "decoded equal to the CPU".to_owned()
                     } else {
                         "decoded to other samples".to_owned()
@@ -1244,10 +1246,17 @@ mod tests {
                 }
             };
             eprintln!("{name}: {why}: {outcome}");
-            *tally.entry(why.to_string()).or_default() += 1;
+            tally.entry(why.to_string()).or_default().0 += 1;
         }
         eprintln!("{tally:#?}");
-        assert!(equal.is_empty(), "declined, yet equal: {equal:#?}");
+        let stale: Vec<_> = tally
+            .iter()
+            .filter(|(_, (streams, equal))| streams == equal)
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "kinds whose every stream decodes equal: {stale:#?}"
+        );
         assert!(
             tally.len() >= 11,
             "every structure kind is exercised: {tally:#?}"
