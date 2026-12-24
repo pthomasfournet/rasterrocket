@@ -78,6 +78,76 @@ fn page_pdf(content: &[u8]) -> Vec<u8> {
     ])
 }
 
+/// A one-page PDF of `content` on a 400 × 400 pt page whose resources
+/// name, besides those of [`page_pdf`], a luminosity soft mask `/SM` of
+/// three gray bands and the transparency group forms `/I` (isolated:
+/// overlapping fills, one translucent, a stroke and text), `/N`
+/// (non-isolated: fills under a path clip), `/D` (drawing both, with
+/// fills between), `/K` (a knockout group) and `/CM` (a `DeviceCMYK`
+/// group).
+fn group_page_pdf(content: &[u8]) -> Vec<u8> {
+    let group = |bbox: &str, attrs: &str, content: &str| {
+        stream_object(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [{bbox}] \
+                 /Group << /S /Transparency {attrs} >>"
+            ),
+            content.as_bytes(),
+        )
+    };
+    let fills = "0.9 0.2 0.1 rg 10.3 10.6 120 90 re f /T gs 0.1 0.3 0.9 rg 60 40 130 100 re f";
+    with_page_tree(&[
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] \
+           /Resources << /ExtGState << /T << /ca 0.45 /CA 0.7 >> \
+           /SM << /SMask << /S /Luminosity /G 5 0 R >> >> >> \
+           /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> \
+           /F2 << /Type /Font /Subtype /Type1 /BaseFont /Times-Italic >> >> \
+           /XObject << /I 6 0 R /N 7 0 R /D 8 0 R /K 9 0 R /CM 10 0 R >> >> \
+           /Contents 4 0 R >>"
+            .to_vec(),
+        stream_object("", content),
+        group(
+            "0 0 400 400",
+            "/CS /DeviceGray",
+            "0.2 g 0 0 130 400 re f 0.6 g 130 0 140 400 re f 1 g 270 0 130 400 re f",
+        ),
+        group(
+            "0 0 200 150",
+            "/I true",
+            &format!(
+                "{fills} 0 0.5 0 RG 6 w 15 140 m 190 12 l S \
+                 0 g BT /F1 40 Tf 12 60 Td (Group) Tj ET"
+            ),
+        ),
+        group(
+            "0 0 180 180",
+            "",
+            &format!("q 20 20 m 170 50 l 80 170 l h W n {fills} Q 0.9 0.8 0 rg 100 5 60 60 re f"),
+        ),
+        group(
+            "0 0 400 400",
+            "/I true",
+            "0.2 0.7 0.3 rg 0 0 150 150 re f /T gs /I Do 0.6 0 0.6 rg 90 90 120 60 re f \
+             q 1 0 0 1 120 60 cm /N Do Q 0 0.4 0.8 rg 180 30 120 180 re f",
+        ),
+        group("0 0 200 150", "/K true", fills),
+        group("0 0 200 150", "/CS /DeviceCMYK", fills),
+    ])
+}
+
+/// Transparency groups the device renders: an isolated group at constant
+/// alpha, a non-isolated one under a rectangular clip, a group of groups
+/// under a scaling matrix, a group under a soft mask, among fills, with
+/// text over them.
+const GROUP_CONTENT: &[u8] = b"\
+0.9 0.9 0.6 rg 20.4 30.7 300 250 re f\n\
+q /T gs 1 0 0 1 30.5 200.25 cm /I Do Q\n\
+q 220 40 110 120 re W n 1 0 0 1 200.2 20.6 cm /N Do Q\n\
+q 0.55 0 0 0.6 150.3 170.8 cm /T gs /D Do Q\n\
+q /SM gs 1.3 0 0 1.2 60 20 cm /I Do Q\n\
+0.2 0.2 0.7 rg 5 5 60 30 re f\n\
+BT /F2 48 Tf 0.1 0.1 0.1 rg 40.3 120.6 Td (Over groups) Tj ET\n";
+
 /// Fills and strokes the device renders: rectangles with fractional
 /// edges, a triangle, a Bézier circle, an even-odd donut, a fill at
 /// constant alpha, fills under rectangular clips, wide strokes with caps,
@@ -187,16 +257,74 @@ fn clipped_pages_render_on_the_device_identically() {
     }
 }
 
+/// The page of [`GROUP_CONTENT`] renders on the device, identically to
+/// the CPU, at 8 and 16 bits.
+#[test]
+fn grouped_pages_render_on_the_device_identically() {
+    let pdf = group_page_pdf(GROUP_CONTENT);
+    let Some(gpu) = gpu_session(pdf.clone()) else {
+        return;
+    };
+    let cpu_session = session(pdf, BackendPolicy::CpuOnly);
+    for (depth, cpu, gpu_render) in DEPTHS {
+        let (page, diag) = gpu_render(&gpu, 1);
+        assert!(
+            matches!(diag.device_page, DevicePage::Rendered { commands } if commands >= 20),
+            "{depth}: the device did not render the page: {:?}",
+            diag.device_page
+        );
+        let want = cpu(&cpu_session, 1);
+        assert!(want.2.iter().any(|&b| b != 0xff), "blank on the CPU");
+        assert_identical(&want, &page, depth);
+    }
+}
+
+/// The page of [`GROUP_CONTENT`] renders on the device in bands of one
+/// and of three tile rows, identically to the CPU, at 8 and 16 bits.
+#[test]
+fn grouped_pages_render_identically_in_bands() {
+    let pdf = group_page_pdf(GROUP_CONTENT);
+    let Some(gpu) = gpu_session(pdf.clone()) else {
+        return;
+    };
+    let cpu_session = session(pdf, BackendPolicy::CpuOnly);
+    for (depth, cpu, gpu_render) in DEPTHS {
+        let want = cpu(&cpu_session, 1);
+        for tile_rows in [1, 3] {
+            let ((page, diag), bands) =
+                dev::with_device_page_bands(tile_rows, || gpu_render(&gpu, 1));
+            assert!(
+                matches!(diag.device_page, DevicePage::Rendered { .. }),
+                "{depth}: {:?}",
+                diag.device_page
+            );
+            assert_eq!(bands, u64::from(page.1.div_ceil(tile_rows * 16)), "{depth}");
+            assert_identical(
+                &want,
+                &page,
+                &format!("{depth} in bands of {tile_rows} tile rows"),
+            );
+        }
+    }
+}
+
 #[test]
 fn declined_pages_render_on_the_cpu_with_the_reason() {
-    for (content, reason) in [
-        (&b"1 0 0 rg 10 10 100 100 re f /Sh sh"[..], "shading"),
+    for (pdf, reason) in [
+        (page_pdf(b"1 0 0 rg 10 10 100 100 re f /Sh sh"), "shading"),
         (
-            b"/T gs 0 0 1 RG 0 w 10 10 m 300 300 l S",
+            page_pdf(b"/T gs 0 0 1 RG 0 w 10 10 m 300 300 l S"),
             "translucent hairline",
         ),
+        (
+            group_page_pdf(b"0.5 g 20 20 200 200 re f /T gs /I Do /K Do"),
+            "knockout group",
+        ),
+        (
+            group_page_pdf(b"0.5 g 20 20 200 200 re f /T gs /D Do /CM Do"),
+            "transparency group colour space",
+        ),
     ] {
-        let pdf = page_pdf(content);
         let Some(gpu) = gpu_session(pdf.clone()) else {
             return;
         };
