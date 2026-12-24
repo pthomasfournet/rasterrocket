@@ -20,8 +20,18 @@
 mod cups;
 #[cfg(any(windows, test))]
 pub(crate) mod gdi;
+#[cfg(windows)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no print job takes this route yet")
+)]
+mod passthrough;
 pub(crate) mod pdf_doc;
 #[cfg(any(windows, test))]
+#[cfg_attr(
+    all(windows, not(test)),
+    expect(dead_code, reason = "no print job chooses its route yet")
+)]
 mod route;
 #[cfg(any(windows, test))]
 mod ticket;
@@ -30,7 +40,7 @@ mod windows;
 
 use std::io::{self, Write};
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use color::SampleDepth;
 use encode::{PdfCompression, PdfPage, PdfPageEncoder, RowImage, RowLayout};
@@ -198,7 +208,7 @@ pub(crate) fn page_encoder(
     compression: PdfCompression,
 ) -> Result<PdfPageEncoder, RenderError> {
     let file = if spill {
-        let dir = spool_dir();
+        let dir = pdf_doc::spool_dir();
         Some(tempfile::tempfile_in(&dir).map_err(|e| {
             std::io::Error::new(
                 e.kind(),
@@ -216,18 +226,6 @@ pub(crate) fn page_encoder(
         file,
         compression,
     )?)
-}
-
-/// The directory of the spool: `$TMPDIR` when set, else `/var/tmp` where it
-/// exists (a disk, where `/tmp` may be memory), else the system's temporary
-/// directory.
-fn spool_dir() -> PathBuf {
-    let var_tmp = Path::new("/var/tmp");
-    if std::env::var_os("TMPDIR").is_none() && var_tmp.is_dir() {
-        var_tmp.to_path_buf()
-    } else {
-        std::env::temp_dir()
-    }
 }
 
 /// Where a [`Spool`] sends its pages, in page order.

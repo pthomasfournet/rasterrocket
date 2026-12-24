@@ -75,6 +75,15 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_Console",
     "Win32_System_SystemInformation",
 ] }
+# The WinRT printer interfaces: --print hands an IPP queue that accepts PDF
+# the document itself, with a print ticket for its copies and sides.
+windows     = { version = "0.101", features = [
+    "Devices_Printers",
+    "Foundation",
+    "Foundation_Collections",
+    "Graphics_Printing_PrintTicket",
+    "Storage_Streams",
+] }
 
 [dev-dependencies]
 # Reads TIFF output back in the end-to-end tests: an independent decoder.
@@ -83,7 +92,8 @@ tiff = { workspace = true }
 [lints.rust]
 # Scoped `#[expect]`s read the macOS memory sysctls and the Windows memory
 # status, install the interrupt handler (sigaction, the Windows console),
-# and call the Windows spooler and GDI for --print; nothing else is unsafe.
+# and call the Windows spooler and GDI for --print; nothing else is unsafe
+# (the WinRT printer calls are safe functions).
 unsafe_code    = "deny"
 missing_docs   = "allow"   # binary crate; public docs are not required
 unused_results = "warn"

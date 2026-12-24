@@ -1,10 +1,13 @@
 //! The PDF a spool writes: each page a single image at the render
 //! resolution (see [`encode::PdfWriter`]), in a file.  The print job of
-//! the CUPS route and the `--pdf` output are both this document.
+//! the CUPS route, that of the Windows route that passes a PDF through to
+//! the queue, and the `--pdf` output are all this document; a print job's
+//! is in an anonymous temporary file ([`begin_temporary`]).
 
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufWriter};
+use std::path::{Path, PathBuf};
 
 use color::SampleDepth;
 use encode::{EncodeError, IccProfile, PdfPage, PdfWriter};
@@ -37,6 +40,38 @@ pub(crate) fn begin(
         depth,
         icc,
     )?)
+}
+
+/// The directory of the spool: `$TMPDIR` when set, else `/var/tmp` where it
+/// exists (a disk, where `/tmp` may be memory), else the system's temporary
+/// directory.
+pub(crate) fn spool_dir() -> PathBuf {
+    let var_tmp = Path::new("/var/tmp");
+    if std::env::var_os("TMPDIR").is_none() && var_tmp.is_dir() {
+        var_tmp.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    }
+}
+
+/// [`begin`] in an anonymous temporary file in [`spool_dir`]: the document
+/// of a print job, private to the process and freed however it ends.
+///
+/// # Errors
+///
+/// The file could not be created or its first bytes written.
+pub(crate) fn begin_temporary(
+    depth: SampleDepth,
+    icc: Option<&IccProfile>,
+) -> Result<Document, RenderError> {
+    let dir = spool_dir();
+    let file = tempfile::tempfile_in(&dir).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("cannot create a spool file in {}: {e}", dir.display()),
+        )
+    })?;
+    begin(file, depth, icc)
 }
 
 /// Why a document could not be completed, worded as the failure alone:

@@ -12,7 +12,7 @@ use color::SampleDepth;
 use encode::IccProfile;
 
 use super::pdf_doc::{self, Document};
-use super::{Duplex, Spool, spool_dir};
+use super::{Duplex, Spool};
 use crate::args::Config;
 use crate::deliver;
 use crate::render::RenderError;
@@ -67,9 +67,9 @@ fn lp_options(job: &Submission<'_>) -> Vec<String> {
     options
 }
 
-/// Open an anonymous temporary file in [`spool_dir`] and begin the PDF of
-/// the job `config` asks for, whose pages hold images of samples of its
-/// depth, each tagged with its output profile when given.
+/// Begin the PDF of the job `config` asks for in an anonymous temporary
+/// file ([`pdf_doc::begin_temporary`]): its pages hold images of samples
+/// of its depth, each tagged with its output profile when given.
 ///
 /// # Errors
 ///
@@ -80,14 +80,7 @@ pub(crate) fn begin(config: &Config) -> Result<Spool<Document>, String> {
 
 /// [`begin`] for pages of `depth`, tagged with `icc` when given.
 fn create(depth: SampleDepth, icc: Option<&IccProfile>) -> Result<Spool<Document>, RenderError> {
-    let dir = spool_dir();
-    let file = tempfile::tempfile_in(&dir).map_err(|e| {
-        std::io::Error::new(
-            e.kind(),
-            format!("cannot create a spool file in {}: {e}", dir.display()),
-        )
-    })?;
-    Ok(Spool::new(pdf_doc::begin(file, depth, icc)?))
+    pdf_doc::begin_temporary(depth, icc).map(Spool::new)
 }
 
 /// Complete the document and its file, rewound to its start.

@@ -1166,6 +1166,28 @@ impl DibInfo {
     }
 }
 
+/// The printer the tests print to.
+#[cfg(test)]
+pub(super) const PRINT_TO_PDF: &str = "Microsoft Print to PDF";
+
+/// Whether Microsoft Print to PDF is a printer here.  Its absence skips the
+/// test, logged, unless `RR_REQUIRE_PRINT_TO_PDF=1` makes it a failure.
+#[cfg(test)]
+pub(super) fn print_to_pdf(test: &str) -> bool {
+    let required = std::env::var_os("RR_REQUIRE_PRINT_TO_PDF").is_some_and(|v| v == "1");
+    let reason = match printer_names() {
+        Ok(names) if names.iter().any(|n| n == PRINT_TO_PDF) => {
+            note!("{test}: ran");
+            return true;
+        }
+        Ok(names) => format!("{PRINT_TO_PDF:?} is not among the printers {names:?}"),
+        Err(e) => format!("the printers cannot be listed: {e}"),
+    };
+    assert!(!required, "RR_REQUIRE_PRINT_TO_PDF=1: {reason}");
+    note!("{test}: skipped: {reason}");
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
@@ -1173,30 +1195,12 @@ mod tests {
 
     use clap::Parser as _;
 
-    use super::{DMPAPER_A4, DMPAPER_LETTER, Job, Settings, begin, list_printers, printer_names};
+    use super::{
+        DMPAPER_A4, DMPAPER_LETTER, Job, PRINT_TO_PDF, Settings, begin, list_printers, print_to_pdf,
+    };
     use crate::args::{Args, Config};
     use crate::print::{Duplex, PageSink, Sheet, complete};
     use crate::render::{self, Document};
-
-    const PRINT_TO_PDF: &str = "Microsoft Print to PDF";
-
-    /// Whether Microsoft Print to PDF is a printer here.  Its absence skips
-    /// the test, logged, unless `RR_REQUIRE_PRINT_TO_PDF=1` makes it a
-    /// failure.
-    fn print_to_pdf(test: &str) -> bool {
-        let required = std::env::var_os("RR_REQUIRE_PRINT_TO_PDF").is_some_and(|v| v == "1");
-        let reason = match printer_names() {
-            Ok(names) if names.iter().any(|n| n == PRINT_TO_PDF) => {
-                note!("{test}: ran");
-                return true;
-            }
-            Ok(names) => format!("{PRINT_TO_PDF:?} is not among the printers {names:?}"),
-            Err(e) => format!("the printers cannot be listed: {e}"),
-        };
-        assert!(!required, "RR_REQUIRE_PRINT_TO_PDF=1: {reason}");
-        note!("{test}: skipped: {reason}");
-        false
-    }
 
     /// A PDF of one page of each size in points, each painted black whole.
     fn black_pages(sizes: &[(f64, f64)]) -> Vec<u8> {
