@@ -22,6 +22,9 @@ use color::{Gray8, Gray16, Pixel, Rgb8, Rgb16};
 use pdf_interp::renderer::FinishedCanvas;
 use raster::Bitmap;
 
+#[cfg(target_arch = "aarch64")]
+mod neon;
+
 /// Convert an RGB bitmap to grayscale with the `DeviceRGB` → `DeviceGray`
 /// weights of ISO 32000-1 §10.3.3.  The alpha plane, if any, is copied.
 #[must_use]
@@ -170,8 +173,10 @@ fn convert_row16(src_row: &[u16], dst_row: &mut [u16]) {
     }
 }
 
-/// Per-row dispatch: the AVX2 kernel where the CPU has AVX2, else the
-/// SSE4.1 one where it has SSSE3 and SSE4.1, else the scalar loop.
+/// Per-row dispatch.  x86-64: the AVX2 kernel where the CPU has AVX2, else
+/// the SSE4.1 one where it has SSSE3 and SSE4.1, else the scalar loop.
+/// aarch64: the NEON kernel over the whole 16-pixel blocks and the scalar
+/// loop over the rest.
 ///
 /// Measured on a 2550-pixel row (`kernel_throughput` below), the AVX2
 /// kernel is the fastest tier on both build targets, including builds that
@@ -206,7 +211,11 @@ fn convert_row(src_row: &[u8], dst_row: &mut [u8]) {
             return;
         }
     }
-    convert_row_scalar(src_row, dst_row);
+    #[cfg(target_arch = "aarch64")]
+    let done = neon::convert_blocks(src_row, dst_row);
+    #[cfg(not(target_arch = "aarch64"))]
+    let done = 0;
+    convert_row_scalar(&src_row[3 * done..], &mut dst_row[done..]);
 }
 
 /// Scalar reference: one pixel at a time.
@@ -803,10 +812,13 @@ mod tests {
         let mut dst = vec![0u8; w * h];
         #[cfg_attr(
             not(target_arch = "x86_64"),
-            expect(unused_mut, reason = "only x86-64 adds vector kernels")
+            expect(unused_mut, reason = "only x86-64 adds kernels at run time")
         )]
-        let mut kernels: Vec<(&str, Kernel)> =
-            vec![("scalar", convert_row_scalar), ("scalar_split", split)];
+        let mut kernels: Vec<(&str, Kernel)> = vec![
+            ("scalar", convert_row_scalar),
+            ("scalar_split", split),
+            ("dispatched", convert_row),
+        ];
         #[cfg(target_arch = "x86_64")]
         {
             if std::arch::is_x86_feature_detected!("sse4.1") {
