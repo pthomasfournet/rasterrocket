@@ -1,8 +1,9 @@
 //! The `--print` output.  On Linux and macOS the pages go to a CUPS queue
 //! as one PDF of page images (see [`cups`]), whose filters fit them to the
-//! printer.  On Windows they go to the queue's driver through GDI (see
-//! `windows`), and rrocket fits them to the sheet itself by the rules of
-//! `gdi`.
+//! printer.  On Windows an IPP queue that accepts PDF is passed the same
+//! PDF (see `passthrough`); for every other job the pages go to the queue's
+//! driver through GDI (see `windows`), and rrocket fits them to the sheet
+//! itself by the rules of `gdi`.  `route` chooses between the two.
 //!
 //! Each page is compressed on the worker that rendered it into a
 //! [`PageSink`] and appended to the [`Spool`] once every page before it is
@@ -21,17 +22,9 @@ mod cups;
 #[cfg(any(windows, test))]
 pub(crate) mod gdi;
 #[cfg(windows)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no print job takes this route yet")
-)]
 mod passthrough;
 pub(crate) mod pdf_doc;
 #[cfg(any(windows, test))]
-#[cfg_attr(
-    all(windows, not(test)),
-    expect(dead_code, reason = "no print job chooses its route yet")
-)]
 mod route;
 #[cfg(any(windows, test))]
 mod ticket;
@@ -287,9 +280,9 @@ pub(crate) type PrintSpool = Spool<pdf_doc::Document>;
 #[cfg(windows)]
 pub(crate) type PrintSpool = Spool<windows::Job>;
 
-/// The sheet a print job's pages are fitted to: on Windows the printable
-/// areas of the printer's sheet; elsewhere none, the job's document
-/// holding each page at its own size.
+/// The sheet a print job's pages are fitted to: on the GDI route of
+/// Windows the printable areas of the printer's sheet; elsewhere none, the
+/// job's document holding each page at its own size.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Sheet {
     #[cfg(windows)]
@@ -302,7 +295,7 @@ impl Sheet {
         #[cfg(windows)]
         {
             Self {
-                surfaces: Some(spool.out.surfaces()),
+                surfaces: spool.out.surfaces(),
             }
         }
         #[cfg(not(windows))]
@@ -346,15 +339,16 @@ impl Sheet {
     }
 }
 
-/// Begin the print job `config` asks for.  On Windows this opens the
-/// printer and starts the job; the printer's sheet ([`Sheet::of`]) fits
-/// the resolution of each page (see [`Config::print_page_dpi`]).
+/// Begin the print job `config` asks for.  On Windows this chooses the
+/// job's route; the GDI route opens the printer and starts the job, and
+/// the printer's sheet ([`Sheet::of`]) fits the resolution of each page
+/// (see [`Config::print_page_dpi`]).
 ///
 /// # Errors
 ///
-/// The job could not be begun: on Linux and macOS the spool file could not
-/// be made; on Windows the printer could not be opened or cannot print the
-/// job as asked.
+/// The job could not be begun: the spool file could not be made (Linux,
+/// macOS and the PDF route of Windows); on Windows no route can take the
+/// job as asked, or the printer could not be opened or cannot print it.
 pub(crate) fn begin(config: &Config) -> Result<PrintSpool, String> {
     #[cfg(not(windows))]
     {
@@ -367,7 +361,7 @@ pub(crate) fn begin(config: &Config) -> Result<PrintSpool, String> {
 }
 
 /// Complete the print job: on Linux and macOS submit the document with
-/// `lp`, on Windows end the job.
+/// `lp`, on Windows end the GDI job or submit the document to the queue.
 ///
 /// # Errors
 ///

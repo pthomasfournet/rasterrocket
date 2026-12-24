@@ -1,13 +1,18 @@
-//! The Windows route: the pages go to the printer's driver through GDI.
-//! The queue's DEVMODE, merged by its driver, carries the copies, two-sided
-//! printing, colour and each page's orientation; rrocket fits and places
-//! each page by the rules of [`super::gdi`] and draws it with
-//! `StretchDIBits` in bands.  One thread, the one that appends pages to the
-//! spool, owns the device context.
+//! The Windows print job ([`Job`]), on one of two routes chosen before its
+//! first page renders ([`super::route`]): a PDF passed through to an IPP
+//! queue that accepts one ([`super::passthrough`]), or, for every other
+//! job, the GDI route of this module.
 //!
-//! The job is started when the printer is opened and ended once the last
-//! page is drawn; a job dropped before then is aborted, and a file it was
-//! writing is removed.
+//! On the GDI route the pages go to the printer's driver.  The queue's
+//! DEVMODE, merged by its driver, carries the copies, two-sided printing,
+//! colour and each page's orientation; rrocket fits and places each page by
+//! the rules of [`super::gdi`] and draws it with `StretchDIBits` in bands.
+//! One thread, the one that appends pages to the spool, owns the device
+//! context.
+//!
+//! The GDI job is started when the printer is opened and ended once the
+//! last page is drawn; a job dropped before then is aborted, and a file it
+//! was writing is removed.
 
 use std::ffi::OsStr;
 use std::io::{self, Read as _};
@@ -40,7 +45,8 @@ use windows_sys::Win32::Storage::Xps::{
 };
 
 use super::gdi::{self, Claims, Copies, DibFormat, Orientation, Placement, Surface, Surfaces};
-use super::{Duplex, PageOut, Spool};
+use super::route::{self, ROUTE_VAR, Route};
+use super::{Duplex, PageOut, Spool, passthrough};
 use crate::args::Config;
 use crate::render::RenderError;
 
@@ -657,20 +663,135 @@ impl Settings {
     }
 }
 
-/// Open the printer `config` names and begin its job, on paper `paper`
-/// when given, else the queue's.
+impl Settings {
+    /// The name of the queue the job prints on: the printer named, else
+    /// the user's default one.
+    fn queue(&self) -> Result<String, String> {
+        match &self.printer {
+            Some(name) => Ok(name.clone()),
+            None => default_printer()
+                .map_err(|e| spooler_error("cannot ask for the default printer", &e))?
+                .ok_or_else(|| {
+                    "no default printer is set; name one with --printer (--list-printers lists \
+                     them)"
+                        .to_owned()
+                }),
+        }
+    }
+}
+
+/// Begin the job `config` asks for on the printer it names, on the route
+/// [`ROUTE_VAR`] and the queue's answers choose ([`Job::open`]), on paper
+/// `paper` when given, else the queue's.
 ///
 /// # Errors
 ///
-/// The printer could not be opened, cannot print the job as asked, or the
-/// job could not be started.
+/// [`ROUTE_VAR`] holds no route, the printer could not be opened or cannot
+/// print the job as asked, or the job could not be started.
 pub(crate) fn begin(config: &Config, paper: Option<i16>) -> Result<Spool<Job>, String> {
-    Job::open(&Settings::of(config, paper)).map(Spool::new)
+    let route_var = std::env::var_os(ROUTE_VAR).map(|v| v.to_string_lossy().into_owned());
+    Job::open(&Settings::of(config, paper), route_var.as_deref()).map(Spool::new)
 }
 
-/// A print job being drawn.  Its fields drop in their order: the device
-/// context, then the printer, then the file of an aborted job.
-pub(crate) struct Job {
+/// A print job on the route chosen for it.
+pub(crate) enum Job {
+    /// Page bitmaps drawn through GDI.
+    Gdi(GdiJob),
+    /// The PDF of page images, passed through to the queue.
+    Pdf(passthrough::Job),
+}
+
+impl Job {
+    /// Begin the job `settings` describes on its route, `route_var` the
+    /// value of [`ROUTE_VAR`]: the route of [`route::choose`] for what the
+    /// queue answers ([`passthrough::probe`]).  A job on a paper of its
+    /// own takes GDI unasked: only that route sets the sheet.  The route
+    /// taken is logged at `info`, a GDI job's only when the queue accepts
+    /// PDF and the job could still not be passed through.
+    ///
+    /// # Errors
+    ///
+    /// `route_var` holds no route, no printer is named and none is the
+    /// default, the route asked for cannot take the job, or the route's
+    /// job could not be begun.
+    fn open(settings: &Settings, route_var: Option<&str>) -> Result<Self, String> {
+        let forced = route::forced(route_var)?;
+        let name = settings.queue()?;
+        let route = if settings.paper.is_some() {
+            Route::Gdi { why: None }
+        } else {
+            route::choose(
+                forced,
+                settings.print_file.is_some(),
+                settings.copies,
+                settings.duplex,
+                || passthrough::probe(&name),
+            )
+            .map_err(|e| format!("{name:?}: {e}"))?
+        };
+        match route {
+            Route::Gdi { why } => {
+                if let Some(why) = why {
+                    log::info!("printing {name:?} through GDI: {why}");
+                }
+                GdiJob::open(&name, settings).map(Self::Gdi)
+            }
+            Route::Pdf => {
+                log::info!("printing {name:?} as PDF");
+                passthrough::begin(&name, settings).map(Self::Pdf)
+            }
+        }
+    }
+
+    /// The printable areas of the printer's sheet, upright and turned, on
+    /// the GDI route; none on the PDF route, whose pages keep their size.
+    pub(crate) const fn surfaces(&self) -> Option<Surfaces> {
+        match self {
+            Self::Gdi(job) => Some(job.surfaces),
+            Self::Pdf(_) => None,
+        }
+    }
+
+    /// Hand the job to the queue: end the GDI job, or submit the PDF.
+    ///
+    /// # Errors
+    ///
+    /// No page was printed, the run was interrupted, or the queue did not
+    /// take the job.
+    pub(crate) fn finish(self) -> Result<(), String> {
+        match self {
+            Self::Gdi(job) => job.finish(),
+            Self::Pdf(job) => job.finish(),
+        }
+    }
+}
+
+impl PageOut for Job {
+    fn write_page(&mut self, page: &PdfPage) -> Result<(), RenderError> {
+        match self {
+            Self::Gdi(job) => job.write_page(page),
+            Self::Pdf(job) => job.write_page(page),
+        }
+    }
+
+    fn passes(&self) -> u32 {
+        match self {
+            Self::Gdi(job) => job.passes(),
+            Self::Pdf(job) => job.passes(),
+        }
+    }
+
+    fn end_pass(&mut self) -> Result<(), RenderError> {
+        match self {
+            Self::Gdi(job) => job.end_pass(),
+            Self::Pdf(job) => job.end_pass(),
+        }
+    }
+}
+
+/// A GDI print job being drawn.  Its fields drop in their order: the
+/// device context, then the printer, then the file of an aborted job.
+pub(crate) struct GdiJob {
     dc: Dc,
     printer: Printer,
     /// The file the job writes, removed when the job is dropped started
@@ -704,7 +825,7 @@ impl Drop for Incomplete {
     }
 }
 
-/// How far a [`Job`] has gone with the spooler.
+/// How far a [`GdiJob`] has gone with the spooler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     /// `StartDocW` has not been called.
@@ -715,7 +836,7 @@ enum Phase {
     Ended,
 }
 
-impl Drop for Job {
+impl Drop for GdiJob {
     /// Abort a job started and not ended; its file is removed once the
     /// device context and the printer are closed.  The file of a job not
     /// started is not the job's, and is left.
@@ -758,35 +879,21 @@ fn remove_incomplete(file: &std::path::Path) {
     }
 }
 
-impl Job {
-    /// The printable areas of the printer's sheet, upright and turned.
-    pub(crate) const fn surfaces(&self) -> Surfaces {
-        self.surfaces
-    }
-
-    /// Open the printer and start the job `settings` describes.
-    fn open(settings: &Settings) -> Result<Self, String> {
-        let name = match &settings.printer {
-            Some(name) => name.clone(),
-            None => default_printer()
-                .map_err(|e| spooler_error("cannot ask for the default printer", &e))?
-                .ok_or(
-                    "no default printer is set; name one with --printer (--list-printers lists \
-                     them)",
-                )?,
-        };
-        let printer = Printer::open(&name)?;
+impl GdiJob {
+    /// Open the printer `name` and start the job `settings` describes.
+    fn open(name: &str, settings: &Settings) -> Result<Self, String> {
+        let printer = Printer::open(name)?;
         let port = printer
             .port()
             .map_err(|e| spooler_error(&format!("cannot ask {name:?} for its port"), &e))?;
-        gdi::check_print_file(&name, &port, settings.print_file.is_some())?;
+        gdi::check_print_file(name, &port, settings.print_file.is_some())?;
         let claims = printer.claims(&port);
         log::debug!("{name:?} on port {port}: {claims:?}");
-        gdi::check_duplex_claimed(&name, settings.duplex, claims.duplex)?;
+        gdi::check_duplex_claimed(name, settings.duplex, claims.duplex)?;
         let (portrait, landscape, copies) = settle(&printer, settings, claims)?;
         let landscape_surface = info_surface(&printer, &landscape)?;
         let dc = Dc::device(&printer, &portrait)?;
-        let portrait_surface = surface(dc.raw(), &name)?;
+        let portrait_surface = surface(dc.raw(), name)?;
         let mut job = Self {
             dc,
             printer,
@@ -847,7 +954,7 @@ impl Job {
     ///
     /// No page was printed, or the spooler did not take the job.
     #[expect(unsafe_code, reason = "EndDoc ends the GDI print job")]
-    pub(crate) fn finish(mut self) -> Result<(), String> {
+    fn finish(mut self) -> Result<(), String> {
         if self.pages == 0 {
             return Err("no page was printed".to_owned());
         }
@@ -1081,7 +1188,7 @@ impl Job {
     }
 }
 
-/// One band of a page as [`Job::blit`] draws it.
+/// One band of a page as [`GdiJob::blit`] draws it.
 struct Band<'a> {
     /// The bitmap rows, bottom-up.
     bits: &'a [u8],
@@ -1094,7 +1201,7 @@ struct Band<'a> {
     clip: (i32, i32),
 }
 
-impl PageOut for Job {
+impl PageOut for GdiJob {
     fn write_page(&mut self, page: &PdfPage) -> Result<(), RenderError> {
         self.print(page)
             .map_err(|e| RenderError::Io(io::Error::other(format!("{:?}: {e}", self.printer.name))))
@@ -1196,7 +1303,8 @@ mod tests {
     use clap::Parser as _;
 
     use super::{
-        DMPAPER_A4, DMPAPER_LETTER, Job, PRINT_TO_PDF, Settings, begin, list_printers, print_to_pdf,
+        DMPAPER_A4, DMPAPER_LETTER, GdiJob, Job, PRINT_TO_PDF, Settings, begin, list_printers,
+        print_to_pdf,
     };
     use crate::args::{Args, Config};
     use crate::print::{Duplex, PageSink, Sheet, complete};
@@ -1341,12 +1449,50 @@ mod tests {
             print_file: print_file.map(Path::to_path_buf),
             paper: None,
         };
-        let err = Job::open(&settings(None, None)).err().unwrap();
+        let err = GdiJob::open(PRINT_TO_PDF, &settings(None, None))
+            .err()
+            .unwrap();
         assert!(err.contains("--print-file PATH"), "{err}");
+        // The route chosen for a queue that is not an IPP queue is GDI, and
+        // its refusal is the job's.
+        let routed = Job::open(&settings(None, None), None).err().unwrap();
+        assert_eq!(routed, err);
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("duplex.pdf");
-        if let Err(e) = Job::open(&settings(Some(&file), Some(Duplex::Long))) {
+        if let Err(e) = GdiJob::open(PRINT_TO_PDF, &settings(Some(&file), Some(Duplex::Long))) {
             assert!(e.contains("two-sided"), "{e}");
+        }
+    }
+
+    /// A value of `RR_PRINT_ROUTE` that names no route is refused before
+    /// any printer is asked: the job names a printer that does not exist.
+    #[test]
+    fn rr_print_route_rejects_an_unknown_value() {
+        let settings = Settings {
+            printer: Some("rrocket: no such printer".to_owned()),
+            copies: None,
+            duplex: None,
+            gray: false,
+            mono: false,
+            title: "rrocket test".to_owned(),
+            print_file: None,
+            paper: None,
+        };
+        let error = Job::open(&settings, Some("xps")).err().unwrap();
+        assert!(
+            error.contains("RR_PRINT_ROUTE") && error.contains("\"xps\""),
+            "{error}"
+        );
+        // A queue that cannot be asked is not an IPP queue: `pdf` says so,
+        // naming the printer, and the other values leave the refusal to GDI.
+        let must = Job::open(&settings, Some("pdf")).err().unwrap();
+        assert!(
+            must.contains("RR_PRINT_ROUTE=pdf") && must.contains("no such printer"),
+            "{must}"
+        );
+        for value in [None, Some("auto"), Some("gdi")] {
+            let gdi = Job::open(&settings, value).err().unwrap();
+            assert!(gdi.contains("cannot open the printer"), "{value:?}: {gdi}");
         }
     }
 

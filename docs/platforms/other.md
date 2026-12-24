@@ -133,20 +133,24 @@ tested. Please report what you find.
   validation error fails the page or transfer that raised it; the D3D12
   tests and the page and ICC parity suites ran under it on WARP and the
   RTX 5070 without one (the fixture corpus has not).
-- **Printing:** `--print` sends the pages to the printer's driver through
-  GDI, fitting, centring and turning each page to the sheet itself (see
-  [Printing on Windows](../cli-reference.md#printing-on-windows));
+- **Printing:** `--print` hands an IPP printer that accepts PDF the pages
+  as one PDF, from an interactive session, and sends every other job to
+  the printer's driver through GDI, fitting, centring and turning each
+  page to the sheet itself (see
+  [Printing on Windows](../cli-reference.md#printing-on-windows), which
+  gives the rule and the `RR_PRINT_ROUTE` override);
   `--list-printers` lists the local and connected printers. A printer that
   prints to a file, such as Microsoft Print to PDF, needs `--print-file
   PATH`, which names the file instead of a save dialog:
   `rrocket --printer "Microsoft Print to PDF" --print-file out.pdf in.pdf`.
-  The driver takes 8-bit sRGB bitmaps, so `--output-profile` and
-  `--depth 16` are refused with `--print`. Ctrl-C, Ctrl-Break or closing
+  A GDI driver takes 8-bit sRGB bitmaps, so `--output-profile` and
+  `--depth 16` are refused with `--print`, on either route. Ctrl-C, Ctrl-Break or closing
   the console aborts the job and removes the `--print-file` it was
   writing; an interrupt after the job has been handed to the spooler says
   so and does not claim to abort it; a second Ctrl-C quits at once.
-  Tested on Windows 11 Pro (build 26200) through Microsoft Print to PDF;
-  no physical printer has been tested on Windows. The tests that print to
+  Tested on Windows 11 Pro (build 26200): the GDI route through Microsoft
+  Print to PDF, the PDF route on an emulated IPP printer (`ippeveprinter`)
+  only; no physical printer has been tested on Windows on either route. The tests that print to
   it skip, saying so, where it is missing; `RR_REQUIRE_PRINT_TO_PDF=1` makes
   that a failure.
 - **Fax:** `--fax-to` is refused: it submits through CUPS's `lp` or

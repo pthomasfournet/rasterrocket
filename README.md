@@ -27,8 +27,9 @@ CMYK TIFF and JPEG with `--cmyk`), `rrocket` writes the pages as one PDF of
 page images with the document's outline (`--pdf`, Flate or JPEG pages,
 byte-identical from run to run; see the
 [CLI reference](docs/cli-reference.md#pdf-output)), prints
-through the system's print service (`--print`: CUPS on Linux and macOS, GDI
-on Windows) and writes or sends fax
+through the system's print service (`--print`: CUPS on Linux and macOS; on
+Windows PDF pass-through to IPP printers that accept it, GDI otherwise) and
+writes or sends fax
 documents (`--fax`, `--fax-to`); see the [CLI reference](docs/cli-reference.md#printing).
 Pages larger than memory, such as large-format posters and roll banners,
 render in horizontal bands written as they complete (`--band-mib`,
@@ -651,6 +652,7 @@ is **untested**: it is expected to work, nothing more.
 | GitHub Actions runners | x86-64 Linux: the full CPU test suite; arm64 Linux: clippy and the NEON tests; macOS (Apple-silicon virtual machine, no GPU): clippy and the renderer, interpreter, library and font suites; Windows x86-64: clippy and the CPU suites listed in [BSD and Windows](docs/platforms/other.md#windows), and the Direct3D 12 tests, the GPU crate's unit tests and the GPU-page and ICC parity suites on the pinned WARP 1.0.22. No runner has a GPU |
 | CUPS on the Linux machine | `--print` through an `everywhere` queue on `ippeveprinter`, a virtual IPP printer |
 | Windows 11 Pro (build 26200) on the i7-8700K machine | `--print` through GDI to Microsoft Print to PDF with `--print-file`, A4 and Letter |
+| Windows 11 (build 26200), an emulated IPP printer | `--print` by PDF pass-through to `ippeveprinter` behind a queue on the Microsoft IPP Class Driver, from an interactive session; no real printer |
 
 **Untested:**
 - **M-series Macs** (M1–M4 and later): no hands-on run; only CI's

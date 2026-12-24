@@ -445,12 +445,12 @@ rrocket --pdf --pdf-jpeg=80 -f 10 -l 40 --pdf-title "Chapter 2" in.pdf chapter2.
 
 | Flag | Default | Description |
 |---|---|---|
-| `--print` | | Print the selected pages through the operating system's print service instead of writing files; no `OUTPUT_PREFIX` is given. The pages are rendered at `-r` / `--rx` / `--ry` (default 600 dpi, or 360 dpi for a page whose 600 dpi canvas would hold more than the 1.8 GB of a 600 MP 8-bit RGB page: at 8 bits a page of more than about 1 667 sq in, larger than A0 or 36 × 44 in; under `--depth 16` or in the `wide` working space, half that area; on the ink canvas of a page simulating overprint or whose page group composites in CMYK, 3/8 of it), in colour, or gray with `--gray` / `--mono`, for printing (`--purpose print` unless `--purpose` is given), and written as one PDF holding each page as a single image at that resolution, which CUPS's `lp` submits. The queue's filters fit the images to the printer — media and orientation, colour, resolution and two-sided sheets — without rendering the pages again. On Windows the pages go to the printer's driver through GDI instead (see [Printing on Windows](#printing-on-windows)). Pages are begun in page order and appended to the spool in page order as they finish, a page once it and every page before it are done; no page is begun more than two per render thread past the first page not yet appended, so a long document is not held in memory. On Linux and macOS the spool is an anonymous temporary file, readable by no other user and gone however rrocket ends, in `$TMPDIR` when set, else `/var/tmp`; `lp` reads it as its standard input. If any page fails to render, nothing is submitted (on Windows the job is aborted) and the pages not yet started are skipped. rrocket waits for `lp` to accept the job, `lp`'s output going to standard error; a refusal exits with status 1. The job is named after the input file. Refuses `--png`, `--jpeg`, `--tiff`, `--singlefile`, `--fax`, `--ram` / `--ram-path` / `--no-ram`, `--sep`, `--forcenum` and the `--scale-to` flags. PDF input only. |
+| `--print` | | Print the selected pages through the operating system's print service instead of writing files; no `OUTPUT_PREFIX` is given. The pages are rendered at `-r` / `--rx` / `--ry` (default 600 dpi, or 360 dpi for a page whose 600 dpi canvas would hold more than the 1.8 GB of a 600 MP 8-bit RGB page: at 8 bits a page of more than about 1 667 sq in, larger than A0 or 36 × 44 in; under `--depth 16` or in the `wide` working space, half that area; on the ink canvas of a page simulating overprint or whose page group composites in CMYK, 3/8 of it), in colour, or gray with `--gray` / `--mono`, for printing (`--purpose print` unless `--purpose` is given), and written as one PDF holding each page as a single image at that resolution, which CUPS's `lp` submits. The queue's filters fit the images to the printer — media and orientation, colour, resolution and two-sided sheets — without rendering the pages again. On Windows an IPP printer that accepts PDF is handed the same PDF, and for every other job the pages go to the printer's driver through GDI instead (see [Printing on Windows](#printing-on-windows)). Pages are begun in page order and appended to the spool in page order as they finish, a page once it and every page before it are done; no page is begun more than two per render thread past the first page not yet appended, so a long document is not held in memory. On Linux and macOS the spool is an anonymous temporary file, readable by no other user and gone however rrocket ends, in `$TMPDIR` when set, else `/var/tmp`; `lp` reads it as its standard input. If any page fails to render, nothing is submitted (on Windows the job is aborted) and the pages not yet started are skipped. rrocket waits for `lp` to accept the job, `lp`'s output going to standard error; a refusal exits with status 1. The job is named after the input file. Refuses `--png`, `--jpeg`, `--tiff`, `--singlefile`, `--fax`, `--ram` / `--ram-path` / `--no-ram`, `--sep`, `--forcenum` and the `--scale-to` flags. PDF input only. |
 | `--printer NAME` | default destination | The CUPS destination (`lp -d NAME`), a queue or `queue/instance`; on Windows a printer's name as `--list-printers` writes it (`"Microsoft Print to PDF"`). `--list-printers` lists them. Implies `--print`. When `lp` refuses the job, the message points at `--list-printers`. |
 | `--print-file PATH` | | Windows: the file a printer that prints to a file writes — one whose port is `PORTPROMPT:` or `FILE:` or a path, as Microsoft Print to PDF and the XPS Document Writer — which it would otherwise ask for in a dialog. Such a printer is refused without it, before anything renders, and it is refused with any other printer and on Linux and macOS. A relative path is taken from the working directory. Implies `--print`. If the job fails, the file is removed. |
 | `--list-printers` | | List the printers `--printer` can name, one per line, the default one followed by a tab and `default`, then exit: the CUPS destinations (`lpstat -e`, the default from `lpstat -d`), or on Windows the local and connected printers (`EnumPrintersW`, the default from `GetDefaultPrinterW`). Takes no input, output prefix or other flag. With no printers, writes nothing to standard output and says so on standard error. |
-| `--copies N` | the queue's setting | Copies (1–9999), `lp -n N`. On Windows the driver makes them, collated, when it says it can make that many collated and keeps them in its settings; otherwise rrocket renders and sends the pages N times in one job, in order (logged at `info`), and under `--duplex` a copy of an odd number of pages ends with a blank back, so that the next copy starts on a sheet of its own. Needs `--print`. |
-| `--duplex long\|short` | the printer's setting | Two-sided printing, the sheet turning on its long or short edge (`-o sides=two-sided-long-edge` / `two-sided-short-edge`; on Windows `dmDuplex` `DMDUP_VERTICAL` / `DMDUP_HORIZONTAL`). On Windows a printer whose driver does not print two-sided, or drops the setting, is refused before anything renders. Needs `--print`. |
+| `--copies N` | the queue's setting | Copies (1–9999), `lp -n N`. On Windows a printer handed the PDF takes them in the job's print ticket (`psk:JobCopiesAllDocuments`), which needs its `copies-supported` to reach N; otherwise the job goes through GDI, where the driver makes them, collated, when it says it can make that many collated and keeps them in its settings, and else rrocket renders and sends the pages N times in one job, in order (logged at `info`), and under `--duplex` a copy of an odd number of pages ends with a blank back, so that the next copy starts on a sheet of its own. Needs `--print`. |
+| `--duplex long\|short` | the printer's setting | Two-sided printing, the sheet turning on its long or short edge (`-o sides=two-sided-long-edge` / `two-sided-short-edge`). On Windows a printer handed the PDF takes it in the job's print ticket (`psk:JobDuplexAllDocumentsContiguously`), which needs that keyword in its `sides-supported`; otherwise the job goes through GDI (`dmDuplex` `DMDUP_VERTICAL` / `DMDUP_HORIZONTAL`), where a printer whose driver does not print two-sided, or drops the setting, is refused before anything renders. Needs `--print`. |
 
 ```bash
 # The queues --printer can name
@@ -468,8 +468,41 @@ rrocket --printer "Microsoft Print to PDF" --print-file report-printed.pdf repor
 
 ### Printing on Windows
 
-On Windows nothing fits the pages to the printer for rrocket, so it does
-what CUPS's filters do, page by page:
+A Windows print job takes one of two routes, chosen before the first page
+renders:
+
+- **PDF pass-through.** A printer on an IPP queue that accepts
+  `application/pdf` is handed the PDF of page images that CUPS's `lp` is
+  handed elsewhere, untouched, through the spooler; the printer fits the
+  pages to its media. `--copies` and `--duplex` go in the job's print
+  ticket. The document is written to an anonymous temporary file in the
+  system's temporary directory while the pages render, and the printer's
+  job is started only once it is complete: a page that fails to render, or
+  an interrupt before then, leaves no job in the queue. If the queue then
+  does not take the job, rrocket exits with status 1 and one message naming
+  the queue, the step that failed and the system's error code ("the print
+  job was not accepted by …"); nothing is sent again through GDI.
+- **GDI.** Every other job: a printer that is not an IPP queue or does not
+  accept PDF, a job with `--print-file`, a session that is not interactive
+  (ssh, a service, a scheduled task not run in the user's logon session:
+  Windows passes documents through from an interactive session only), and
+  a job whose `--copies` is more than the printer's `copies-supported` or
+  whose `--duplex` edge is not in its `sides-supported` (a printer that
+  reports neither attribute is handed the PDF only for a job with neither
+  flag). The rest of this section describes this route.
+
+With `RUST_LOG=info`, a job handed over as PDF logs `printing "NAME" as
+PDF`, and a job that an IPP queue accepting PDF still takes through GDI
+logs `printing "NAME" through GDI:` and the reason. The `RR_PRINT_ROUTE`
+environment variable overrides the choice: `gdi` sends every job through
+GDI without asking the queue; `pdf` hands over the PDF or exits with an
+error saying why the job cannot be handed over; `auto`, or the variable
+unset, is the rule above; any other value is an error before anything
+renders. `--depth 16` and `--output-profile` are refused with `--print` on
+Windows on either route.
+
+On the GDI route nothing fits the pages to the printer for rrocket, so it
+does what CUPS's filters do, page by page:
 
 - **Paper:** the printer's default paper for the user (there is no
   `--media`, as on CUPS).
@@ -506,7 +539,7 @@ what CUPS's filters do, page by page:
 - **Order:** pages are drawn in page order by one thread, which owns the
   printer's device context; the render threads never touch it.
 
-The job starts before the first page renders and ends after the last; a
+The GDI job starts before the first page renders and ends after the last; a
 page that fails to render, a page the driver refuses, or an interrupt
 aborts it, and the `--print-file` it was writing is removed. An interrupt is
 Ctrl-C or Ctrl-Break, the console closing, the user logging off or the
@@ -527,9 +560,14 @@ orientations, the fit and centring checked by rendering the PDF it wrote,
 `--copies 2` sent twice). No physical printer has been tested, so
 `--duplex` back-side orientation and `--copies` on a printer without copy
 support are untested, and on Windows duplex and driver-made copies are
-untested (Print to PDF prints one-sided, one copy at a time). PDF
-pass-through to IPP printers is not used on Windows: every printer goes
-through GDI. `--fax-to` is tested only against a stand-in `sendfax` and by
+untested (Print to PDF prints one-sided, one copy at a time). The PDF
+pass-through route is tested only on an emulated IPP printer
+(`ippeveprinter` behind a queue on the Microsoft IPP Class Driver, Windows
+11 build 26200, from an interactive session): no real printer has been
+handed a PDF, so how a printer fits pages that differ from its media, and
+whether it honours the ticket's copies and sides, are untested. The
+automated tests reach no IPP queue; they cover the route's choice, its
+print ticket and its refusals. `--fax-to` is tested only against a stand-in `sendfax` and by
 checking the `lp` command line it builds; no fax has been sent through a
 CUPS fax queue or HylaFAX.
 
@@ -788,6 +826,7 @@ Read at run time:
 | `RROCKET_FONT_DIR` | any | Extra font directories, searched first, in `PATH` syntax; see [Rendering](#rendering). |
 | `RROCKET_DECRYPT_OWNED` | any | `1` authorises decryption as `--decrypt-owned` does; any other value does not. |
 | `TMPDIR` | any | The directory of the `--print` spool; unset, `/var/tmp` where it exists, else the system's temporary directory. |
+| `RR_PRINT_ROUTE` | Windows | The route of a `--print` job: `auto` (or unset) hands an IPP queue that accepts PDF the document and sends every other job through GDI; `gdi` sends every job through GDI; `pdf` hands over the PDF or exits with an error saying why it cannot. Any other value is an error. See [Printing on Windows](#printing-on-windows). |
 | `VULKAN_SDK` | `vulkan`, macOS | An absolute path whose `lib/libvulkan.1.dylib` is tried when the default Vulkan loader is not found; see [macOS](platforms/macos.md#vulkan-through-moltenvk). |
 | `XDG_CACHE_HOME`, `HOME` | `vulkan` | The Vulkan pipeline cache is kept at `$XDG_CACHE_HOME/rasterrocket/vulkan_pipeline_cache-<vendor>-<device>-<driver>-<uuid>.bin`, one file per device and driver, else under `$HOME/.cache`; with neither set, no pipeline cache is kept. |
 | `RUST_LOG` | any | The log filter (`env_logger` syntax); default `warn`. `RUST_LOG=debug` adds the device choices, `RUST_LOG=rasterrocket=debug` where each `--gpu-pages` page rendered, and for a page rendered on a device the time of each stage in milliseconds: the host's (`prepare`, `write`, `record`, `wait`, `read`, in order) and the device's (`upload`, `raster`, `download`, which lie within the host's `record` and `wait`). A device that measures no stages (a Vulkan compute queue without timestamps) reports none. |
