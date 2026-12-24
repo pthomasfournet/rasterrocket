@@ -203,7 +203,7 @@ mod host {
         /// no hardware adapter is usable or a Direct3D 12 call fails.
         pub(super) fn open_adapter(selector: Option<&DeviceSelector>) -> Result<Self> {
             let device = device::open_adapter(selector)?;
-            let submitter = Arc::new(Submitter::new(&device.device, &device.queue)?);
+            let submitter = Arc::new(Submitter::new(&device.device, &device.queue, device.warp)?);
             let recorder = Recorder::new(&device.device, submitter.clone())?;
             let transfer = Transfer::new(&device.device, submitter.clone())?;
             Ok(Self {

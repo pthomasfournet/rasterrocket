@@ -32,6 +32,13 @@ impl PageFence {
     }
 }
 
+/// The last submission made on a WARP device by any backend of the
+/// process.  A WARP submission waits for it before it executes, so the
+/// process runs one WARP submission at a time: WARP compiles a pipeline at
+/// its first dispatch, and two such compilations at once fault inside
+/// `d3d10warp.dll` 10.0.26100.9818.
+static WARP_LAST: Mutex<Option<PageFence>> = Mutex::new(None);
+
 /// A failed [`Submitter::submit`].
 pub(super) struct SubmitError {
     pub(super) error: BackendError,
@@ -48,14 +55,22 @@ pub(super) struct Submitter {
     /// The value the last submission signalled; held across each
     /// execute-and-signal so that values rise in queue order.
     last: Mutex<u64>,
+    /// Whether the device is the WARP adapter's: its submissions run one
+    /// at a time in the process ([`WARP_LAST`]).
+    warp: bool,
     /// Makes every wait fail, as on a removed device.
     #[cfg(test)]
     fail_waits: std::sync::atomic::AtomicBool,
 }
 
 impl Submitter {
-    /// A submitter on `queue` with a fresh fence at 0.
-    pub(super) fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Self> {
+    /// A submitter on `queue` with a fresh fence at 0; `warp` when the
+    /// device is the WARP adapter's.
+    pub(super) fn new(
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+        warp: bool,
+    ) -> Result<Self> {
         // SAFETY: `device` is live; the fence is returned by value.
         let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
             .map_err(device_err(device, "CreateFence"))?;
@@ -64,6 +79,7 @@ impl Submitter {
             queue: queue.clone(),
             fence,
             last: Mutex::new(0),
+            warp,
             #[cfg(test)]
             fail_waits: std::sync::atomic::AtomicBool::new(false),
         })
@@ -90,6 +106,21 @@ impl Submitter {
                 "QueryInterface(ID3D12CommandList)",
             ))
             .map_err(unqueued)?;
+        // Taken before `last` by every WARP submission, and held until this
+        // submission is the one the next waits for.
+        let mut warp_last = self.warp.then(|| {
+            WARP_LAST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        if let Some(earlier) = warp_last.as_deref().and_then(Option::as_ref) {
+            let (fence, value) = &*earlier.0;
+            // SAFETY: `fence` is live; a null event makes the call return
+            // once the fence reaches `value`, which a removed device's
+            // fence does at once.  A failure leaves the submission below
+            // unserialised, as it was without the wait.
+            let _ = unsafe { fence.SetEventOnCompletion(*value, HANDLE::default()) };
+        }
         let mut signalled = self
             .last
             .lock()
@@ -112,7 +143,12 @@ impl Submitter {
             })?;
         *signalled = value;
         drop(signalled);
-        Ok(PageFence(Arc::new((self.fence.clone(), value))))
+        let fence = PageFence(Arc::new((self.fence.clone(), value)));
+        if let Some(last) = warp_last.as_deref_mut() {
+            *last = Some(fence.clone());
+        }
+        drop(warp_last);
+        Ok(fence)
     }
 
     /// Make every later wait fail, as on a removed device.
