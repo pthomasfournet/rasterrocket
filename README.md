@@ -53,6 +53,35 @@ read the notes before moving to the next one; an unpinned git dependency
 follows `master` and can break on any commit. Patch releases (2.x.y) fix
 bugs without API changes.
 
+## What's new in v2.6.1
+
+- **GPU pages: transparency groups and blend modes.** Under `--gpu-pages` a
+  page that draws transparency-group forms (isolated or not, at any constant
+  alpha, nested up to four deep) or paints under any of the sixteen blend
+  modes, the page group included, now renders on the device, byte-identical
+  to the CPU at 8 and 16 bits. Tested on Vulkan and CUDA (RTX 5070), llvmpipe,
+  and Direct3D 12 (RTX 2080 SUPER, WARP). Knockout groups, groups of another
+  colour space than the page's, soft masks inside a group or on a page-group
+  page, patterns and shadings still render on the CPU.
+- **Printing a PDF through on Windows.** `rrocket --print` hands an IPP queue
+  (the Microsoft IPP Class Driver) a PDF of the page images, with copies and
+  two-sided printing in the print ticket, where the queue accepts one and the
+  session is interactive; otherwise it prints through GDI as before, and says
+  why at `info`. `RR_PRINT_ROUTE=gdi|pdf` forces a route. Tested on an
+  emulated IPP printer only; no real printer has been handed a PDF.
+- **Scanned pages.** Gray output of scanned pages at 300 dpi takes 21 to 32 %
+  less CPU time (image sampler rows, a NEON gray reducer), byte-identical.
+- **Hardening.** The parsed operators of a Type 3 glyph and of a
+  tiling-pattern cell are bounded, so a small stream can no longer expand
+  into gigabytes; Direct3D 12 submissions on WARP run one at a time, which
+  avoids a crash inside the system WARP.
+- **Outlines.** An outline entry names the page the session renders on a
+  page tree whose counts mislead.
+- **Toolchain.** Rust 1.101 is the minimum; the kernels are compiled with
+  slangc 2026.24.2.
+
+Details and measurements are in [ROADMAP.md](ROADMAP.md) under "Current status" ("Released in v2.6.1").
+
 ## What's new in v2.6.0
 
 - **Image PDF with outline.** `rrocket --pdf INPUT OUTPUT` and

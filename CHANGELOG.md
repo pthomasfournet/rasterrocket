@@ -2,6 +2,61 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.6.1] - 2026-12-24
+
+### Bug Fixes
+
+- Direct3D 12 submissions on WARP run one at a time in the process
+- Entries name the session's page on a page tree whose counts mislead
+- Bound the parsed operators of a Type 3 glyph and of a tiling-pattern cell
+
+### Documentation
+
+- The sampler and gray reducer changes, with their measurements
+- Transparency groups on the GPU page device
+- Transparency groups on the Direct3D 12 page device, as run
+- A page larger than one band is offered to the GPU page device
+- Blend modes on the GPU page device
+- Blend modes on the Direct3D 12 page device, as run
+- The PDF pass-through print route, as run on an emulated IPP printer
+
+### Features
+
+- The per-page debug line of a GPU page gives its stage times
+- Transparency group records in the page command stream
+- The page raster's host model composites transparency groups as the CPU does
+- The page raster composites transparency groups on the device
+- Transparency group forms are recorded for the device page
+- Blend modes and the page group in the page command stream and its host model
+- The page raster blends on the device
+- Pages painted under blend modes render on the GPU page device
+- The PrintSchema ticket of a print job
+- Choose between the GDI and PDF routes of a Windows print job
+- A Windows print job as a PDF passed through to an IPP queue
+- --print passes a PDF through to IPP queues on Windows
+
+### Other
+
+- Compile the kernels with slangc 2026.24.2
+- Rust 1.101 is the minimum toolchain
+
+### Performance
+
+- A NEON kernel converts RGB rows to gray on aarch64
+- The sampler's vertical blend walks its rows as flat samples
+- The sampler's horizontal blend reads pairs of source columns
+
+### Refactor
+
+- The transparency group's region clamp is a function of its parameters
+
+### Testing
+
+- A structure decline is stale when none of its streams fails
+- Assert_identical names its two renders as what they are
+- The D3D12 floor-division probe holds on a WARP that miscompiles float to int64
+- Grouped pages render on the GPU page device identically, and refused groups name their reason
+
 ## [2.6.0] - 2026-12-24
 
 ### Bug Fixes
@@ -142,6 +197,7 @@ All notable changes to this project will be documented in this file.
 - Review upstream through 1cdd04065
 - The d3d12 backend holds clippy::undocumented_unsafe_blocks
 - Wording the spelling check accepts
+- Release v2.6.0
 
 ### Documentation
 
@@ -159,6 +215,7 @@ All notable changes to this project will be documented in this file.
 - Which runs leave a --pdf temporary file, and that it is safe to delete
 - Outline titles drop the language tags of a UTF-16BE string
 - The image PDF output (outline, information, JPEG pages, pdf_to_image_pdf, --pdf)
+- Prep v2.6.0 release notes
 
 ### Features
 
