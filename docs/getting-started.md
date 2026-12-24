@@ -50,7 +50,7 @@ With `cache`, the device image cache runs on the Vulkan device under `--backend 
 
 | Feature | Supported hardware | Libraries required |
 |---|---|---|
-| `d3d12` | A Direct3D 12 adapter with shader model 6.0 or later (tested: RTX 5070, AMD Radeon iGPU), or WARP | the in-box Direct3D 12 runtime; slangc 2026.20 and DXC 1.9.2609 at *build* time |
+| `d3d12` | A Direct3D 12 adapter with shader model 6.0 or later (tested: RTX 5070, AMD Radeon iGPU), or WARP | the in-box Direct3D 12 runtime; slangc 2026.24.2 and DXC 1.9.2609 at *build* time |
 
 `BackendPolicy::ForceD3d12` (`PDF_RASTER_BACKEND=d3d12`) opens the adapter `SessionConfig::d3d12_device` (`PDF_RASTER_D3D12_DEVICE`: an index, a name substring or `warp`) names, and with `gpu-icc` runs the ICC CMYK lookup table on it after the same exactness probe as Vulkan, byte-identical to the CPU, and with `cache` keeps the device image cache on it and draws cached images with its blit kernel, byte-identical to the CPU.  With `SessionConfig::gpu_pages` it renders qualifying pages whole on the adapter, or on the adapters `SessionConfig::gpu_devices` lists (`all` takes every hardware adapter, never WARP), byte-identical to the CPU.  `rrocket --backend d3d12` (built with `--features d3d12`) selects it, with `--d3d12-device` for the adapter.
 
@@ -58,7 +58,7 @@ With `cache`, the device image cache runs on the Vulkan device under `--backend 
 
 | Feature | Supported hardware | Libraries required |
 |---|---|---|
-| `cuda` | An NVIDIA GPU of `sm_75` or later (tested: RTX 5070, RTX 2080 SUPER, under Linux) | the NVIDIA driver; CUDA 13 (nvcc) and slangc 2026.20 at *build* time |
+| `cuda` | An NVIDIA GPU of `sm_75` or later (tested: RTX 5070, RTX 2080 SUPER, under Linux) | the NVIDIA driver; CUDA 13 (nvcc) and slangc 2026.24.2 at *build* time |
 
 `BackendPolicy::ForceCuda` with `SessionConfig::gpu_pages` (`--backend cuda --gpu-pages`) renders pages whole on the CUDA device `SessionConfig::cuda_device` (`PDF_RASTER_CUDA_DEVICE`) names, or on the devices of `gpu_devices`, from the Slang page kernels compiled through CUDA C++ to PTX, byte-identical to the CPU at 8 and 16 bits. CUDA under Windows and datacenter GPUs (A100, H100) are untested.
 
@@ -429,7 +429,7 @@ times faster; a damaged picture can decode differently per CPU), which on x86 ne
 assembler (`nasm` on Debian/Ubuntu and in Homebrew); arm64 builds assemble them with the C
 compiler. The CPU build
 needs nothing else; the GPU features add the CUDA 13 toolkit or the Vulkan SDK (`slangc`),
-and the GPU crate's `d3d12` feature slangc 2026.20 and DXC 1.9.2609 (install commands in the
+and the GPU crate's `d3d12` feature slangc 2026.24.2 and DXC 1.9.2609 (install commands in the
 [README](../README.md#build)).
 Build the CLI with `-p rasterrocket-cli`.  `cargo build --workspace` also builds the
 `pdf_bridge` reference crate, which needs a poppler source tree (`POPPLER_SRC`).

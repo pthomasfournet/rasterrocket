@@ -1348,7 +1348,7 @@ when nvcc works, real PTX is compiled regardless of features.  When nvcc fails
 under that cfg with a clear error pointing at the build host.  Slang→SPIR-V
 compile is gated on `CARGO_FEATURE_VULKAN`.  Slang→HLSL→DXIL compile is gated
 on `CARGO_FEATURE_D3D12` (`build_support/dxil_build.rs`) and requires
-slangc 2026.20 and DXC 1.9.2609; another version, or a missing compiler,
+slangc 2026.24.2 and DXC 1.9.2609; another version, or a missing compiler,
 fails the build with the install commands.  Slang→CUDA C++→PTX is gated on
 `CARGO_FEATURE_CUDA` and a working nvcc (`build_support/cuda_page_build.rs`):
 nvcc compiles with `-fmad=false`, since slangc does not carry the `precise`

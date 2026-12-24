@@ -841,7 +841,7 @@ Read when building the `rasterrocket-gpu` crate (the CUDA, Vulkan and D3D12 feat
 | `NVCC_CCBIN` | Windows: the host C++ compiler nvcc runs; set, the MSVC lookup is skipped. |
 | `NVJPEG2K_PATH` | Windows: the root of NVIDIA's nvJPEG2000 redistributable archive (`include`, `lib`, `bin`). |
 | `NVJPEG2K_INCLUDE_DIR` | The nvJPEG2000 header directory (`nvjpeg2k` builds); default `/usr/include/libnvjpeg2k/13`. |
-| `SLANGC` | The Slang compiler that builds the Vulkan shaders (`vulkan` builds) and the HLSL of the DXIL (`d3d12` builds, which require slangc 2026.20 exactly); default the Vulkan SDK's (`$VULKAN_SDK/bin/slangc`) when it exists, else `slangc` on `PATH`. |
+| `SLANGC` | The Slang compiler that builds the Vulkan shaders (`vulkan` builds) and the HLSL of the DXIL (`d3d12` builds, which require slangc 2026.24.2 exactly); default the Vulkan SDK's (`$VULKAN_SDK/bin/slangc`) when it exists, else `slangc` on `PATH`. |
 | `DXC` | The DirectX Shader Compiler that compiles the kernels to DXIL (`d3d12` builds, which require DXC 1.9.2609); default `dxc` on `PATH`. |
 
 ---

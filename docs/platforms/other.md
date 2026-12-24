@@ -36,7 +36,7 @@ tested. Please report what you find.
   `d3d12` feature, builds the CLI with it, installs the debug layer and
   runs the Direct3D 12 tests, the GPU crate's whole unit-test binary and
   the GPU-page and ICC parity suites on the pinned WARP software adapter;
-  its build needs slangc 2026.20 and DXC 1.9.2609.
+  its build needs slangc 2026.24.2 and DXC 1.9.2609.
 - **Build:** with the MSVC toolchain from `rustup`, the Visual Studio
   Build Tools; `--features av1-asm` (the AV1 decoder's assembly kernels)
   also needs, on x86-64, `nasm` on `PATH` (`choco install nasm`; the
@@ -115,7 +115,7 @@ tested. Please report what you find.
   Vulkan 1.1 and is listed as unusable (`Vulkan API below 1.3`). Other GPUs
   under Windows are untested.
 - **GPU (Direct3D 12):** the `d3d12` feature (`--backend d3d12`) needs
-  slangc 2026.20 and DXC 1.9.2609 on the build host, named by `SLANGC` and
+  slangc 2026.24.2 and DXC 1.9.2609 on the build host, named by `SLANGC` and
   `DXC` (the Vulkan SDK's own slangc is another release); at run time only the
   system's Direct3D 12 runtime. Tested on Windows 11 on the Ryzen 9 9900X3D
   machine: the RTX 5070, its AMD Radeon iGPU and WARP 1.0.22. Every fixture

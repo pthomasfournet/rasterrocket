@@ -4,14 +4,14 @@
 
 /// The slangc release every kernel is compiled with under `d3d12`:
 /// `slangc -v` prints exactly this.
-pub(crate) const SLANGC_VERSION: &str = "2026.20";
+pub(crate) const SLANGC_VERSION: &str = "2026.24.2";
 
 /// The DXC release the DXIL is compiled with: `dxc --version` prints it,
 /// with a fourth component, inside parentheses.
 pub(crate) const DXC_VERSION: &str = "1.9.2609";
 
 /// Whether `output`, the text `slangc -v` printed, is [`SLANGC_VERSION`]
-/// exactly; a build of a later commit (`2026.20-3-g…`) is another compiler.
+/// exactly; a build of a later commit (`2026.24.2-3-g…`) is another compiler.
 pub(crate) fn slangc_version_ok(output: &str) -> bool {
     output.trim() == SLANGC_VERSION
 }
@@ -105,10 +105,10 @@ mod tests {
 
     #[test]
     fn tool_version_checks() {
-        assert!(slangc_version_ok("2026.20\n"));
+        assert!(slangc_version_ok("2026.24.2\n"));
         assert!(!slangc_version_ok("2026.19\n"));
         assert!(!slangc_version_ok("2026.17-25-gc7954ebd1\n"));
-        assert!(!slangc_version_ok("2026.20-3-gabcdef\n"));
+        assert!(!slangc_version_ok("2026.24.2-3-gabcdef\n"));
         assert!(!slangc_version_ok(""));
 
         let linux = "libdxcompiler.so: 1.9(5512-01b62ad4)(1.9.2609.5)\n";
@@ -147,8 +147,8 @@ mod tests {
         let slangc = install_hint("slangc", "linux", "x86_64");
         assert!(
             slangc.contains(
-                "https://github.com/shader-slang/slang/releases/download/v2026.20/\
-                 slang-2026.20-linux-x86_64.tar.gz"
+                "https://github.com/shader-slang/slang/releases/download/v2026.24.2/\
+                 slang-2026.24.2-linux-x86_64.tar.gz"
             ),
             "{slangc}"
         );
@@ -159,14 +159,14 @@ mod tests {
         ] {
             let hint = install_hint("slangc", os, arch);
             assert!(
-                hint.contains(&format!("slang-2026.20-{os}-{arch}.tar.gz")),
+                hint.contains(&format!("slang-2026.24.2-{os}-{arch}.tar.gz")),
                 "{hint}"
             );
         }
         assert!(install_hint("slangc", "freebsd", "x86_64").contains("publishes no build"));
         assert!(
             install_hint("slangc", "windows", "x86_64")
-                .contains("slang-2026.20-windows-x86_64.zip")
+                .contains("slang-2026.24.2-windows-x86_64.zip")
         );
     }
 }

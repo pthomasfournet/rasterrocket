@@ -743,10 +743,10 @@ place of the system's, as the CI job `d3d12-warp` runs the tests (`RR_WARP_VERSI
 `pinned_warp_is_the_one_loaded` check it).  DXC 1.9.2609 publishes builds for Linux x86-64 and Windows only: a macOS
 or Linux aarch64 host builds DXC from the source of that release
 ([releases](https://github.com/microsoft/DirectXShaderCompiler/releases)) and names
-it in `DXC`, while slangc 2026.20 publishes builds for both
+it in `DXC`, while slangc 2026.24.2 publishes builds for both
 ([releases](https://github.com/shader-slang/slang/releases)).
 It needs two pinned compilers, and the build fails, printing the install commands,
-when either is missing or of another version: slangc **2026.20** exactly (the
+when either is missing or of another version: slangc **2026.24.2** exactly (the
 compiler of the Vulkan shaders too; `SLANGC` names it, else the Vulkan SDK's when
 `VULKAN_SDK` is set, else `PATH`'s) and DXC **1.9.2609** (`DXC` names it, else
 `PATH`'s), whose validator library must sit beside it so the containers are signed.
@@ -754,8 +754,8 @@ compiler of the Vulkan shaders too; `SLANGC` names it, else the Vulkan SDK's whe
 ```bash
 # Linux x86-64: slangc and DXC under ~/.local, on PATH through ~/.local/bin
 mkdir -p ~/.local/slang ~/.local/bin && cd ~/.local/slang
-curl -LO https://github.com/shader-slang/slang/releases/download/v2026.20/slang-2026.20-linux-x86_64.tar.gz
-tar xzf slang-2026.20-linux-x86_64.tar.gz && rm slang-2026.20-linux-x86_64.tar.gz
+curl -LO https://github.com/shader-slang/slang/releases/download/v2026.24.2/slang-2026.24.2-linux-x86_64.tar.gz
+tar xzf slang-2026.24.2-linux-x86_64.tar.gz && rm slang-2026.24.2-linux-x86_64.tar.gz
 ln -sf ~/.local/slang/bin/slangc ~/.local/bin/slangc
 mkdir -p ~/.local/dxc && cd ~/.local/dxc
 curl -LO https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/linux_dxc_2026_09_28.x86_x64.tar.gz
@@ -767,7 +767,7 @@ ln -sf ~/.local/dxc/bin/dxc ~/.local/bin/dxc
 ```powershell
 # Windows (PowerShell): both under C:\tools, named in the user's SLANGC and DXC
 $ProgressPreference = 'SilentlyContinue'
-Invoke-WebRequest https://github.com/shader-slang/slang/releases/download/v2026.20/slang-2026.20-windows-x86_64.zip -OutFile $env:TEMP\slang.zip
+Invoke-WebRequest https://github.com/shader-slang/slang/releases/download/v2026.24.2/slang-2026.24.2-windows-x86_64.zip -OutFile $env:TEMP\slang.zip
 Expand-Archive $env:TEMP\slang.zip -DestinationPath C:\tools\slang -Force
 Invoke-WebRequest https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/dxc_2026_09_29.zip -OutFile $env:TEMP\dxc.zip
 Expand-Archive $env:TEMP\dxc.zip -DestinationPath C:\tools\dxc -Force
@@ -804,7 +804,7 @@ The `CUDA_ARCH` environment variable sets the Compute Capability the PTX kernels
 | `cache` | Device-resident image cache (3-tier VRAM/host/disk) | CUDA, Vulkan, or Direct3D 12 with `d3d12` |
 | `vaapi` | Linux iGPU/dGPU JPEG decode (tested on an AMD iGPU; untested on Intel) and `--backend vaapi` (dormant: shares `GPU_JPEG_THRESHOLD_PX`) | `libva.so.2` + DRM render node |
 | `vulkan` | Vulkan compute backend (cross-vendor; see [Tested hardware](#tested-hardware)) for whole-page rendering (`--gpu-pages`: fills, strokes, text, images, forms, path clips and soft masks, byte-identical to the CPU), and with `cache` / `gpu-icc` for the image cache and ICC lookup table | Vulkan 1.3+ ICD. Slang shaders compiled to SPIR-V via `slangc` from the `LunarG` Vulkan SDK |
-| `d3d12` (Windows) | `BackendPolicy::ForceD3d12`: the Direct3D 12 compute backend, with `gpu-icc` for the ICC lookup table, `cache` for the device image cache and its blit kernel, and `SessionConfig::gpu_pages` / `gpu_devices` for whole pages on one or several adapters. `rrocket` forwards it (`--backend d3d12`, `--d3d12-device`) | A Direct3D 12 adapter with shader model 6.0 or later, or WARP. slangc 2026.20 and DXC 1.9.2609 at build time |
+| `d3d12` (Windows) | `BackendPolicy::ForceD3d12`: the Direct3D 12 compute backend, with `gpu-icc` for the ICC lookup table, `cache` for the device image cache and its blit kernel, and `SessionConfig::gpu_pages` / `gpu_devices` for whole pages on one or several adapters. `rrocket` forwards it (`--backend d3d12`, `--d3d12-device`) | A Direct3D 12 adapter with shader model 6.0 or later, or WARP. slangc 2026.24.2 and DXC 1.9.2609 at build time |
 | `bundled-fonts` (**on by default**) | Noto fallback faces for Greek, Cyrillic, Hebrew, Arabic, Devanagari, Thai, Bengali, Tamil, Armenian, Georgian, Ethiopic and symbols compiled into the binary (~0.75 MB, SIL OFL 1.1; CJK is left to installed faces), drawn for a character of a non-embedded font that no installed face covers, so a server without fonts still draws these scripts. `--no-default-features` builds without them | none |
 | `comic` (**on by default**, CLI only) | Comic-archive input (`.cbz`, `.cb7`, `.cbt`, `.cbr` with JPEG, PNG, WebP, TIFF, JPEG XL and AVIF pages). A PDF-only build, `--no-default-features --features bundled-fonts`, drops 52 of the 172 packages the default build links and refuses comic input | none |
 | `av1-asm` (CLI only) | The AV1 decoder's assembly kernels for AVIF comic pages: about six times faster, but a damaged picture can decode differently per CPU; implies `comic` | `nasm` on x86 |
