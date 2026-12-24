@@ -43,7 +43,7 @@ use gpu::backend::BackendError;
 use gpu::backend::cuda::CudaBackend;
 #[cfg(all(windows, feature = "d3d12"))]
 use gpu::backend::d3d12::D3d12Backend;
-use gpu::backend::page_device::PageDevice;
+use gpu::backend::page_device::{PageDevice, PageTimes};
 #[cfg(feature = "vulkan")]
 use gpu::backend::vulkan::VulkanBackend;
 use pdf_interp::renderer::{CanvasBuffers, DevicePage, DeviceRecording, PageRenderer};
@@ -628,6 +628,25 @@ pub(crate) fn offer<'a>(
     )
 }
 
+/// The stages of a device page as the per-page debug line reports them,
+/// in milliseconds: the host stages in order, then the device stages,
+/// which lie within the host's `record` and `wait`.
+fn stage_times(times: PageTimes) -> String {
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    format!(
+        " (host ms: prepare {:.3}, write {:.3}, record {:.3}, wait {:.3}, read {:.3}; \
+         device ms: upload {:.3}, raster {:.3}, download {:.3})",
+        ms(times.prepare),
+        ms(times.write),
+        ms(times.record),
+        ms(times.submit_wait),
+        ms(times.read),
+        ms(times.device_upload),
+        ms(times.device_raster),
+        ms(times.device_download),
+    )
+}
+
 impl<B: SessionDevice> DevicePages<B> {
     /// Offer `job`'s page to one of these devices, as [`offer`] describes.
     ///
@@ -690,17 +709,21 @@ impl<B: SessionDevice> DevicePages<B> {
         }
         let outcome = match recording {
             Some(DeviceRecording::Recorded(page)) => {
+                let debug = log::log_enabled!(log::Level::Debug);
                 #[cfg(test)]
-                let painted = TestFaults::take(&self.faults.fail_next)
-                    .map_or_else(|| renderer.paint_device_page(claim.backend, &page), Err);
+                let painted = TestFaults::take(&self.faults.fail_next).map_or_else(
+                    || renderer.paint_device_page(claim.backend, &page, debug),
+                    Err,
+                );
                 #[cfg(not(test))]
-                let painted = renderer.paint_device_page(claim.backend, &page);
+                let painted = renderer.paint_device_page(claim.backend, &page, debug);
                 match painted {
-                    Ok(()) => {
+                    Ok(times) => {
                         let commands = u32::try_from(page.len()).unwrap_or(u32::MAX);
                         log::debug!(
-                            "page {}: rendered on the GPU from {commands} commands",
-                            job.page_num
+                            "page {}: rendered on the GPU from {commands} commands{}",
+                            job.page_num,
+                            times.map_or_else(String::new, stage_times)
                         );
                         self.count_rendered(&claim);
                         return Ok(Offer::Done(renderer, DevicePage::Rendered { commands }));

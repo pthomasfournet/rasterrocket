@@ -284,6 +284,11 @@ impl PageDevice for VulkanBackend {
         self.render_page_with(page, out, stride, None, pipeline::KernelId::PageRasterPaths)
     }
 
+    /// Whether the compute queue writes timestamps (`timestampValidBits`).
+    fn page_times(&self) -> bool {
+        timestamps::StageClock::valid_bits(&self.device) != 0
+    }
+
     /// The device stages are timed by timestamps of the compute queue;
     /// a queue that writes none fails the page before anything is staged.
     fn render_page_timed<S: PageSample>(

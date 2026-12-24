@@ -151,13 +151,18 @@ pub trait PageDevice: GpuBackend + Sized {
         stride: usize,
     ) -> Result<()>;
 
+    /// Whether the device measures its stages: [`Self::render_page_timed`]
+    /// fails on a device that does not, before anything is staged.
+    #[must_use]
+    fn page_times(&self) -> bool;
+
     /// As [`Self::render_page`], and return the duration of each of the
     /// page's stages, summed over its bands.
     ///
     /// # Errors
     ///
-    /// As [`Self::render_page`]; also when the device writes no
-    /// timestamps, before anything is staged.
+    /// As [`Self::render_page`]; also when the device does not measure its
+    /// stages ([`Self::page_times`]), before anything is staged.
     fn render_page_timed<S: PageSample>(
         &self,
         page: &PageCommands,

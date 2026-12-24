@@ -33,12 +33,19 @@ impl StageClock {
     /// the three.
     pub(super) const COUNT: u32 = 4;
 
+    /// Whether `queue` reports a timestamp frequency
+    /// (`GetTimestampFrequency`) other than 0.
+    pub(super) fn available(queue: &ID3D12CommandQueue) -> bool {
+        // SAFETY: `queue` is live.
+        unsafe { queue.GetTimestampFrequency() }.is_ok_and(|frequency| frequency != 0)
+    }
+
     /// The clock of the compute queue `queue` of `device`.
     ///
     /// # Errors
     ///
-    /// When the queue reports no timestamp frequency, or the heap or the
-    /// read-back buffer cannot be created.
+    /// When the queue reports no timestamp frequency ([`Self::available`]),
+    /// or the heap or the read-back buffer cannot be created.
     pub(super) fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Self> {
         // SAFETY: `queue` is live; a compute queue supports timestamps.
         let frequency = unsafe { queue.GetTimestampFrequency() }

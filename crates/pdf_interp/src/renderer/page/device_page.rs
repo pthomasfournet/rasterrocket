@@ -36,9 +36,10 @@
 
 use color::{Sample, SampleDepth};
 use gpu::backend::BackendError;
-use gpu::backend::page_device::PageDevice;
+use gpu::backend::page_device::{PageDevice, PageTimes};
 use gpu::page::{
-    AreaPath, CoverageRows, PAGE_COMMANDS_MAX_BYTES, PageCommands, PageCommandsError, PixelBounds,
+    AreaPath, CoverageRows, PAGE_COMMANDS_MAX_BYTES, PageCommands, PageCommandsError, PageSample,
+    PixelBounds,
 };
 use raster::clip::Clip;
 use raster::coverage::{AreaOutline, CoverageTable};
@@ -342,7 +343,8 @@ impl PageRenderer<'_> {
     }
 
     /// Render `page`, a recording of this page, on `backend` into the
-    /// canvas.
+    /// canvas, and return the duration of its stages when `timed` and the
+    /// device measures them ([`PageDevice::page_times`]).
     ///
     /// # Errors
     ///
@@ -352,15 +354,29 @@ impl PageRenderer<'_> {
         &mut self,
         backend: &B,
         page: &PageCommands,
-    ) -> Result<(), BackendError> {
+        timed: bool,
+    ) -> Result<Option<PageTimes>, BackendError> {
+        fn paint<B: PageDevice, S: PageSample>(
+            backend: &B,
+            page: &PageCommands,
+            out: &mut [S],
+            stride: usize,
+            timed: bool,
+        ) -> Result<Option<PageTimes>, BackendError> {
+            if timed && backend.page_times() {
+                backend.render_page_timed(page, out, stride).map(Some)
+            } else {
+                backend.render_page(page, out, stride).map(|()| None)
+            }
+        }
         match &mut self.target.canvas {
             PageCanvas::Rgb(bitmap) => {
                 let stride = bitmap.stride;
-                backend.render_page(page, bitmap.data_mut(), stride)
+                paint(backend, page, bitmap.data_mut(), stride, timed)
             }
             PageCanvas::Rgb16(bitmap) => {
                 let stride = bitmap.stride;
-                backend.render_page(page, bitmap.data_mut(), stride)
+                paint(backend, page, bitmap.data_mut(), stride, timed)
             }
             PageCanvas::Gray(_) | PageCanvas::Ink(_) | PageCanvas::Ink16(_) => {
                 Err(BackendError::msg("a device page paints an RGB canvas"))

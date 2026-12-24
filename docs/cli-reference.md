@@ -789,7 +789,7 @@ Read at run time:
 | `TMPDIR` | any | The directory of the `--print` spool; unset, `/var/tmp` where it exists, else the system's temporary directory. |
 | `VULKAN_SDK` | `vulkan`, macOS | An absolute path whose `lib/libvulkan.1.dylib` is tried when the default Vulkan loader is not found; see [macOS](platforms/macos.md#vulkan-through-moltenvk). |
 | `XDG_CACHE_HOME`, `HOME` | `vulkan` | The Vulkan pipeline cache is kept at `$XDG_CACHE_HOME/rasterrocket/vulkan_pipeline_cache-<vendor>-<device>-<driver>-<uuid>.bin`, one file per device and driver, else under `$HOME/.cache`; with neither set, no pipeline cache is kept. |
-| `RUST_LOG` | any | The log filter (`env_logger` syntax); default `warn`. `RUST_LOG=debug` adds the device choices, `RUST_LOG=rasterrocket=debug` where each `--gpu-pages` page rendered. |
+| `RUST_LOG` | any | The log filter (`env_logger` syntax); default `warn`. `RUST_LOG=debug` adds the device choices, `RUST_LOG=rasterrocket=debug` where each `--gpu-pages` page rendered, and for a page rendered on a device the time of each stage in milliseconds: the host's (`prepare`, `write`, `record`, `wait`, `read`, in order) and the device's (`upload`, `raster`, `download`, which lie within the host's `record` and `wait`). A device that measures no stages (a Vulkan compute queue without timestamps) reports none. |
 
 Read when building the `rasterrocket-gpu` crate (the CUDA, Vulkan and D3D12 features):
 

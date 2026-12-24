@@ -694,6 +694,11 @@ impl PageDevice for CudaBackend {
             .map_err(|e| self.lost_cause(e))
     }
 
+    /// Every CUDA stream records events.
+    fn page_times(&self) -> bool {
+        true
+    }
+
     /// The device stages are timed by CUDA events recorded on the stream
     /// between them.
     fn render_page_timed<S: PageSample>(

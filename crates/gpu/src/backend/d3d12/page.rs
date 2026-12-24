@@ -397,6 +397,11 @@ impl PageDevice for D3d12Backend {
         self.render_page_with(page, out, stride, None, KernelId::PageRasterPaths)
     }
 
+    /// Whether the compute queue reports a timestamp frequency.
+    fn page_times(&self) -> bool {
+        StageClock::available(&self.device.queue)
+    }
+
     /// The device stages are timed by timestamp queries of the compute
     /// queue at its `GetTimestampFrequency`.
     fn render_page_timed<S: PageSample>(

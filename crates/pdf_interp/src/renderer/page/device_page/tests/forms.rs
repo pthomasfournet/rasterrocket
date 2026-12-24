@@ -254,8 +254,10 @@ fn annotation_appearances_record_with_the_page() {
                     panic!("the annotation was refused");
                 };
                 assert!(page.len() > 4, "the appearance was not recorded");
-                r.paint_device_page(backend.as_ref()?, &page)
+                let times = r
+                    .paint_device_page(backend.as_ref()?, &page, false)
                     .expect("device page");
+                assert_eq!(times, None, "an untimed page reports no times");
             }
             Some(super::samples(&r))
         };

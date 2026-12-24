@@ -327,6 +327,11 @@ fn a_timed_page_is_the_untimed_page_on<B: PageDevice>(backend: &B) {
     backend
         .render_page(&page, &mut plain, row)
         .expect("render_page");
+    if !backend.page_times() {
+        assert!(backend.render_page_timed(&page, &mut stamped, row).is_err());
+        assert!(stamped.iter().all(|&s| s == 1), "nothing was rendered");
+        return;
+    }
     for _ in 0..2 {
         let times = backend
             .render_page_timed(&page, &mut stamped, row)

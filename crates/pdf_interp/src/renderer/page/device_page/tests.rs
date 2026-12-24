@@ -153,7 +153,10 @@ fn device_aa(
     assert_eq!(page.depth(), depth);
     assert!(paths || !page.has_paths(), "outlines recorded as outlines");
     if let Some(backend) = backend {
-        r.paint_device_page(backend, &page).expect("device page");
+        let times = r
+            .paint_device_page(backend, &page, true)
+            .expect("device page");
+        assert_eq!(times.is_some(), backend.page_times());
     } else {
         let model = gpu::page::reference::render_page(&page).expect("host model");
         let row = width as usize * 3;

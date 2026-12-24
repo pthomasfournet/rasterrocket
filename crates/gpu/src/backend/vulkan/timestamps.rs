@@ -32,25 +32,30 @@ impl StageClock {
     /// the three.
     pub(super) const COUNT: u32 = 4;
 
+    /// The bits of a timestamp `device`'s compute queue writes
+    /// (`timestampValidBits`): 0 when it writes no timestamps.
+    pub(super) fn valid_bits(device: &DeviceCtx) -> u32 {
+        // SAFETY: the instance and the physical device outlive `device`.
+        let families = unsafe {
+            device
+                .instance
+                .get_physical_device_queue_family_properties(device.phys)
+        };
+        families
+            .get(device.compute_queue_family as usize)
+            .map_or(0, |f| f.timestamp_valid_bits)
+    }
+
     /// The clock of `device`'s compute queue.
     ///
     /// # Errors
     ///
-    /// When the compute queue family writes no timestamp bits, or the
-    /// query pool cannot be created.
+    /// When the compute queue family writes no timestamp bits
+    /// ([`Self::valid_bits`]), or the query pool cannot be created.
     pub(super) fn new(device: Arc<DeviceCtx>) -> Result<Self> {
+        let bits = Self::valid_bits(&device);
         // SAFETY: the instance and the physical device outlive `device`.
-        let (families, props) = unsafe {
-            (
-                device
-                    .instance
-                    .get_physical_device_queue_family_properties(device.phys),
-                device.instance.get_physical_device_properties(device.phys),
-            )
-        };
-        let bits = families
-            .get(device.compute_queue_family as usize)
-            .map_or(0, |f| f.timestamp_valid_bits);
+        let props = unsafe { device.instance.get_physical_device_properties(device.phys) };
         if bits == 0 {
             return Err(BackendError::msg(
                 "render_page_timed: the device's compute queue writes no timestamps",
