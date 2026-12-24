@@ -2,6 +2,339 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.6.0] - 2026-12-24
+
+### Bug Fixes
+
+- Name a D3D12 selector's adapter without creating a device
+- A halftone region with one pattern decodes no bitplanes
+- Decide the colour space as libjpeg-turbo does
+- Mark-base searches and Khmer coeng reordering
+- Honour fallback positioning feature selection
+- Align exact-fit Arabic stretch tiles at signed scales
+- Reset cross-stream kern pairs and flag their chains
+- Feature masks, AAT ranges and tracking, fallback marks, Hangul
+- Indic initial matras and vowel-constraint dotted circles
+- Keep GPOS positioning flags consistent
+- Simple kerx kerning alongside GPOS, no zero attachments
+- Centre short-word stch tiles, cap the repeat count
+- USE symbol clusters, spaces and ZWNJ word boundaries
+- Default ignorables no longer bypass vowel constraints
+- AAT final feature event, non-monotone cluster flag ranges
+- Round scaled glyph extents outward on both axes
+- Port HarfBuzz's four shaping fixes after 15.2.0
+- An empty buffer is not shaped
+- Charge only non-advancing AAT state-machine transitions
+- Legacy Arabic nominal mappings for default variation sequences
+- Feature masks after a failure, AAT feature-range ends
+- Charge non-advancing AAT contextual and ligature actions
+- Joiner runs and Egyptian openers matched in the grammars
+- Accept a space before a variation setting's value
+- Zero appended positions, retire a failed separate output
+- Honour AAT table counts, resume kerx after skipped glyphs
+- Subsampled chroma is up-sampled as libjpeg's fancy up-sampling
+- The vendored check counts only commits the review does not reach
+- Language tags read up to 255 bytes
+- Stale DICT operands kept out of the CFF FontMatrix
+- CFF charset lookups stop at the glyph count
+- Extension lookups of mixed subtable types are malformed
+- Bound Charmap::codes, unknown avar versions, variation sizes
+- CINDEX and MINDEX depths checked against the stack
+- DELTAP and DELTAC skip invalid operands
+- Super-rounding computed in 64 bits
+- MSIRP sets a twilight point's original position
+- SHZ shifts every point but the phantom ones
+- The obsolete AA instruction pops its operand
+- Charge the links of cursive attachment chains
+- A required GPOS kern replaces the legacy table
+- Three Unicode 18 Arabic modifier marks
+- The default shaper is recognised in every build
+- Metadata limits, any APP14 transform, clearer refusals
+- A component takes its quantization table at its first scan
+- Damaged sequential scans are decoded as libjpeg does
+- A failed allocation of a frame's buffers is an error
+- Strict mode reaches the bit-plane decoder
+- Packets of codestreams of 256 components and more
+- Precinct positions computed directly, without overflow
+- Signed palette indices are read without the level shift
+- SYCC and YCCK chroma of a precision other than the luma's
+- No overflow converting 31-bit CIELab components
+- Component transform, wavelet and marker flags follow each tile
+- Decoded samples are clamped to the range of their precision
+- No overflow on a full row of 2^32 - 1 columns
+- Read an aggregate's symbol IDs as fixed-length codes
+- A refinement region beyond i32::MAX lies outside the page
+- Form nesting is bounded per page, across pattern cells
+- A page's content is executed as it is read
+- The CID-keyed Type 1 reader bounds its subroutine entries and its CIDs
+- The bodies of parsed stream objects are kept within a budget
+- A stroke is the same in a band, a tile and the whole page
+- Round caps and joins are flattened to the device tolerance
+- A lossy image decodes to the same samples at every SIMD level
+- The colour converter is pinned to one release
+- A backslash before an ordinary character keeps the character
+- Unpack_mono_row checks its buffers in release builds
+- --deskew accepts a gray output profile; PDF_RASTER_BACKEND=vaapi is refused without VA-API
+- GPU set-up retries failures, sizes the CUDA cache, skips VA-API under auto
+- The disk image cache keeps to its budget across sessions
+- NPP deskew fills its own stream context
+- CUDA kernels are compiled without --use_fast_math
+- The CUDA image cache waits for an upload from borrowed memory
+- A lost Vulkan device keeps the Vulkan loader loaded
+- ICC profiles are parsed from the tags the conversions read
+- A page re-rendered after a device refusal shares its tint budget
+- The driver calls of the NPP stream context are declared with it
+- A dictionary value written as an indirect reference reads as its referent
+- The page iterators own their arguments
+- JPEG-compressed TIFF chunks are decoded with the local JPEG fork
+- Derived values are held under a byte budget, and equal ICC profiles compile once
+- The document font store holds fonts under a byte budget
+- A DCTDecode image honours /DecodeParms /ColorTransform
+- A gray ICC profile's device-to-PCS table converts its colours
+- The sRGB working space uses one matrix in both directions
+- A transfer function maps a shading's or pattern's colours, not the pixels it leaves uncovered
+- Page-group and overprint detection inherit each resource category as the renderer does
+- The rendering intents used inside tiling-pattern cells count as the page's
+- Under overprint a tiling cell keeps overprint unless a knocking-out paint reaches a pixel
+- An RGB profile with two equal tone curves converts each channel through its own
+- Finished diagnostics carry the abort reason; set-up calls refuse to follow execution
+- The nvJPEG2000 declarations are asserted against the header
+- A CUDA context left unusable by a driver error is latched lost
+- Take the wider of an image and its mask for the PPI hint
+- Build the SIMD tiers' x86-only state only on x86-64
+- State the invariant of every unsafe block in the CUDA, nvJPEG, NPP and VA-API modules
+- Leave an intent whose table a source profile lacks uncompensated
+- Compensate perceptual ICC colours into the v4 working space and detect blacks per intent
+- Vulkan backends share one instance and open and close one at a time
+- A PDF writer refuses a CMYK ICC profile
+- A PDF page side is finite and at most 1 000 000 points
+- A banded JPEG page reserves its samples once, fallibly
+- The over-long PDF message names no printing
+- A print document that cannot be completed is reported in the failure's own words
+- Every --pdf failure message names the output
+- The help of --pdf names everything refused with it
+- A CMYK output profile under --pdf is refused for what the PDF holds
+- --pdf refuses an output with no file name
+- Bound the name-tree walk by a work budget
+- Number outline pages as the session numbers them
+- A /Dest that resolves to null falls back to the action
+- Drop language tags from UTF-16BE text strings
+- A failed page stops the higher pages of its window
+- Refuse an unusable dpi and a raised token before writing
+- Licence texts for mimalloc 3.7.3 and blake2s_simd 1.0.5
+- GpuCtx::init_on uses its ordinal in a build without NVCC
+- The CUDA failure messages are tested without the driver library
+- The device blit and the device page tests name the gray canvas
+- The Unix-only replaceable-file test imports its function itself
+
+### Chores
+
+- Review upstream through f9e95c6a3
+- Ship the Unicode data licence notice
+- Review upstream through d8a240822
+- Review upstream through cf0a9e077
+- Review upstream through cf0a9e077
+- Review upstream through d7d15267d
+- Review upstream through d07c56c6
+- Review upstream through b2a41ae0e
+- Review upstream through 715b154b4
+- Review upstream through 715b154b4
+- Review upstream through 1cdd04065
+- The d3d12 backend holds clippy::undocumented_unsafe_blocks
+- Wording the spelling check accepts
+
+### Documentation
+
+- Direct3D 12 start-up is level with Vulkan's
+- Record the upstream review through 0.16.2
+- Plan video capture (HDMI / DisplayPort) as a page input
+- The vendored forks' upstream review of 2026-12-23
+- Examples keep their pages, and stale claims are corrected
+- The page iterators' signatures carry + use<>
+- The documented git dependency pins a release tag
+- Colour-managed output is outside the cross-build byte identity
+- The page GPU benchmark on the RTX 5070, Vulkan and CUDA
+- Vulkan's page-raster spread on the RTX 5070 is the card's idle clocks
+- The packed rows' 2080 page suite runs in parallel
+- Which runs leave a --pdf temporary file, and that it is safe to delete
+- Outline titles drop the language tags of a UTF-16BE string
+- The image PDF output (outline, information, JPEG pages, pdf_to_image_pdf, --pdf)
+
+### Features
+
+- **breaking** Report which page budget a render exceeded as a value
+- **breaking** Say which of its five outcomes refused an encrypted document
+- Evaluate every ICCBased source conversion first-party
+- Evaluate output-profile conversions first-party
+- Evaluate soft proofs and table group spaces first-party
+- The CUDA device is chosen by PDF_RASTER_CUDA_DEVICE
+- Draw layered scans as their text layers alone (--text-layers-only)
+- An advisory reviewed for a fork no longer fails the weekly check
+- PageBuffer renders 16-bit gray into a caller buffer, deskewed or not
+- Decode at 1/2, 1/4 or 1/8 of the frame's size
+- --draft-jpeg decodes a JPEG drawn at a fraction of its size at that size
+- **breaking** Pixels and BandBitmap are non_exhaustive
+- Render device pages past the binding limit or memory in bands
+- Offer a page larger than one band to the GPU page device
+- Render device pages on CUDA
+- Run the page GPU benchmark on CUDA
+- Document information in the PDF writer, and byte-identical output as a promise
+- A document outline in the PDF writer
+- JPEG page images and an explicit page size in the PDF writer
+- Read a document's outline (RasterSession::outline)
+- A document's outline as the entries of an image PDF (outline_entries)
+- One call from a PDF to an image-only PDF (pdf_to_image_pdf)
+- --pdf writes the pages as one PDF of page images
+
+### Other
+
+- Take the semver-compatible updates
+- A seven-day dependency cooldown, and Cargo's unused-dependency lint clean
+- Clean under Rust 1.101's clippy
+- Actions/checkout v7, actions/cache v6
+- Take the updates of 2026-12-23
+- Rars 0.13.4, with a stand-in for its chrono dependency
+- Mimalloc 3.7.3
+- A test step that runs no test fails
+- The input-profile and soft-proof suites run against transicc
+- Weekly fuzzing keeps its corpus and seeds the JBIG2 and CCITT targets
+- The instruction-count job fails on a failed render; bench tests run
+- The tag is pushed only after CI passes on the release commit
+- The weekly fork check fails on an advisory, not on upstream churn
+- The AV1 decoder's assembly kernels are opt-in
+- The font forks' test data comes from crates.io
+- Pin-project-lite moves off a yanked release
+- Comic-archive input is the comic feature, on by default
+- A default build targets the architecture's baseline, not the host CPU
+- The vendored forks declare their upstream's minimum toolchain
+- Compile and lint the Linux GPU features; run Vulkan on lavapipe
+- Release binaries carry the third-party notices
+- Time the 300 dpi gray output path stage by stage
+- Nvcc's warnings are passed on as cargo warnings
+- Take only cudarc's driver and nvrtc bindings
+- Format the vector-tier test module's lint expectation
+- Debug builds optimise the image decoder forks
+- Merge branch 'audit-1126-hostile-input'
+
+The dependency updates and fork reviews of 2026-12-23 meet the branch in
+the JPEG fork (reduced-size block sizing with quantization tables taken at
+a component's first scan), the JPEG 2000 fork (samples clamped to their
+precision at the shared SIMD level) and the converter pin (moxcms =0.9.3).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+- The release build installs no assembler
+- Tempfile 3.10 is the floor, the first release with Builder::permissions
+- Merge branch 'image-pdf'
+
+### Performance
+
+- Create one D3D12 device per adapter the choice needs
+- The 4x4 IDCT uses the NEON transform on aarch64
+- AC refinement folds the whole block to test for zeros
+- Inline first-match paths, batch skip budget charges
+- Chained format 3 coverage cache, short-run buffer setup
+- Faster simple and legacy kern pair searches
+- Inline glyph matching, pass rule entries to the skipper
+- Binary-search user feature ranges on monotone clusters
+- Charge skipped glyphs 1/32 of a work unit
+- Read the arithmetic-coded data ahead and compare once per MPS
+- Decode generic regions from word windows
+- Decode refinement regions from word windows
+- Mask only the outer words when combining bitmaps
+- Each page is its own thread-pool job
+- A matrix/TRC profile's black point is computed from its tags
+- Store an opaque image row the clip admits whole as sampled
+- Read a 1:1 image row straight from the decoded samples
+- Composite an antialiased glyph a row at a time
+- Stream long fills only while the canvases overflow the cache
+- Reduce RGB to gray with an AVX2 kernel on every build
+- Score a deskew angle by runs of equal-offset columns
+- Find a packed row's colour changes 64 pixels at a time
+- Pack bilevel rows from the sign bits of eight pixels
+- Filter PNG rows Up or None when their neighbours predict them
+- Train the PGO profile on PNG output too
+- Copy a non-isolated group's backdrop only when it is read
+- Reduce transparent runs of a soft mask and a page group at once
+- Composite constant-alpha spans without a shape through the aa pipe
+- Read dictionaries from the object cache without copying them
+- Find a stream's end by substring search
+- Inflate an image into the length its dictionary gives
+- Undo the PNG predictor in place
+- Read a stream's undecoded bytes in place
+- Build annotation appearance resources once per page
+- Walk a coverage row's cells without per-cell tests
+- Build a glyph's composite colour vectors once
+- Divide by 255 with one multiply in the AVX-512 composite
+- Decide an antialiased fill's paint once
+- Reuse the coverage rasteriser's vectors across fills
+- Keep curve subdivision storage per thread
+- Index the MQ tables without bounds checks
+- Reconstruct coefficients without branches
+- The CUDA context loads each PTX module once
+- The CUDA blit's page buffer is lent from a pool on the context
+- Render_channel renders pages ahead of its consumer
+- Unpack sub-byte image samples a byte at a time
+- Composite a masked image a row at a time
+- Narrow the clip rectangle to the pixels a path clip passes
+- Skip the samples a mask hides and store 1-bit stencil rows
+- Deflate PNG output at level 2
+- A simple font's fallback glyphs sit in a 256-entry table
+- NvJPEG2000 decodes into one interleaved buffer
+- Image resampling, sampling and ICC matrix conversion at AVX2 width
+- Look a glyph up for its advance only when the code has no width
+- Type 4 integer operands without a trunc call, roll without a division
+- One render thread per physical core by default
+- Keep the 8-bit output's vector operations inline
+- No closures on the 8-bit conversion's vector path
+- The page raster writes packed rows
+- Size the wavelet buffers once
+- Line-based inverse wavelet transform
+- The 9-7 filter scales band rows as it copies them
+- Dequantize code blocks at the CPU's SIMD width
+- Sixteen-lane wavelet lifting at the AVX-512 level
+- Eleven-bit Huffman lookahead
+- Fewer copies in the TIFF and JPEG writers
+- Whole-row kernels for solid gray paints
+- Gray output renders on a gray canvas
+- A whole-image JPEG page is coded from the bitmap's rows
+
+### Refactor
+
+- Remove unused public items of the colour and raster crates
+- Hold a renderer's paint target as one value
+- Hold a renderer's stream context as one value
+- Carry a page's shared state between its renderers whole
+- Name every RasterOptions field where the session is built
+- CUDA driver calls of the decoders and deskew go through cudarc
+- Return a typed cause from the image decoders
+- Make the SIMD kernels that need only CPU features safe
+- Group a renderer's GPU devices and fold child counts
+- Remove the unused stroke-adjust mode
+- Pass a fill's geometry as one FillShape
+- Split the parsed arguments from the resolved configuration
+- Take path arguments as PathBuf and OsString
+- Name a canvas's samples once
+- The decoder reclaim guard is a std DropGuard
+- Restore the page band override with std::mem::DropGuard
+- The text-string decoder moves to the parser crate
+- A JPEG page's state holds its validated size
+- One check that an existing output can be replaced
+- Name the spool's page destination for the spool, not for printing
+
+### Testing
+
+- Malformed streams and unusual channel layouts
+- The retained-memory test reads Ahem from tests/fixtures/fonts
+- Restore the gray-table ICC tests beside the shared-profile ones
+- SIMD tier tests show their skips; CI fails a skip on a CPU with the tier
+- Every nvJPEG2000 structure decline fails on the device
+- Media annotations in their full structure are reported
+- A darkest colorant lighter than L* 50 is no black point
+- Size the D3D12 view-limit pages for packed rows
+- The full PDF, a tagged file's numbering, bilevel JPEG pages
+- The PDF modules' unit tests share one gray bitmap helper
+- --pdf page sizes under --rotate, --crop and --split-spreads, the outline of split spreads, outputs that cannot be written
+
 ## [2.5.0] - 2026-11-20
 
 ### Bug Fixes
@@ -118,6 +451,7 @@ All notable changes to this project will be documented in this file.
 - Allow DXC's -Fo and PowerShell's -ccontains; spell out a column header
 - Allow JPEG 2000's Psot
 - Parked D3D12 review minors
+- Release v2.5.0
 
 ### Documentation
 
@@ -181,6 +515,7 @@ All notable changes to this project will be documented in this file.
 - Prep v2.5.0 release notes
 - V2.5.0 notes state render_channel's memory per open channel
 - README opens with the project banner
+- Refresh the v2.5.0 changelog
 
 ### Features
 

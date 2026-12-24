@@ -52,64 +52,58 @@ read the notes before moving to the next one; an unpinned git dependency
 follows `master` and can break on any commit. Patch releases (2.x.y) fix
 bugs without API changes.
 
-## What's new in v2.5.0
+## What's new in v2.6.0
 
-- **Direct3D 12 (Windows, opt-in).** `--backend d3d12` (`BackendPolicy::ForceD3d12`, `--features d3d12`) runs the ICC lookup table, the image cache and `--gpu-pages` (one adapter or `--gpu-devices`) on a Direct3D 12 adapter, byte-identical to the CPU at 8 and 16 bits; `--d3d12-device` picks the adapter. The build needs slangc 2026.20 and DXC 1.9.2609; see [Build](#build).
-- **CUDA and Vulkan on Windows.** The CUDA features (CUDA 13.4 or later with the Visual Studio 2026 Build Tools) and the `vulkan` feature (the LunarG SDK's slangc) build and run on Windows; a lost Vulkan device names a GPU timeout (TDR) as its likely cause there.
-- **GPU pages on several devices.** `--gpu-devices LIST|all` (`SessionConfig::gpu_devices`) spreads one session's GPU pages over several Vulkan devices or Direct3D 12 adapters, each page taking the device where it expects the shortest wait. Every page that may render on a device now waits for it rather than falling to the CPU; `RasterSession::device_page_counts()` and the `GPU pages:` summary say where each page went and why (`DevicePageCounts`, with `device_limit` for pages a device declined for its limits or memory, kept apart from the failures that retire it, and banded pages counted as ineligible). Vulkan no longer requires 8-bit storage, so more devices are eligible.
-- **Printing.** `--print` works on Windows through GDI (8-bit sRGB bitmaps; `--depth 16` and `--output-profile` are refused there), with `--print-file` for printers that print to a file.
-- **Transparent gray.** `--transparent --gray` (and `--transparent` under a gray `--output-profile`) writes a gray and alpha PNG or TIFF; the library has `RasterOptions::gray_alpha`, `render_page_gray_alpha` and `PageBuffer::render_gray_alpha_into`.
-- **Library.** `PageDiagnostics::has_omissions()` is `true` when a page was
-  drawn with a skipped image, content stream or shading, a form past the
-  depth limit, a missing font or an unsupported feature;
-  `PageDiagnostics::shading_failures` lists shadings whose function yields
-  no colour, which fail the page under `strict` / `--strict`
-  (`RasterError::ShadingFailed`). The JavaScript report finds scripts on
-  parent form fields (`ScriptLocation::FormFields`, `FieldActions`).
-  `render_channel` drives each document from a thread of its own and renders
-  on a private pool, so draining it from inside a Rayon pool no longer
-  hangs. A failed `PageBuffer` render keeps its canvas. In
-  `rasterrocket-render`, `PathBuilder::move_to` returns `()` and
-  `PathError::BogusPath` is removed.
-- **Output files (`rrocket`).** Ctrl-C, `SIGTERM` and `SIGHUP` stop a run and
-  remove its RAM output directory; page files, on disk or in RAM, appear
-  only once complete (written as `.part`, then renamed); RAM output spills to disk when the RAM file system, not only memory, runs
-  low. `--forcenum` takes 1 to 10.
-- **Rendering fixes.** A `moveto` after a `moveto` replaces it (TikZ circles
-  and grids), every `x y m h` dot of a stroke is drawn, a segment after `h`
-  starts at the closed subpath's start, the flatness tolerance is capped at
-  one device pixel, text above 65 535 pixels per em draws, coordinates past
-  the rasteriser's fixed-point range keep their slopes, deeply nested Type 4
-  functions evaluate, a short last row under a PNG predictor is kept, and
-  tiling cells overprint per pixel.
-- **Parser hardening.** Streams without a terminator, object-stream caches,
-  wrong object-stream indices and malformed numbers no longer cost time or
-  memory out of proportion to the file; `ASCII85Decode` data opening with
-  `<~` decodes.
-- **Speed.** AVX2 tiers for the antialiased span composite and the deskew
-  rotation, AVX-512 for the JPEG decoder's IDCT, colour conversion and
-  up-sampling, CCITT and JBIG2 images kept as bits, function-based shadings
-  evaluated only where they are read, and comic pages rendered on the thread
-  pool.
-- **JPEG.** A progressive refinement bit read past a marker is a counted
-  fill bit, so the rows it affects are reported as not intact (the image
-  `partial`). `ZUNE_JPEG_NO_AVX512` keeps JPEG decodes on the AVX2 kernels
-  of an AVX-512 CPU.
-- **Comic input** honours `--progress` and `--timings`; a page selection
-  that selects nothing, or contradicts the page count, no longer reports a
-  malformed archive.
-- **GPU fixes.** A session waits once, cancellably, for a GPU-page device
-  to open (`GPU_PAGE_OPEN_WAIT`, 30 s from the first page that waits); a
-  page that does not fit in device memory renders on the CPU and leaves the
-  device in service; sessions naming one GPU differently share one backend;
-  a Vulkan device whose work cannot be confirmed complete is retired; the
-  Vulkan pipeline cache is kept per device and replaced atomically;
-  nvJPEG2000 declines the codestreams and reduced draws it would not decode
-  as the CPU does; a `gpu-deskew` or `nvjpeg2k` build opens `--backend cuda`
-  sessions; the NPP deskew's border follows the CPU's edge rule, its 16-bit
-  bound stated as 8 levels of 65 535.
+- **Image PDF with outline.** `rrocket --pdf INPUT OUTPUT` and
+  `pdf_to_image_pdf` (`pdf_file_to_image_pdf` for a path) write a document's
+  pages as one PDF holding each page as a single image, gray or RGB, Flate or
+  JPEG (`--pdf-jpeg[=QUALITY]`), on pages of the source pages' size, with the
+  source's outline; the CLI also writes 16-bit pages and tags them with an RGB
+  or gray `--output-profile`. Nothing of the source reaches the output but the
+  page images and the outline. One build writes the same bytes for the same
+  input at any thread count, and memory is a window of pages whatever the page
+  count (180 MB peak for 1 083 pages at 300 dpi gray, Ryzen 9 9900X3D).
+- **Reading outlines.** `RasterSession::outline` returns a document's outline
+  as titles, page numbers and levels, resolving explicit and named
+  destinations; a damaged outline is a shorter one, never an error, and every
+  walk is bounded.
+- **Gray output on a gray canvas.** A page wanted as gray starts on a canvas
+  of one sample a pixel that neutral fills, strokes and glyphs paint, and
+  becomes the RGB canvas at the first other paint. Output is byte-identical.
+- **OCR paths.** `--text-layers-only` draws a layered scan as its 1-bit text
+  layers alone (lossy, for OCR); `--draft-jpeg` decodes a JPEG drawn at a
+  half, a quarter or an eighth of its size at that size (opt-in, not exact);
+  `render_channel` renders ahead of its consumer;
+  `PageBuffer::render_gray16_into` writes 16-bit gray, deskewed or not, into a
+  caller's buffer.
+- **GPU pages on CUDA.** `--backend cuda --gpu-pages` (the new `cuda` feature)
+  renders qualifying pages whole on a CUDA device, byte-identical to the CPU
+  at 8 and 16 bits; `PDF_RASTER_CUDA_DEVICE` (`SessionConfig::cuda_device`)
+  chooses the device. Tested on an RTX 5070 and an RTX 2080 SUPER under Linux;
+  A100, H100, several CUDA devices at once and CUDA under Windows are
+  untested. On every GPU API, a page past the device's binding limit or memory
+  renders on the device in bands, and a page larger than one `--band-mib` band
+  is offered to the device whole.
+- **Decoders.** Subsampled JPEGs decode exactly as the reference decoder's
+  accurate integer decode; a lossy JPEG 2000 image decodes to the same samples
+  on every CPU and in every build; a `DCTDecode` image honours `/DecodeParms
+  /ColorTransform`; damaged sequential JPEGs resume at the next restart
+  marker.
+- **Colour.** Every ICC conversion (ICCBased sources, RGB and gray output
+  profiles, soft proofs, table-based group spaces) runs in the project's own
+  evaluators, so colour-managed output is the same bytes from every build and
+  CPU: of 262 colour-managed renders, 125 differed between a baseline and a
+  `target-cpu=native` build, and none now do.
+- **CLI.** `--threads 0` (the default) starts one render thread per physical
+  core; path arguments need not be UTF-8; PNG files are 26.0 to 45.4 % smaller
+  at 300 dpi (deflate level 2); `--deskew` takes a gray output profile as gray
+  output.
+- **Builds.** A default build targets the architecture's baseline and picks
+  its AVX2, AVX-512 and NEON kernels at run time; `RUSTFLAGS="-C
+  target-cpu=native"` opts in to a host-tied build. Release archives carry
+  `LICENSE` and `THIRD-PARTY-NOTICES`.
 
-The full list, with measurements and API changes, is in [ROADMAP.md](ROADMAP.md) under "Current status" ("Released in v2.5.0").
+Some pixels change (subsampled JPEGs, lossy JPEG 2000 on some hosts, output under an output profile, round caps and joins). The full list, with measurements and API changes, is in [ROADMAP.md](ROADMAP.md) under "Current status" ("Released in v2.6.0").
 
 ## What's new in v2.4.0
 
