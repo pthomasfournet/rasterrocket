@@ -92,7 +92,7 @@ Add `rasterrocket` to your `Cargo.toml` as a git dependency on a release tag:
 
 ```toml
 [dependencies]
-rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.6.0" }
+rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.6.1" }
 ```
 
 A minor release may change public API (there is no written stability promise
@@ -110,13 +110,13 @@ For GPU acceleration — NVIDIA (CUDA 13) + Vulkan (cross-vendor) + VA-API (Linu
 ```toml
 [dependencies]
 # CUDA GPU features (NVIDIA only; full feature set including the image cache):
-rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.6.0", features = ["nvjpeg", "nvjpeg2k", "gpu-icc", "gpu-deskew", "cache"] }
+rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.6.1", features = ["nvjpeg", "nvjpeg2k", "gpu-icc", "gpu-deskew", "cache"] }
 
 # Vulkan compute (cross-vendor — NVIDIA, AMD, Intel (untested), Apple via MoltenVK):
-rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.6.0", features = ["vulkan"] }
+rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.6.1", features = ["vulkan"] }
 
 # VA-API (AMD iGPU on Linux, Intel untested — libva required):
-rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.6.0", features = ["vaapi"] }
+rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.6.1", features = ["vaapi"] }
 ```
 
 A commit (`rev = "..."`) pins as firmly as a tag. Do not use `cargo add rasterrocket` without `--git`: it would resolve to the abandoned crates.io release.

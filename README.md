@@ -10,7 +10,7 @@ One call (`pdf_to_image_pdf`) turns a PDF into a PDF of page images: every page 
 
 ```toml
 # Cargo.toml — library (git dependency on a release tag; see notes below)
-rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.6.0" }
+rasterrocket = { git = "https://github.com/pthomasfournet/rasterrocket", tag = "v2.6.1" }
 ```
 
 ```bash
