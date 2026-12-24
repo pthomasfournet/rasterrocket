@@ -6,6 +6,7 @@ use pdf::Document;
 
 use super::super::{CanvasBuffers, CanvasRequest};
 use super::{DeviceRecording, PageCanvas, PageRenderer, device_page_ineligible};
+use crate::resources::TransparencyGroupParams;
 
 const DEPTHS: [SampleDepth; 2] = [SampleDepth::Eight, SampleDepth::Sixteen];
 
@@ -37,11 +38,21 @@ fn backend() -> Option<VulkanBackend> {
 
 /// A renderer of a `width × height` page on an RGB canvas of `depth`.
 fn renderer(doc: &Document, width: u32, height: u32, depth: SampleDepth) -> PageRenderer<'_> {
+    renderer_in(doc, (width, height), depth, None)
+}
+
+/// [`renderer`] of a page painted as the page group `group`.
+fn renderer_in(
+    doc: &Document,
+    (width, height): (u32, u32),
+    depth: SampleDepth,
+    group: Option<TransparencyGroupParams>,
+) -> PageRenderer<'_> {
     PageRenderer::try_with_page_group_in(
         &PageRenderer::unit_view(width, height),
         doc,
         (4, 0),
-        None,
+        group,
         &CanvasRequest::Rgb,
         depth,
         CanvasBuffers::default(),
@@ -106,9 +117,24 @@ fn cpu_aa(
     content: &[u8],
     text_aa: bool,
 ) -> Vec<u16> {
-    let mut r = renderer(doc, width, height, depth);
+    cpu_in(doc, (width, height), depth, content, (text_aa, None))
+}
+
+/// [`cpu_aa`] of a page painted as the page group `group`, composited
+/// onto the paper.
+fn cpu_in(
+    doc: &Document,
+    size: (u32, u32),
+    depth: SampleDepth,
+    content: &[u8],
+    (text_aa, group): (bool, Option<TransparencyGroupParams>),
+) -> Vec<u16> {
+    let mut r = renderer_in(doc, size, depth, group);
     r.set_antialias(text_aa, true);
     r.execute(&crate::content::parse(content));
+    if group.is_some() {
+        r.target.canvas.composite_onto_white(&mut r.buffers);
+    }
     samples(&r)
 }
 
@@ -144,8 +170,28 @@ fn device_aa(
     content: &[u8],
     (paths, text_aa): (bool, bool),
 ) -> Vec<u16> {
+    device_in(
+        backend,
+        doc,
+        (width, height),
+        depth,
+        content,
+        (paths, text_aa, None),
+    )
+}
+
+/// [`device_aa`] of a page recorded as the page group `group`.
+fn device_in(
+    backend: Option<&VulkanBackend>,
+    doc: &Document,
+    (width, height): (u32, u32),
+    depth: SampleDepth,
+    content: &[u8],
+    (paths, text_aa, group): (bool, bool, Option<TransparencyGroupParams>),
+) -> Vec<u16> {
     let mut r = unpainted_aa(doc, width, height, depth, text_aa);
-    r.record_for_device(paths).expect("an RGB page records");
+    r.record_for_device_in(paths, group)
+        .expect("an RGB page records");
     r.execute(&crate::content::parse(content));
     let DeviceRecording::Recorded(page) = r.take_device_recording().expect("recorded") else {
         panic!("the content was refused");
@@ -317,6 +363,7 @@ fn recorded_pages_match_the_cpu_render(backend: Option<&VulkanBackend>, paths: b
     }
 }
 
+mod blends;
 mod clips;
 mod forms;
 mod groups;
@@ -378,7 +425,9 @@ fn unsupported_paints_refuse_the_recording() {
     assert_eq!(refused(b"BT /F1 12 Tf 5 5 Td (a) Tj ET"), "");
     assert_eq!(refused(b"/Im Do"), "");
     assert_eq!(refused(b"/Sh sh"), "shading");
-    assert_eq!(refused(b"/M gs 0 0 10 10 re f"), "blend mode");
+    assert_eq!(refused(b"/M gs 0 0 10 10 re f"), "");
+    assert_eq!(refused(b"/M gs 2 w 0 0 m 9 9 l S"), "");
+    assert_eq!(refused(b"/M gs 0 w 0 0 m 9 9 l S"), "blended hairline");
     assert_eq!(refused(b"/T gs 0 w 0 0 m 9 9 l S"), "translucent hairline");
     assert_eq!(
         refused(b"/T gs 0 0 10 10 re B"),
@@ -393,25 +442,55 @@ fn unsupported_paints_refuse_the_recording() {
 #[test]
 fn operators_that_paint_otherwise_are_found_before_recording() {
     let ops = crate::content::parse(b"0 0 10 10 re f BT (a) Tj ET /Im Do /Sh sh");
-    assert_eq!(
-        device_page_ineligible(false, false, true, ops.iter().cloned()),
-        Some("shading")
-    );
+    let ineligible = |ink, group: Option<TransparencyGroupParams>, transparent, aa| {
+        device_page_ineligible(ink, group.as_ref(), transparent, aa, ops.iter().cloned())
+    };
+    assert_eq!(ineligible(false, None, false, true), Some("shading"));
     let ops = crate::content::parse(b"q 0 0 10 10 re f Q");
+    let ineligible = |ink, group: Option<TransparencyGroupParams>, transparent, aa| {
+        device_page_ineligible(ink, group.as_ref(), transparent, aa, ops.iter().cloned())
+    };
+    let group = TransparencyGroupParams::default();
+    let knockout = TransparencyGroupParams {
+        knockout: true,
+        ..group
+    };
+    let gray = TransparencyGroupParams {
+        space: Some(crate::resources::GroupSpace::Gray),
+        ..group
+    };
+    assert_eq!(ineligible(false, None, false, true), None);
+    assert_eq!(ineligible(false, Some(group), false, true), None);
     assert_eq!(
-        device_page_ineligible(false, false, true, ops.iter().cloned()),
-        None
-    );
-    assert_eq!(
-        device_page_ineligible(true, true, false, ops.iter().cloned()),
+        ineligible(true, Some(knockout), true, false),
         Some("overprint simulation")
     );
+    let cmyk = TransparencyGroupParams {
+        space: Some(crate::resources::GroupSpace::Cmyk { profile: None }),
+        ..group
+    };
     assert_eq!(
-        device_page_ineligible(false, true, false, ops.iter().cloned()),
-        Some("page group")
+        ineligible(true, Some(cmyk), false, true),
+        Some("transparency group colour space")
     );
     assert_eq!(
-        device_page_ineligible(false, false, false, ops.iter().cloned()),
+        ineligible(false, Some(knockout), true, false),
+        Some("transparent background")
+    );
+    assert_eq!(
+        ineligible(false, Some(knockout), false, false),
+        Some("knockout group")
+    );
+    assert_eq!(
+        ineligible(false, Some(gray), false, false),
+        Some("gray transparency group")
+    );
+    assert_eq!(
+        ineligible(false, Some(group), false, false),
+        Some("aliased vector paint")
+    );
+    assert_eq!(
+        ineligible(false, None, false, false),
         Some("aliased vector paint")
     );
 }
@@ -467,7 +546,7 @@ fn the_cpu_pass_after_a_refusal_shares_the_tint_budget() {
 #[test]
 fn the_cpu_pass_after_a_late_refusal_has_its_own_operator_budget() {
     const CONTENT: &[u8] =
-        b"zz 0 0 1 1 re f 0 0 1 1 re f 0 0 1 1 re f 0 0 1 1 re f /M gs 0 0 10 10 re f";
+        b"zz 0 0 1 1 re f 0 0 1 1 re f 0 0 1 1 re f 0 0 1 1 re f /T gs 0 0 10 10 re B";
     let doc = doc();
     let ops = crate::content::parse(CONTENT);
     let n_ops = u64::try_from(ops.len()).expect("few operators");
@@ -480,7 +559,7 @@ fn the_cpu_pass_after_a_late_refusal_has_its_own_operator_budget() {
     assert!(first.budget_status().is_none());
     assert!(matches!(
         first.take_device_recording(),
-        Some(DeviceRecording::Refused("blend mode"))
+        Some(DeviceRecording::Refused("translucent fill and stroke"))
     ));
     assert_eq!(
         first.page.watchdog.ops_executed, n_ops,

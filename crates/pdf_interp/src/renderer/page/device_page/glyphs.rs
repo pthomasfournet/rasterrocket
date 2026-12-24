@@ -105,6 +105,7 @@ impl PageRenderer<'_> {
         if let Some(recording) = self.device_page.as_mut()
             && recording.clip_to(&paint.clip)
         {
+            recording.commands.set_blend(paint.blend);
             let pushed = recording.push_glyphs(glyphs, clip, paint.rgb, paint.alpha);
             recording.refuse_on(pushed);
         }

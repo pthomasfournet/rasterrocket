@@ -306,7 +306,7 @@ fn groups_the_device_does_not_take_refuse_with_their_reason() {
     assert_eq!(refused(b"/K Do"), "knockout group");
     assert_eq!(refused(b"/GY Do"), "gray transparency group");
     assert_eq!(refused(b"/CM Do"), "transparency group colour space");
-    assert_eq!(refused(b"/M gs /I Do"), "blend mode");
+    assert_eq!(refused(b"/M gs /I Do /M gs /N Do"), "");
     assert_eq!(refused(b"/D5 Do"), "transparency group depth");
     // A masked fill, and a masked group, inside a group.
     assert_eq!(refused(b"/MI Do"), "soft mask in transparency group");

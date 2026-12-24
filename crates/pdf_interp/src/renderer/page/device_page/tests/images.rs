@@ -371,8 +371,8 @@ fn image_draws_the_device_does_not_take_refuse_the_recording() {
     };
     assert_eq!(refused(b"q 40 0 0 40 0 0 cm /C Do Q"), "");
     assert_eq!(refused(b"BI /W 1 /H 1 /CS /G /BPC 8 ID P EI"), "");
-    assert_eq!(refused(b"/M gs 40 0 0 40 0 0 cm /C Do"), "blend mode");
-    assert_eq!(refused(b"/M gs 40 0 0 40 0 0 cm /S Do"), "blend mode");
+    assert_eq!(refused(b"/M gs 40 0 0 40 0 0 cm /C Do"), "");
+    assert_eq!(refused(b"/M gs 40 0 0 40 0 0 cm /S Do"), "");
     assert_eq!(
         refused(b"0 0 m 40 0 l 20 40 l h W n 40 0 0 40 0 0 cm /C Do"),
         ""
@@ -392,7 +392,7 @@ fn image_draws_the_device_does_not_take_refuse_the_recording() {
 #[test]
 fn a_page_refused_after_an_image_decodes_it_once() {
     const CONTENT: &[u8] = b"q 40 0 0 40 1 1 cm /C Do Q q 50 0 0 50 0 0 cm /B Do Q \
-                             /M gs 0 0 50 50 re f \
+                             /T gs 0 0 50 50 re B \
                              q 40 0 0 40 1 1 cm /C Do Q";
     let doc = image_doc();
     for depth in DEPTHS {
@@ -403,7 +403,7 @@ fn a_page_refused_after_an_image_decodes_it_once() {
         first.execute(&crate::content::parse(CONTENT));
         assert!(matches!(
             first.take_device_recording(),
-            Some(DeviceRecording::Refused("blend mode"))
+            Some(DeviceRecording::Refused("translucent fill and stroke"))
         ));
         assert_eq!(decodes() - before, 2, "the recording decodes each image");
         let fallback = first.take_device_fallback();
@@ -420,7 +420,7 @@ fn a_page_refused_after_an_image_decodes_it_once() {
 fn image_operators_are_recorded() {
     let ops = crate::content::parse(b"/C Do BI /W 1 /H 1 /CS /G /BPC 8 ID P EI");
     assert_eq!(
-        super::device_page_ineligible(false, false, true, ops.iter().cloned()),
+        super::device_page_ineligible(false, None, false, true, ops.iter().cloned()),
         None
     );
 }

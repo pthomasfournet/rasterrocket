@@ -6,8 +6,9 @@
 //! are held by the page, and the command carries the grid's tables, filter
 //! and rectangle, its soft mask's samples read through the image's taps or
 //! through the mask's own grid, as [`MaskSampler`] reads them, and the
-//! composite `ImageCompositor` takes on an opaque RGB canvas: directly at
-//! full constant alpha, else through the pipe.  The device samples each
+//! composite `ImageCompositor` takes on an RGB canvas: directly at full
+//! constant alpha under `Normal` over the opaque page, else through the
+//! pipe under the blend mode in effect.  The device samples each
 //! pixel with the CPU's integer arithmetic, so it paints the samples, the
 //! shapes and the composites the CPU does.
 //!
@@ -18,11 +19,10 @@
 
 use color::{Sample, SampleDepth};
 use gpu::page::{ImageDraw, ImageLayout, ImageMask, PixelBounds, SampleMap, Samples};
-use raster::types::BlendMode;
 
 use super::super::PageRenderer;
 use super::super::image_sampler::{MaskSampler, SampleGrid};
-use super::command_refusal;
+use super::{command_refusal, device_blend};
 use crate::resources::{ImageColorSpace, ImageDescriptor};
 
 /// The tables of `grid` as the page raster reads them; `None` for a grid
@@ -93,9 +93,6 @@ impl PageRenderer<'_> {
         let colour = if stencil {
             self.solid_device_paint_at(false, fill_alpha)?.rgb
         } else {
-            if blend_mode != BlendMode::Normal {
-                return Err("blend mode");
-            }
             if transfer {
                 return Err("image transfer function");
             }
@@ -130,6 +127,7 @@ impl PageRenderer<'_> {
             return Ok(());
         };
         recording.use_clip(&gs_clip)?;
+        recording.commands.set_blend(device_blend(blend_mode));
         let refusal = |e| command_refusal(&e);
         let samples = recording
             .commands

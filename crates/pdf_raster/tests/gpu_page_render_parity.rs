@@ -19,6 +19,8 @@
 
 #![cfg(device_pages)]
 
+#[path = "gpu_page_render_parity/blends.rs"]
+mod blends;
 #[expect(
     dead_code,
     reason = "each test binary compiles all shared helpers and uses a subset"

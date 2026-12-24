@@ -159,7 +159,7 @@ pub(crate) enum CpuPass<'a> {
     /// The page was not recorded: a renderer of its own executes it.
     Fresh,
     /// The recording was refused before the page executed: the renderer,
-    /// painted paper white, executes it.
+    /// of a page that is no page group, painted paper white, executes it.
     Unstarted(PageRenderer<'a>),
     /// The page was recorded and not rendered: a renderer in the storage
     /// of this one executes it again, continuing from its budget, warnings
@@ -547,7 +547,8 @@ fn ruled_out(job: &PageJob<'_>) -> Option<&'static str> {
     job.with_operators(|ops| {
         pdf_interp::renderer::device_page_ineligible(
             job.canvas.is_ink(),
-            job.group.is_some(),
+            job.group.as_ref(),
+            job.params.transparent_background,
             job.session.vector_antialias,
             ops,
         )
@@ -568,7 +569,7 @@ pub(crate) fn record(
         return Ok(Err(reason));
     }
     let mut renderer = job.unpainted_renderer(CanvasBuffers::default())?;
-    if let Err(reason) = renderer.record_for_device(true) {
+    if let Err(reason) = renderer.record_for_device_in(true, job.group) {
         return Ok(Err(reason));
     }
     job.execute(&mut renderer)?;
@@ -687,14 +688,19 @@ impl<B: SessionDevice> DevicePages<B> {
         // The device paints every sample of the canvas; a page it does not
         // paint is painted paper white first.
         let mut renderer = job.unpainted_renderer(std::mem::take(buffers))?;
-        if let Err(reason) = renderer.record_for_device(claim.backend.page_paths()) {
+        if let Err(reason) = renderer.record_for_device_in(claim.backend.page_paths(), job.group) {
             drop(claim);
             log::debug!("page {}: rendered on the CPU: {reason}", job.page_num);
             self.count(Outcome::Ineligible(reason));
-            return Ok(Offer::Declined(
-                CpuPass::Unstarted(renderer),
-                DevicePage::Ineligible(reason),
-            ));
+            // The unpainted renderer has no page group: a page painted as
+            // one takes a renderer of its own.
+            let cpu = if job.group.is_some() {
+                *buffers = renderer.into_buffers();
+                CpuPass::Fresh
+            } else {
+                CpuPass::Unstarted(renderer)
+            };
+            return Ok(Offer::Declined(cpu, DevicePage::Ineligible(reason)));
         }
         #[cfg(test)]
         if let Some(token) = TestFaults::take(&self.faults.cancel_recording) {

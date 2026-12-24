@@ -5,18 +5,18 @@
 //! them with on the group's bitmap (the alpha constants at 1, the `Normal`
 //! blend mode, no soft mask, the clip intersected with the group's region,
 //! the region the CPU computes), between the group's begin and end.  The
-//! group composites at the fill alpha in effect at its `Do`, and under the
-//! soft mask in effect there, over the rectangle the CPU blends back: the
+//! group composites at the fill alpha and under the blend mode in effect
+//! at its `Do`, and under the soft mask in effect there, over the rectangle the CPU blends back: the
 //! region within the clip rectangle once the content has executed.  No
 //! bitmap is exchanged: the device keeps the group's pixels.
 //!
 //! The device composites a group as the CPU does when the group is not a
 //! knockout group, paints in the canvas's own colour space, does not
-//! reduce to gray, composites under the `Normal` blend mode, is nested no
-//! deeper than the device's stack, and no soft mask applies inside a
-//! group; any other group refuses the recording.  Isolated and
-//! non-isolated groups record alike: the backdrop of a non-isolated group
-//! is read by blend modes other than `Normal` alone, which refuse.
+//! reduce to gray, is nested no deeper than the device's stack, and no
+//! soft mask applies inside a group; any other group refuses the
+//! recording.  A group that is not isolated is recorded as such: a blend
+//! mode painted inside it reads its backdrop, which the device takes from
+//! the pixels below the group.
 
 use color::{Sample, SampleDepth};
 use gpu::page::GroupMask;
@@ -25,8 +25,8 @@ use raster::types::BlendMode;
 use super::super::PageRenderer;
 use super::super::pixel_rect::PixelRect;
 use super::super::xobject::FormContent;
-use super::command_refusal;
 use super::soft_masks::{MASK_IN_GROUP, pixel_bounds};
+use super::{command_refusal, device_blend};
 use crate::resources::{FormXObject, TransparencyGroupParams};
 
 impl PageRenderer<'_> {
@@ -53,14 +53,13 @@ impl PageRenderer<'_> {
             Some("gray transparency group")
         } else if target.space != self.canvas_space() {
             Some("transparency group colour space")
-        } else if parent_blend != BlendMode::Normal {
-            Some("blend mode")
         } else {
             None
         };
         if let Some(reason) = refusal {
             return self.refuse_device(reason);
         }
+        let isolated = params.isolated;
         let (width, height) = self.target.canvas.dims();
         let (x0, y0, x1, y1) = params
             .within(&self.gstate.current().clip, width, height)
@@ -96,15 +95,16 @@ impl PageRenderer<'_> {
                     let mask = mask.map(|(plane, rect)| GroupMask { plane, rect });
                     recording
                         .commands
-                        .begin_group(a_input, mask)
+                        .begin_group_under(a_input, mask, device_blend(parent_blend), isolated)
                         .map_err(|e| command_refusal(&e))
                 })
         };
         if let Err(reason) = begun {
             return self.refuse_device(reason);
         }
-        // No recorded paint reads the group's backdrop, knockout flag or
-        // gray space: the paints that would refuse the recording.
+        // No recorded paint reads the renderer's group context: the device
+        // keeps the backdrop, and a knockout or gray group refuses the
+        // recording.
         let outer = std::mem::take(&mut self.target.group);
         self.execute_form_content(form, source);
         self.target.group = outer;

@@ -991,8 +991,10 @@ impl<'a> PageJob<'a> {
         Ok(self.configure(renderer))
     }
 
-    /// A renderer of the page without its page group, configured from the
-    /// session, whose canvas samples are unspecified
+    /// A renderer of the page without its page group, which a device page
+    /// records for the device to composite
+    /// ([`pdf_interp::renderer::PageRenderer::record_for_device_in`]),
+    /// configured from the session, whose canvas samples are unspecified
     /// ([`pdf_interp::renderer::PageRenderer::try_unpainted_in`]), its
     /// bitmap built in `buffers`.
     #[cfg(device_pages)]
@@ -1000,7 +1002,6 @@ impl<'a> PageJob<'a> {
         &self,
         buffers: CanvasBuffers,
     ) -> Result<pdf_interp::renderer::PageRenderer<'a>, RasterError> {
-        debug_assert!(self.group.is_none(), "a device page has no page group");
         let renderer = pdf_interp::renderer::PageRenderer::try_unpainted_in(
             self.view,
             &self.session.doc,

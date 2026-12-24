@@ -197,10 +197,7 @@ fn unsupported_text_paints_refuse_the_recording() {
         refused(b"/Pattern cs /P scn BT /F1 12 Tf 5 5 Td (a) Tj ET"),
         "pattern"
     );
-    assert_eq!(
-        refused(b"/M gs BT /F1 12 Tf 5 5 Td (a) Tj ET"),
-        "blend mode"
-    );
+    assert_eq!(refused(b"/M gs BT /F1 12 Tf 5 5 Td (a) Tj ET"), "");
     assert_eq!(
         refused(b"0 0 m 50 0 l 25 30 l h W n BT /F1 12 Tf 5 5 Td (a) Tj ET"),
         ""

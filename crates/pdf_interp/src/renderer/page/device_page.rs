@@ -16,9 +16,11 @@
 //! form `XObject` records the paints of its content; one that is a
 //! transparency group records them as a device group (see [`groups`]),
 //! unless it is a knockout group, a gray group, a group of another colour
-//! space than the canvas's, one composited under a blend mode, one nested
-//! past the device's depth or one a soft mask applies inside of, which
-//! refuse the recording.  A soft mask's group paints its own canvas with
+//! space than the canvas's, one nested past the device's depth or one a
+//! soft mask applies inside of, which refuse the recording.  A page
+//! painted as a page group records every paint inside the device's page
+//! group, which composites onto the paper as the CPU's does; a knockout
+//! or gray page group refuses.  A soft mask's group paints its own canvas with
 //! the recording set aside.  A path clip is
 //! recorded as the coverage tables of its regions (see [`clips`]), and the
 //! paints of an object under a soft mask as one device object blended back
@@ -27,10 +29,11 @@
 //! with the CPU's arithmetic, so the page it renders is the page the CPU
 //! renders.
 //!
-//! A recorded paint composites as the CPU's `aa` pipe over an opaque RGB
-//! canvas of 8 or 16 bits per sample (an image at full constant alpha:
-//! as the CPU's direct image composite): `Normal` blend, no soft mask in
-//! the graphics state but a soft mask, no group backdrop, a clip of
+//! A recorded paint composites as the CPU's pipe on an RGB canvas of 8 or
+//! 16 bits per sample (an image at full constant alpha under `Normal`
+//! over the opaque page: as the CPU's direct image composite): under the
+//! blend mode of the graphics state, which reads the backdrop of a group
+//! that is not isolated; a clip of
 //! antialiased path regions, identity transfer (a solid
 //! colour is mapped through the transfer function before painting; an
 //! image's samples are not).  Its colour and
@@ -41,6 +44,7 @@
 use color::{Sample, SampleDepth};
 use gpu::backend::BackendError;
 use gpu::backend::page_device::{PageDevice, PageTimes};
+use gpu::page::BlendMode as DeviceBlend;
 use gpu::page::{
     AreaPath, CoverageRows, PAGE_COMMANDS_MAX_BYTES, PageCommands, PageCommandsError, PageSample,
     PixelBounds,
@@ -55,6 +59,7 @@ use super::paint::PathFill;
 use super::shared::{PageMemos, WarnedOps, Watchdog, WorkBudget};
 use super::{DEVICE_MATRIX, PageRenderer};
 use crate::content::Operator;
+use crate::resources::{GroupSpace, TransparencyGroupParams};
 use clips::HeldClips;
 use glyphs::HeldMasks;
 pub(super) use glyphs::PlacedGlyph;
@@ -103,39 +108,88 @@ const fn unsupported_operator(op: &Operator<'_>) -> Option<&'static str> {
     }
 }
 
-/// Why a page painted on an ink canvas (`ink`), as a page group (`group`)
-/// or with vector antialiasing off (`!vector_antialias`) cannot be
-/// recorded, if it cannot.
-const fn ineligible_canvas(ink: bool, group: bool, vector_antialias: bool) -> Option<&'static str> {
+/// The device's blend mode of `mode`.
+pub(super) const fn device_blend(mode: BlendMode) -> DeviceBlend {
+    match mode {
+        BlendMode::Normal => DeviceBlend::Normal,
+        BlendMode::Multiply => DeviceBlend::Multiply,
+        BlendMode::Screen => DeviceBlend::Screen,
+        BlendMode::Overlay => DeviceBlend::Overlay,
+        BlendMode::Darken => DeviceBlend::Darken,
+        BlendMode::Lighten => DeviceBlend::Lighten,
+        BlendMode::ColorDodge => DeviceBlend::ColorDodge,
+        BlendMode::ColorBurn => DeviceBlend::ColorBurn,
+        BlendMode::HardLight => DeviceBlend::HardLight,
+        BlendMode::SoftLight => DeviceBlend::SoftLight,
+        BlendMode::Difference => DeviceBlend::Difference,
+        BlendMode::Exclusion => DeviceBlend::Exclusion,
+        BlendMode::Hue => DeviceBlend::Hue,
+        BlendMode::Saturation => DeviceBlend::Saturation,
+        BlendMode::Color => DeviceBlend::Color,
+        BlendMode::Luminosity => DeviceBlend::Luminosity,
+    }
+}
+
+/// Why a page painted on an ink canvas (`ink`), keeping its alpha
+/// (`transparent`), as the page group `group` or with vector antialiasing
+/// off (`!vector_antialias`) cannot be recorded, if it cannot.  A page
+/// group is recorded unless it is a knockout group, blends in gray or
+/// composites in CMYK, on an ink canvas.
+const fn ineligible_canvas(
+    ink: bool,
+    group: Option<&TransparencyGroupParams>,
+    transparent: bool,
+    vector_antialias: bool,
+) -> Option<&'static str> {
     if ink {
-        Some("overprint simulation")
-    } else if group {
-        Some("page group")
-    } else if !vector_antialias {
-        Some("aliased vector paint")
-    } else {
+        return Some(match group {
+            Some(TransparencyGroupParams {
+                space: Some(GroupSpace::Cmyk { .. }),
+                ..
+            }) => "transparency group colour space",
+            _ => "overprint simulation",
+        });
+    }
+    if transparent {
+        return Some("transparent background");
+    }
+    if let Some(group) = group {
+        if group.knockout {
+            return Some("knockout group");
+        }
+        if matches!(group.space, Some(GroupSpace::Gray)) {
+            return Some("gray transparency group");
+        }
+    }
+    if vector_antialias {
         None
+    } else {
+        Some("aliased vector paint")
     }
 }
 
 /// Why a page whose content is `ops` cannot be recorded, known before it
 /// is interpreted; `None` when nothing rules it out.
 ///
-/// It is ruled out when it paints on an ink canvas (`ink`), as a page
-/// group (`group`) or with vector antialiasing off (`!vector_antialias`),
-/// or when an operator paints other than by filling or stroking a path,
-/// showing text or drawing an `XObject` or inline image.  A page not ruled
+/// It is ruled out when it paints on an ink canvas (`ink`), keeps its
+/// alpha (`transparent`), is painted as a page group `group` that is a
+/// knockout group, blends in gray or composites in CMYK, or fills with
+/// vector antialiasing
+/// off (`!vector_antialias`), or when an operator paints other than by
+/// filling or stroking a path, showing text or drawing an `XObject` or
+/// inline image.  A page not ruled
 /// out may still be refused while it is recorded, by the graphics state a
 /// paint is made under, the way a glyph is drawn or the way an image is
 /// sampled.
 #[must_use]
 pub fn device_page_ineligible<'o>(
     ink: bool,
-    group: bool,
+    group: Option<&TransparencyGroupParams>,
+    transparent: bool,
     vector_antialias: bool,
     ops: impl IntoIterator<Item = Operator<'o>>,
 ) -> Option<&'static str> {
-    ineligible_canvas(ink, group, vector_antialias)
+    ineligible_canvas(ink, group, transparent, vector_antialias)
         .or_else(|| ops.into_iter().find_map(|op| unsupported_operator(&op)))
 }
 
@@ -250,6 +304,7 @@ struct SolidPaint {
     clip: Clip,
     rgb: [u16; 3],
     alpha: u16,
+    blend: DeviceBlend,
 }
 
 impl PageRenderer<'_> {
@@ -264,11 +319,30 @@ impl PageRenderer<'_> {
     ///
     /// # Errors
     ///
+    /// As [`Self::record_for_device_in`].
+    pub fn record_for_device(&mut self, paths: bool) -> Result<(), &'static str> {
+        self.record_for_device_in(paths, None)
+    }
+
+    /// [`Self::record_for_device`] of a page the CPU paints as the page
+    /// group `group` (see [`mod@crate::page_group`]), `None` for a page it
+    /// paints onto opaque paper: the paints are recorded inside the
+    /// device's page group, which composites onto the paper.  The
+    /// renderer itself is given no page group: the device paints every
+    /// sample of its opaque canvas.
+    ///
+    /// # Errors
+    ///
     /// Why the page cannot be recorded at all: its paint trace, which only
     /// the CPU records, is armed, or it simulates overprint on an ink
-    /// canvas, paints as a page group, or fills without antialiasing.  The
+    /// canvas, its canvas keeps an alpha, its page group is a knockout
+    /// group or blends in gray, or it fills without antialiasing.  The
     /// renderer is unchanged then.
-    pub fn record_for_device(&mut self, paths: bool) -> Result<(), &'static str> {
+    pub fn record_for_device_in(
+        &mut self,
+        paths: bool,
+        group: Option<TransparencyGroupParams>,
+    ) -> Result<(), &'static str> {
         self.require_unstarted("record_for_device");
         if self.page.trace.is_some() {
             return Err("paint trace");
@@ -276,19 +350,26 @@ impl PageRenderer<'_> {
         let kind = self.target.canvas.kind();
         if let Some(reason) = ineligible_canvas(
             !matches!(kind, CanvasKind::Rgb | CanvasKind::Rgb16),
+            group.as_ref(),
             self.target.canvas.has_alpha() || self.page_group.is_some(),
             self.vector_antialias,
         ) {
             return Err(reason);
         }
-        // An opaque RGB canvas starts as white paper.
+        // The paper is white.
+        let mut commands = PageCommands::new(
+            self.width,
+            self.height,
+            kind.depth(),
+            [kind.depth().max_sample(); 3],
+        );
+        if group.is_some() {
+            commands
+                .begin_page_group()
+                .map_err(|e| command_refusal(&e))?;
+        }
         self.device_page = Some(Box::new(Recording {
-            commands: PageCommands::new(
-                self.width,
-                self.height,
-                kind.depth(),
-                [kind.depth().max_sample(); 3],
-            ),
+            commands,
             paths,
             refused: None,
             runs: Vec::new(),
@@ -302,11 +383,15 @@ impl PageRenderer<'_> {
     /// The outcome of [`Self::record_for_device`]; `None` when the page was
     /// not recorded.  The renderer paints normally afterwards.
     pub fn take_device_recording(&mut self) -> Option<DeviceRecording> {
-        let recording = self.device_page.take()?;
-        Some(recording.refused.map_or_else(
-            || DeviceRecording::Recorded(Box::new(recording.commands)),
-            DeviceRecording::Refused,
-        ))
+        let mut recording = self.device_page.take()?;
+        if let Some(reason) = recording.refused {
+            return Some(DeviceRecording::Refused(reason));
+        }
+        // The page group ends with the page.
+        while recording.commands.group_depth() > 0 {
+            recording.commands.end_group();
+        }
+        Some(DeviceRecording::Recorded(Box::new(recording.commands)))
     }
 
     /// Hand the page's remaining work budget and warned operators to the
@@ -445,9 +530,6 @@ impl PageRenderer<'_> {
         if pattern {
             return Err("pattern");
         }
-        if gs.blend_mode != BlendMode::Normal {
-            return Err("blend mode");
-        }
         let (rgb, alpha) = match self.target.canvas.kind().depth() {
             SampleDepth::Eight => (colour.bytes().map(u16::from), u16::from(alpha)),
             SampleDepth::Sixteen => (*colour.rgb16(), u16::from_u8(alpha)),
@@ -456,6 +538,7 @@ impl PageRenderer<'_> {
             clip: gs.clip.clone_shared(),
             rgb,
             alpha,
+            blend: device_blend(gs.blend_mode),
         })
     }
 
@@ -480,6 +563,7 @@ impl PageRenderer<'_> {
         if let Some(recording) = self.device_page.as_mut()
             && recording.clip_to(&paint.clip)
         {
+            recording.commands.set_blend(paint.blend);
             let pushed = recording.push_outlines(&outlines, paint.rgb, paint.alpha);
             recording.refuse_on(pushed);
         }
@@ -487,8 +571,9 @@ impl PageRenderer<'_> {
 
     /// Record the stroke of `path`, `line_width` wide, that
     /// [`Self::stroke_within`] would paint.  A hairline is recorded when it
-    /// is opaque: its runs are composited one by one, and only an opaque
-    /// paint gives the same pixels however many runs overlap.
+    /// is opaque and painted under `Normal`: its runs are composited one
+    /// by one, and only such a paint gives the same pixels however many
+    /// runs overlap.
     pub(super) fn record_device_stroke(&mut self, path: &raster::path::Path, line_width: f64) {
         if self.gstate.current().stroke_paints_nothing() {
             return;
@@ -503,6 +588,9 @@ impl PageRenderer<'_> {
         {
             return self.refuse_device("translucent hairline");
         }
+        if params.line_width == 0.0 && paint.blend != DeviceBlend::Normal {
+            return self.refuse_device("blended hairline");
+        }
         let (width, height) = (self.width, self.height);
         let Some(recording) = self.device_page.as_mut() else {
             return;
@@ -511,6 +599,7 @@ impl PageRenderer<'_> {
         if !recording.clip_to(&paint.clip) {
             return;
         }
+        recording.commands.set_blend(paint.blend);
         if params.line_width != 0.0 {
             if let Some(outline) = aa_stroke_outline(
                 &shape.path,
