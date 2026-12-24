@@ -528,7 +528,7 @@ mod tests {
     use std::io::Write as _;
     use std::path::Path;
 
-    use super::{RenderError, check_replaceable, write_output};
+    use super::{RenderError, write_output};
 
     /// A name no file bears, or whose file can be written, may be taken;
     /// a file that cannot be written is left as it was, the refusal
@@ -537,6 +537,8 @@ mod tests {
     #[test]
     fn a_file_that_cannot_be_written_is_not_replaced() {
         use std::os::unix::fs::PermissionsExt as _;
+
+        use super::check_replaceable;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out-1.ppm");
